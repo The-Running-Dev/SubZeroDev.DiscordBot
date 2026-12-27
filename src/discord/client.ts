@@ -42,6 +42,11 @@ export interface DiscordRequests {
   /** Never tried twice, because there could then be two. */
   createChannel(like: ChannelSnapshot, name: string, reason: string, halt?: AbortSignal): Answer<ChannelId>;
   renameAndPlace(id: ChannelId, name: string, position: number, reason: string): Answer<void>;
+  setTimeout(user: UserId, until: Millis, reason: string): Answer<void>;
+  clearTimeout(user: UserId, reason: string): Answer<void>;
+  setSlowMode(c: ChannelId, seconds: number, reason: string): Answer<void>;
+  /** Never sent again by itself: the person may have come back meanwhile. */
+  kick(user: UserId, reason: string): Answer<void>;
   /** Asks Discord. Compares only letters and digits and ignores case, because Discord may change a channel's name. */
   findChannelsByTag(tag: string, createdAfter: Millis): Answer<ChannelId[]>;
   /** The channels new members are shown or can pick. */
@@ -63,7 +68,7 @@ export interface InteractionView {
 }
 
 /** Discord refuses a number below `minimum` and a text that is not one of the `choices`. */
-export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text' | 'channel'; minimum?: number; choices?: { name: string; value: string }[] }
+export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text' | 'channel'; /** Offers the channels that slow mode can be set on. */ slowable?: boolean; minimum?: number; choices?: { name: string; value: string }[] }
 /** Without `neededPermissions`, Discord shows the command to everyone. */
 export interface CommandDefinition {
   name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[];
@@ -121,10 +126,11 @@ const optionTypes = {
 } as const;
 /** The channels Discord offers for an option of the kind `channel`: those that can be cleared. */
 const offered = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildForum, ChannelType.GuildCategory];
+const slowable = [ChannelType.GuildText, ChannelType.GuildVoice, ChannelType.GuildStageVoice, ChannelType.GuildForum, ChannelType.GuildMedia];
 const optionBody = (o: CommandOption) => ({
   type: optionTypes[o.kind], name: o.name, description: o.description,
   ...(o.minimum === undefined ? {} : { min_value: o.minimum }), ...(o.choices ? { choices: o.choices } : {}),
-  ...(o.kind === 'channel' ? { channel_types: offered } : {}),
+  ...(o.kind === 'channel' ? { channel_types: o.slowable ? slowable : offered } : {}),
 });
 const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
@@ -308,6 +314,18 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   function requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests {
     const ask: Send = (method, route, options) => send(method, route, { ...options, origin: { guild, lane, purpose } });
     return {
+      async setTimeout(user, until, reason) {
+        return nothing(await ask('patch', Routes.guildMember(guild, user), { body: { communication_disabled_until: new Date(until).toISOString() }, reason }));
+      },
+      async clearTimeout(user, reason) {
+        return nothing(await ask('patch', Routes.guildMember(guild, user), { body: { communication_disabled_until: null }, reason }));
+      },
+      async setSlowMode(c, seconds, reason) {
+        return nothing(await ask('patch', Routes.channel(c), { body: { rate_limit_per_user: seconds }, reason }));
+      },
+      async kick(user, reason) {
+        return nothing(await ask('delete', Routes.guildMember(guild, user), { reason, repeatable: false }));
+      },
       async listMessages(c, before, limit) {
         const found = await ask<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
         return found.ok ? ok(found.value.map((m): MessageView => ({

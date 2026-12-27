@@ -69,6 +69,14 @@ next to it. Turning clearing off holds every schedule until it is turned on agai
 someone resumes them. Runs missed while the bot was stopped are made
 up once. A server can have 25 schedules.
 
+**Moderation:** `/timeout` (such as `10m`, `2h` or `7d`, at most 28 days), `/untimeout`, `/kick` and `/slowmode`. You need
+Timeout Members, Kick Members or, for slow mode, Manage Channels in that channel, and so does the bot. Nobody can act on the
+server owner, the bot, themselves, or someone ranked equal to or above them. Actions on members are recorded with their reason
+and written to the log. The dashboard offers the same four. `/feature` turns moderation off and on.
+
+A bot that was invited before these commands existed needs Timeout Members and Kick Members added to its role, or a new invite
+from the dashboard.
+
 ## The dashboard
 
 At the web address, people sign in with Discord and see the servers that they and the bot are both in, with the channels they

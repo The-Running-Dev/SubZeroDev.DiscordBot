@@ -13,7 +13,7 @@ const [server, owner, person, bot, moderator, muted, room] = ['1', '2', '3', '4'
 const role = (roleId: Snowflake, permissions: bigint) => [roleId, { id: roleId, name: 'r', position: 1, permissions, managed: false }] as const;
 const member = (userId: Snowflake, roleIds: Snowflake[], timedOutUntil: number | null = null): MemberView => ({ userId, roleIds, timedOutUntil: timedOutUntil as Millis | null });
 const rule = (ruleId: Snowflake, subject: 'role' | 'member', allow: bigint, deny: bigint): OverwriteView => ({ id: ruleId, subject, allow, deny });
-const channel = (...overwrites: OverwriteView[]): ChannelView => ({ id: room, name: 'general', kind: 'text', parentId: null, position: 0, overwrites });
+const channel = (...overwrites: OverwriteView[]): ChannelView => ({ id: room, name: 'general', kind: 'text', parentId: null, position: 0, slowModeSeconds: 0, overwrites });
 const guild = (c: ChannelView, extra: ReturnType<typeof role>[] = []): GuildView => ({
   id: server, name: 'Server', ownerId: owner, available: true, afkChannelId: null, systemChannelId: null, rulesChannelId: null, updatesChannelId: null, channels: new Map([[room, c]]), self: member(bot, [moderator]),
   roles: new Map([role(server, view | history), role(moderator, manage), role(muted, 0n), ...extra]),

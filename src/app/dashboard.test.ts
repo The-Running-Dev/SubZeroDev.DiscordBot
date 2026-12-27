@@ -43,7 +43,7 @@ test('S10.1 after signing in, a person sees exactly the servers that both they a
   assert.equal(me.userId, discord.moderator);
   assert.deepEqual(me.servers.map((one: { id: string; name: string }) => [one.id, one.name]), [[discord.guildId, 'Server'], [second, 'Server']]);
   const invite = new URL(me.inviteLink);
-  assert.deepEqual([invite.pathname, invite.searchParams.get('client_id'), invite.searchParams.get('permissions')], ['/oauth2/authorize', '900', '17180994576']);
+  assert.deepEqual([invite.pathname, invite.searchParams.get('client_id'), invite.searchParams.get('permissions')], ['/oauth2/authorize', '900', '1116692622354']);
   const traded = discord.requests.find((r) => r.path === '/oauth2/token')?.body as Record<string, string>;
   assert.equal(traded.redirect_uri, 'http://localhost:8080/auth/callback');
 });
@@ -348,7 +348,7 @@ test('S10.9 every page links to the source', async (t) => {
   const linked = /<footer><a href="https:\/\/example\.com\/source"/;
   for (const path of ['/', '/auth/callback?code=x&state=y']) assert.match((await person.open(path)).text, linked, path);
   assert.deepEqual((await person.open('/api/about')).json().sourceUrl, 'https://example.com/source');
-  for (const [path, type] of [['/dashboard.js', 'text/javascript'], ['/dashboard.css', 'text/css']] as const) {
+  for (const [path, type] of [['/dashboard.js', 'text/javascript'], ['/moderation.js', 'text/javascript'], ['/dashboard.css', 'text/css']] as const) {
     const asset = await person.open(path);
     assert.deepEqual([asset.status, asset.headers.get('content-type')], [200, `${type}; charset=utf-8`]);
   }

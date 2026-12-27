@@ -4,6 +4,21 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-28 — S15: A length of time is typed as numbers with d, h, m or s
+Context: `/timeout` needs a duration. Discord has no option type for one, and neither the brief nor the contract says how it is written.
+Chosen: Text such as `10m`, `2h` or `1d 12h`. Anything else is refused. The dashboard takes a number and a unit.
+Rejected: **A number of minutes** — 7 days becomes 10080. **A fixed list of choices** — the slice asks for any length up to 28 days.
+
+### 2026-12-28 — S15: The reason may be left out
+Context: The brief asks that each action is logged with its reason. It does not say that one must be given.
+Chosen: The reason is optional. An empty one is kept as empty, and Discord's audit log gets "No reason given".
+Rejected: **Requiring a reason** — it makes a moderator type something before they can stop a member.
+
+### 2026-12-28 — S15: A refused slow mode names no record
+Context: The contract's `notApplied` carries the id of a record, and also says that slow mode makes none.
+Chosen: `actionId` is null for slow mode.
+Rejected: **A second error code for slow mode** — every caller would answer it the same way.
+
 ### 2026-12-27 — S14: A schedule keeps the channels of its categories that it has known
 Context: The log must name a channel as new the first time a scheduled clear reaches it after it was added to a category. The contract says "no recorded clear of the schedule has it as a target", which also names every channel on the first run.
 Chosen: The channels a category holds when it is named are kept with the schedule. A run logs those not among them, once a clear has started for them, and adds them.

@@ -18,12 +18,16 @@ const overwriteView = (o: APIOverwrite): OverwriteView => ({
 const roleView = (r: APIRole): RoleView => ({ id: r.id as RoleId, name: r.name, position: r.position, permissions: BigInt(r.permissions), managed: r.managed });
 export const rolesView = (roles: APIRole[]): Map<RoleId, RoleView> => new Map(roles.map((r) => [r.id as RoleId, roleView(r)]));
 
+/** Text, voice, stage, forum and media channels. */
+const slowModeKinds = new Set([0, 2, 13, 15, 16]);
+
 export function channelView(c: APIChannel): ChannelView {
   return {
     id: c.id as ChannelId, name: c.name ?? '', kind: kinds[c.type] ?? 'other',
     parentId: ('parent_id' in c ? (c.parent_id ?? null) : null) as ChannelId | null,
     position: 'position' in c ? c.position : 0,
     overwrites: 'permission_overwrites' in c ? (c.permission_overwrites ?? []).map(overwriteView) : [],
+    slowModeSeconds: slowModeKinds.has(c.type) ? ('rate_limit_per_user' in c ? (c.rate_limit_per_user ?? 0) : 0) : null,
   };
 }
 

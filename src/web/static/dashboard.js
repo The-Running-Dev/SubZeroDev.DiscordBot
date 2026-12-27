@@ -1,4 +1,5 @@
 import { clearSection } from './clear.js';
+import { moderationSection } from './moderation.js';
 import { scheduleSection } from './schedules.js';
 
 const main = document.querySelector('main');
@@ -39,7 +40,7 @@ function servers({ servers: list, inviteLink }) {
 }
 
 const marks = { text: '#', announcement: '#', forum: '#', voice: '🔊', category: '▸', other: '#' };
-const rights = { manageSettings: 'change settings', clearInPlace: 'delete messages', deleteThreads: 'delete threads', recreateChannel: 'replace channels' };
+const rights = { manageSettings: 'change settings', clearInPlace: 'delete messages', deleteThreads: 'delete threads', recreateChannel: 'replace channels', timeout: 'time out members', kick: 'kick members' };
 
 /** As Discord lists them: those in no category first, then each category with what is in it. */
 function grouped(channels) {
@@ -105,8 +106,18 @@ function clearingForm(id, saved, note) {
   return made;
 }
 
+function moderationForm(id, saved, note) {
+  const on = element('input', [], { type: 'checkbox' });
+  on.checked = saved.enabled;
+  const made = form(id, 'moderation', saved, [element('p', labelled('Moderation is on', on))],
+    () => ({ enabled: on.checked, config: saved.config }),
+    (next, message) => made.replaceWith(moderationForm(id, next, message)));
+  if (note !== undefined) made.append(element('p', note, { role: 'status' }));
+  return made;
+}
+
 const logLabels = {
-  actor: 'Asked by', member: 'Member', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
+  actor: 'Asked by', member: 'Member', reason: 'Reason', duration: 'For', seconds: 'Seconds', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
   threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared',
 };
 
@@ -145,8 +156,9 @@ function server({ id, name, channels, roles, may }, settings, log, schedules) {
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
-    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing)]),
+    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing), moderationForm(id, settings.moderation)]),
     ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
+    ...moderationSection({ element, ask, grouped, labelled, marks }, id, channels, may),
     schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),
     ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),

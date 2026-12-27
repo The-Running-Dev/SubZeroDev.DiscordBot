@@ -8,6 +8,7 @@ import { createJournal } from '../journal/index.ts';
 import { createSchedules, type Schedules } from '../schedules/index.ts';
 import { createServers } from '../servers/index.ts';
 import { createSettings } from '../settings/index.ts';
+import { createModeration } from '../moderation/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
 import { createWeb } from '../web/index.ts';
 import { explain, type StartError } from './explain.ts';
@@ -70,6 +71,9 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     },
   });
   schedules = createSchedules({ access, discord, settings: featureSettings, journal, clearing, store, log });
+  const moderation = createModeration({ access, discord, settings: featureSettings, journal, store, log });
+  // Before anything can be asked of it: what was being asked when the program stopped is not asked again.
+  await moderation.reconcile();
   featureSettings.onSwitched((tx, guild, feature, enabled, now) => {
     if (feature !== 'clearing') return;
     if (enabled) return schedules.liftFeatureHold(tx, guild, now);
@@ -81,7 +85,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, discord, log, publicUrl, sourceUrl, version });
+  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, moderation, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
@@ -131,7 +135,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
-  registerCommands({ discord, access, clearing, schedules, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  registerCommands({ discord, access, clearing, schedules, moderation, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
   discord.on('ready', async ({ guildIds }) => {
     await servers.onReady(guildIds, discord.serverTime());
     forgetServers();

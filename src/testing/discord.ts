@@ -4,7 +4,7 @@ import { type WebSocket, WebSocketServer } from 'ws';
 import { type Millis, type Snowflake, snowflakeAt } from '../core/index.ts';
 
 const day = 24 * 3_600_000;
-const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n };
+const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n, kick: 1n << 1n, moderate: 1n << 40n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
 export interface SignedIn { userId: Snowflake; guildIds: Snowflake[] }
@@ -77,6 +77,8 @@ export class FakeDiscord {
   readonly memberRoles = new Map<Snowflake, Snowflake[]>([
     [this.moderator, [this.moderatorRole]], [this.helper, [this.helperRole]], [this.member, []], [this.botId, [this.moderatorRole]],
   ]);
+  /** Until when a member is timed out, as Discord writes it. */
+  readonly timeouts = new Map<Snowflake, string>();
   /** What each role allows. Changing it tells the bot nothing until `GUILD_ROLE_UPDATE` is dispatched. */
   readonly rolePermissions = new Map<Snowflake, bigint>([
     [this.guildId, bits.view | bits.history | bits.connect], [this.moderatorRole, bits.manage | bits.threads], [this.helperRole, bits.manage],
@@ -291,7 +293,7 @@ export class FakeDiscord {
   }
 
   command(user: Snowflake, name = 'clear', options: GivenOptions = {}): string {
-    const typeOf = (name: string, value: GivenOptions[string]): number => (typeof value === 'boolean' ? 5 : typeof value === 'number' ? 4 : name === 'user' ? 6 : name === 'channel' ? 7 : 3);
+    const typeOf = (name: string, value: GivenOptions[string]): number => (typeof value === 'boolean' ? 5 : typeof value === 'number' ? 4 : name === 'user' || name === 'member' ? 6 : name === 'channel' ? 7 : 3);
     const given = Object.entries(options).map(([option, value]) => ({ name: option, type: typeOf(option, value), value }));
     // "schedule add" is the subcommand `add` of `schedule`, whose options are then one level down.
     const [command, sub] = name.split(' ');
@@ -442,8 +444,7 @@ export class FakeDiscord {
     if (kind === 'guilds' && !this.servers.has(id as Snowflake)) return this.#refuse(404, 10004);
     if (kind === 'channels' && !this.servers.has(this.#serverOf(id as Snowflake))) return this.#refuse(403, 50001);
     if (kind === 'guilds' && what === 'members') {
-      const roles = this.memberRoles.get(last as Snowflake);
-      return roles ? { status: 200, body: { user: { id: last }, roles } } : this.#refuse(404, 10007);
+      return this.#member(method, last as Snowflake, body);
     }
     if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles(id as Snowflake) };
     if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived && this.#serverOf(one.parentId) === id).map((one) => this.#thread(one)), members: [] } };
@@ -499,6 +500,23 @@ export class FakeDiscord {
       return { status: 204 };
     }
     return this.#refuse(404, 0);
+  }
+
+  #member(method: string, user: Snowflake, body: unknown): Answer {
+    const roles = this.memberRoles.get(user);
+    if (!roles) return this.#refuse(404, 10007);
+    if (method !== 'GET' && !this.#botMay(method === 'DELETE' ? bits.kick : bits.moderate)) return this.#refuse(403, 50013);
+    if (method === 'DELETE') {
+      this.memberRoles.delete(user);
+      this.timeouts.delete(user);
+      return { status: 204 };
+    }
+    if (method === 'PATCH') {
+      const until = (body as { communication_disabled_until: string | null }).communication_disabled_until;
+      if (until === null) this.timeouts.delete(user);
+      else this.timeouts.set(user, until);
+    }
+    return { status: 200, body: { user: { id: user }, roles, communication_disabled_until: this.timeouts.get(user) ?? null } };
   }
 
   #create(guildId: Snowflake, body: unknown): Answer {

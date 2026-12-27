@@ -3,10 +3,12 @@ import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, 
 import type { DiscordClient } from '../discord/index.ts';
 import { isNotWritable, type SettingRow, type Store, type Tx } from '../store/index.ts';
 
-export type Feature = 'general' | 'clearing';
+export type Feature = 'general' | 'clearing' | 'moderation';
 export interface FeatureConfig {
   general: { logChannelId: ChannelId | null; timeZone: string };
   clearing: Record<string, never>;
+  /** What warnings lead to; none yet. */
+  moderation: { rule: null };
 }
 export interface Setting<F extends Feature> { enabled: boolean; config: FeatureConfig[F]; revision: number }
 export type AllSettings = { [F in Feature]: Setting<F> };
@@ -27,11 +29,12 @@ export interface Settings {
   channelReplaced(tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId): void;
 }
 
-export const features: readonly Feature[] = ['general', 'clearing'];
+export const features: readonly Feature[] = ['general', 'clearing', 'moderation'];
 /** What applies until the first change. */
 const defaults: AllSettings = {
   general: { enabled: true, config: { logChannelId: null, timeZone: 'UTC' }, revision: 0 },
   clearing: { enabled: true, config: {}, revision: 0 },
+  moderation: { enabled: true, config: { rule: null }, revision: 0 },
 };
 
 type Fields = Record<string, unknown>;
@@ -59,6 +62,7 @@ const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Pr
     return ok({ logChannelId: channel as ChannelId | null, timeZone });
   },
   clearing: (value) => (isFields(value) ? ok({}) : wrong('config', 'is missing')),
+  moderation: (value) => (isFields(value) ? ok({ rule: null }) : wrong('config', 'is missing')),
 };
 
 export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {
@@ -92,7 +96,7 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
     async view(actor) {
       const allowed = await access.check(actor, 'manageSettings');
       if (!allowed.ok) return allowed;
-      return ok({ general: read(actor.guildId, 'general'), clearing: read(actor.guildId, 'clearing') });
+      return ok({ general: read(actor.guildId, 'general'), clearing: read(actor.guildId, 'clearing'), moderation: read(actor.guildId, 'moderation') });
     },
     async change(actor, feature, next, revision) {
       const allowed = await access.check(actor, 'manageSettings');

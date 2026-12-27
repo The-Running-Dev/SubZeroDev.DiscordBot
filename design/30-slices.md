@@ -233,7 +233,7 @@ Acceptance:
 Out of scope: schedules that recreate channels
 
 ## S15 — Timeout, kick and slow mode
-Status: todo
+Status: done
 Delivers: Moderators can time out a member, end a timeout early, kick, and set a channel's slow mode, by command or dashboard.
 Touches: store, discord, access, moderation, commands, web, app
 Depends on: S11

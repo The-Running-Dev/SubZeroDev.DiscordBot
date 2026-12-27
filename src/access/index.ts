@@ -2,12 +2,17 @@ import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type R
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 /** `viewServer` is being a member; for a channel, being able to see it. */
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'timeout' | 'kick' | 'slowMode';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'notInServer' }
+  /** The person acted on ranks as high as, or higher than, the one acting. */
+  | { code: 'actorOutranked' }
+  | { code: 'botOutranked' }
+  /** The server owner, the bot, or the one acting. */
+  | { code: 'protectedMember' }
   /** Discord could not be asked, so the answer is not known. Before `until`, asking again does not help. */
   | { code: 'cannotCheck'; until?: Millis });
 
@@ -16,6 +21,8 @@ export interface Access {
   check(actor: Actor, cap: Capability, channel?: ChannelId, lane?: Lane): Promise<Result<void, AccessError>>;
   checkBot(guild: GuildId, cap: Capability, channel?: ChannelId): Result<void, AccessError>;
   botLacks(guild: GuildId, cap: Capability, channel?: ChannelId): DiscordPermission[];
+  /** Whether this person, and the bot, may act on that one. Someone who is not in the server passes. */
+  checkRank(actor: Actor, member: UserId): Promise<Result<void, AccessError>>;
   /**
    * Whether the bot could give a new channel the same rules as this one. Discord lets a bot set only permissions it has itself in the whole server, and
    * Manage Permissions only as an administrator.
@@ -27,14 +34,15 @@ export interface Access {
   visibleGuilds(user: UserId, candidates: GuildId[]): Promise<GuildId[]>;
 }
 
-/** Everything the bot asks to be allowed when it is invited: what clearing needs, and sending messages. */
-export const invitePermissions = 17180994576n;
+/** Everything the bot asks to be allowed when it is invited: what clearing needs, sending messages, Timeout Members and Kick Members. */
+export const invitePermissions = 1116692622354n;
 
 const administrator = 1n << 3n;
 /** For a whole server, the same permission is called Manage Roles. */
 const managePermissions = 1n << 28n;
 const bits: Record<DiscordPermission, bigint> = {
   manageChannels: 1n << 4n, manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
+  timeoutMembers: 1n << 40n, kickMembers: 1n << 1n,
 };
 const everything = ~0n;
 /** Timeout, Kick and Ban Members. Any one of them is enough to read what the bot has done. */
@@ -48,18 +56,24 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   /** Or a permission to moderate members: see `moderates`. */
   viewHistory: ['manageServer'],
   viewServer: [],
+  timeout: ['timeoutMembers'],
+  kick: ['kickMembers'],
+  slowMode: ['viewChannel', 'manageChannels'],
 };
 /** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
 export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPermission[] =>
   [
     ...needs[cap],
     ...(kind !== undefined && cap === 'viewServer' ? (['viewChannel'] as const) : []),
-    ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : []),
+    ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel' || cap === 'slowMode') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : []),
   ];
 
 /** The permissions a command needs before Discord shows it to someone. */
 export const manageMessages = bits.manageMessages;
 export const manageServer = bits.manageServer;
+export const manageChannels = bits.manageChannels;
+export const timeoutMembers = bits.timeoutMembers;
+export const kickMembers = bits.kickMembers;
 
 /** Follows the order Discord documents: server roles, then the channel's rules for everyone, for roles, for the member. */
 export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>, member: MemberView, channel: ChannelView | null, now: number): bigint {
@@ -131,6 +145,19 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
     botLacks(guildId, cap, channelId) {
       const guild = discord.guild(guildId);
       return guild ? lacks(guild, guild.self, cap, channelId) : needed(cap);
+    },
+    async checkRank(actor, target) {
+      const picture = discord.guild(actor.guildId);
+      if (!picture?.available) return cannotCheck();
+      if (target === actor.userId || target === picture.self.userId || target === picture.ownerId) return fail({ module: 'access', code: 'protectedMember' } as const);
+      const [mine, theirs] = await Promise.all([memberNow(actor, undefined), discord.fetchMember(actor.guildId, target)]);
+      if (!mine.ok) return mine.error.code === 'notFound' ? fail({ module: 'access', code: 'notInServer' } as const) : cannotCheck(mine.error);
+      if (!theirs.ok) return theirs.error.code === 'notFound' ? ok(undefined) : cannotCheck(theirs.error);
+      const guild = discord.guild(actor.guildId);
+      if (!guild?.available) return cannotCheck();
+      const rank = (member: MemberView): number => Math.max(0, ...member.roleIds.map((role) => guild.roles.get(role)?.position ?? 0));
+      if (actor.userId !== guild.ownerId && rank(theirs.value) >= rank(mine.value)) return fail({ module: 'access', code: 'actorOutranked' } as const);
+      return rank(theirs.value) >= rank(guild.self) ? fail({ module: 'access', code: 'botOutranked' } as const) : ok(undefined);
     },
     canCopyRules(guildId, channelId) {
       const guild = discord.guild(guildId);
