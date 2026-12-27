@@ -38,9 +38,9 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   recreateChannel: ['viewChannel', 'manageChannels'],
   manageSettings: ['manageServer'],
 };
-/** The chat of a voice channel is closed to those who may not connect. Clearing a forum means deleting threads. */
+/** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
 export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPermission[] =>
-  [...needs[cap], ...(cap !== 'clearInPlace' ? [] : kind === 'voice' ? (['connect'] as const) : kind === 'forum' ? (['manageThreads'] as const) : [])];
+  [...needs[cap], ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : [])];
 
 /** The permissions a command needs before Discord shows it to someone. */
 export const manageMessages = bits.manageMessages;

@@ -46,7 +46,8 @@ that has not been started an hour after you confirmed is left alone, and the rep
 **To empty a channel at once, however full it is,** use `method: recreate`. The bot makes a new channel with the same name, place,
 settings and permissions, and then deletes the old one with everything in it. The new channel has a new ID: links to the old one,
 its webhooks, its invites and its pinned messages are gone, and other bots may have to be told about it. You and the bot need Manage
-Channels. A channel with a permission rule that the bot may not set, because it lacks that permission itself, cannot be recreated;
+Channels, and Connect for a voice channel. If someone changes the old channel meanwhile, the new one is made again with the change.
+A channel with a permission rule that the bot may not set, because it lacks that permission itself, cannot be recreated;
 neither can the rules or updates channel of a Community server. If anything goes wrong before the old channel is deleted, it stays as it was.
 
 With `skip-confirmation`, the clear starts at once: nothing is counted, and nobody is asked.

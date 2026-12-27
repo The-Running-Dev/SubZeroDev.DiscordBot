@@ -4,6 +4,16 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S8: Recreating a voice channel also needs Connect
+Context: The contract lists View Channel and Manage Channels for recreating. Discord takes away Manage Channels in a voice channel where Connect is denied, without showing it in the permissions themselves.
+Chosen: The person and the bot also need Connect in a voice or stage channel, as for clearing it in place.
+Rejected: **Following the contract to the letter** — someone could delete and remake a voice channel that Discord itself would not let them delete.
+
+### 2026-12-27 — S8: A channel changed while it is being recreated is made again
+Context: The new channel is a copy of the old one as it was at the start. Waiting for Discord can take up to an hour, and someone can change the old channel's permissions meanwhile.
+Chosen: The old channel is read once more right before it is deleted. If anything but its name or place differs, the new channel is removed and made again like the old one is now. A new name is taken over. Once a deletion was sent, nothing is compared, because it may still take effect.
+Rejected: **Keeping the copy** — a channel made private in the meantime would come back open to everyone. **Giving up** — the person would have to start again for a small change. **Changing the new channel to match** — a second way of setting everything, with failures of its own.
+
 ### 2026-12-27 — S7: Several channels are named by mentioning them in one text option
 Context: The slices ask for a list of channels or a category in one command, not how they are named. A Discord channel option takes exactly one channel.
 Chosen: `channel` also takes a category, and a second option, `channels`, takes text with any number of mentioned channels and categories. Given together, both count. Text that is not a mention or an ID is refused, never guessed.

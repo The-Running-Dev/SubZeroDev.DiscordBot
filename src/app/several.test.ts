@@ -301,14 +301,14 @@ test('S7.4: before its first deletion a channel is saved as started, so a restar
   const { discord, folder, ask, report } = await several(t);
   // Voice channels have no threads, whose step saves on its own before anything is deleted.
   const voice = discord.addChannel('talk', { type: 2 });
-  discord.post(3, { to: voice });
+  discord.post(3, { to: voice, daysOld: 1 });
   const saved: unknown[] = [];
   discord.intercept = (r) => {
     if (r.path.endsWith('/bulk-delete')) saved.push(...rows(folder, 'SELECT t.state, c.status FROM clear_target t JOIN clear c ON c.id = t.clear_id'));
     return null;
   };
   const { token } = await ask(discord.moderator, 'clear', { channel: voice.id, 'skip-confirmation': true });
-  await report(token);
+  assert.match(await report(token), /^Deleted 3 /);
   assert.deepEqual(saved.map((row) => ({ ...(row as object) })), [{ state: 'running', status: 'running' }]);
 });
 

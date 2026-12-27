@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type { Access } from '../access/index.ts';
 import { type ChannelId, timeOf } from '../core/index.ts';
-import type { DiscordError } from '../discord/index.ts';
+import type { ChannelSnapshot, DiscordError } from '../discord/index.ts';
 import type { StoredFailure, Tx } from '../store/index.ts';
 import type { Ending, Work } from './engine.ts';
 import { type ClearingParts, hasBegun } from './index.ts';
@@ -31,6 +32,12 @@ function refusalOf(error: DiscordError): StoredFailure {
   const discordCode = 'discordCode' in error ? error.discordCode : 0;
   if (discordCode === tooManyChannels) return { code: 'channelLimit' };
   return discordCode === requiredForCommunity ? { code: 'protectedChannel' } : { code: 'rejected', discordCode };
+}
+
+/** Whether a channel like the first is still like the second. A new name is only taken over, and the place shifts when other channels move. */
+function isAlike(a: ChannelSnapshot, b: ChannelSnapshot): boolean {
+  const compared = ({ name: _, position: __, overwrites, ...rest }: ChannelSnapshot) => ({ ...rest, overwrites: overwrites.toSorted((x, y) => x.id.localeCompare(y.id)) });
+  return isDeepStrictEqual(compared(a), compared(b));
 }
 
 /**
@@ -88,21 +95,31 @@ export function createRecreating({ log, pace, channelReplaced }: ClearingParts, 
   }
 
   /** Once the deleting has begun, only the end of the program or a refusal stops it: not a cancel, and not the hour. */
-  async function deleteOld(work: Work, late: AbortSignal, signal: AbortSignal): Promise<Ending | 'stopped' | 'deleted'> {
+  async function deleteOld(work: Work, late: AbortSignal, signal: AbortSignal): Promise<Ending | 'stopped' | 'deleted' | 'changed'> {
     const { clear, target, requests, reason } = work;
     for (let failures = 0; ;) {
       const begun = hasBegun(target);
       const halt = begun ? signal : work.halt;
       const until = begun ? signal : AbortSignal.any([halt, late]);
-      const old = begun ? await exists(work, target.channelId, until) : true;
-      if (old === false) return 'deleted';
-      const spare = target.replacementId !== null && await exists(work, target.replacementId, until);
-      if (spare === false) return failed({ code: 'replacementGone' });
+      if (target.replacementId === null) return failed({ code: 'replacementGone' });
+      if (begun && await exists(work, target.channelId, until) === false) return 'deleted';
       const problem = await problemBefore({ ...work, halt }, begun ? null : late);
       if (problem) return problem;
+      // Asked last and only once, because the check above can wait for long, and either channel can change meanwhile.
+      const [spare, old] = await Promise.all([target.replacementId, target.channelId].map((id) => requests.snapshotChannel(id)));
+      if (!spare || !old) throw new Error('both channels are looked at');
+      if (!spare.ok && isGone(spare.error)) return failed({ code: 'replacementGone' });
+      if (!old.ok && isGone(old.error)) return 'deleted';
+      if (until.aborted) continue;
+      const seen = (spare.ok || !isPassing(spare.error)) && (old.ok || !isPassing(old.error));
+      // After a deletion without an answer the new channel stays, because the old one can still go.
+      if (!begun && old.ok && target.snapshot) {
+        if (!isAlike(old.value, target.snapshot)) return 'changed';
+        target.snapshot = { ...target.snapshot, name: old.value.name };
+      }
       const possible = access.checkBot(clear.guildId, 'recreateChannel', target.channelId);
       if (!possible.ok && possible.error.code === 'botMissing') return failed({ code: 'forbidden', capability: 'recreateChannel' });
-      if (possible.ok) {
+      if (seen && possible.ok) {
         target.phase = 'deleteOld';
         // Not saved later than it was decided: the checks are made again after a wait.
         if (!begun && !saveNow((tx) => tx.clears.saveTarget(target))) {
@@ -121,7 +138,8 @@ export function createRecreating({ log, pace, channelReplaced }: ClearingParts, 
   }
 
   /** Leaves the server as it was. If the old channel is gone after all, the new one takes its place instead. */
-  async function undo(work: Work, ending: Ending, signal: AbortSignal): Promise<Ending | 'stopped'> {
+  async function undo<E extends Ending | 'changed'>(work: Work, after: E, signal: AbortSignal): Promise<Ending | E | 'stopped'> {
+    let ending: Ending | E = after;
     const { target, requests, reason } = work;
     const { temporaryTag, createAfter } = target;
     if (temporaryTag === null || createAfter === null) return ending;
@@ -179,15 +197,24 @@ export function createRecreating({ log, pace, channelReplaced }: ClearingParts, 
   return async (work: Work, late: AbortSignal, signal: AbortSignal): Promise<Ending | 'stopped'> => {
     const { target, halt } = work;
     const cancelled: Ending = { state: 'cancelled', failure: null };
-    if (target.phase === 'create') {
-      const made = await makeNew(work, AbortSignal.any([halt, late]));
-      if (made === null) return signal.aborted ? 'stopped' : undo(work, halt.aborted ? cancelled : { state: 'cancelled', failure: { code: 'expired' } }, signal);
-      if (made !== 'made') return undo(work, made, signal);
-    }
-    if (target.phase !== 'finish') {
+    const until = AbortSignal.any([halt, late]);
+    for (let rounds = 1; ; rounds += 1) {
+      if (target.phase === 'create') {
+        const made = await makeNew(work, until);
+        if (made === null) return signal.aborted ? 'stopped' : undo(work, halt.aborted ? cancelled : { state: 'cancelled', failure: { code: 'expired' } }, signal);
+        if (made !== 'made') return undo(work, made, signal);
+      }
+      if (target.phase === 'finish') return finish(work, signal);
       const deleted = await deleteOld(work, late, signal);
-      if (deleted !== 'deleted') return signal.aborted ? 'stopped' : undo(work, deleted === 'stopped' ? cancelled : deleted, signal);
+      if (deleted === 'deleted') return finish(work, signal);
+      if (signal.aborted) return 'stopped';
+      const undone = await undo(work, deleted === 'stopped' ? cancelled : deleted, signal);
+      if (undone !== 'changed') return undone;
+      // Someone changed the old channel, so the new one is made again, like the old one is now.
+      log('info', 'clear.channelChanged', { clearId: work.clear.id, channelId: target.channelId, rounds });
+      Object.assign(target, { snapshot: null, temporaryTag: null, createAfter: null });
+      if (!(await work.saved(signal))) return 'stopped';
+      await waitAfter(rounds, pace, until);
     }
-    return finish(work, signal);
   };
 }

@@ -159,6 +159,119 @@ test('S8.3: when someone deletes the new channel first, the old one stays', asyn
   assert.deepEqual([discord.requests.some(isDeleteOf(old.id)), named(discord, 'plans'), old.messages.length], [false, [old], 5]);
 });
 
+test('S8.3: when the new channel is deleted while the last check of the requester waits for Discord, the old one stays', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let failures = 0;
+  discord.intercept = (r) => {
+    const [made] = temporary(discord);
+    if ((!made && failures === 0) || failures === 8 || r.path !== `/guilds/100/members/${discord.moderator}`) return null;
+    failures += 1;
+    if (made) discord.removeChannel(made);
+    return refused(503, 0);
+  };
+  assert.match(await end(await go()), /The new channel was deleted before it could take the place/);
+  assert.deepEqual([failures, discord.requests.some(isDeleteOf(old.id)), named(discord, 'plans'), old.messages.length], [8, false, [old], 5]);
+});
+
+test('S8.3: nothing is deleted while Discord does not say whether the new channel is there', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let failures = 0;
+  discord.intercept = (r) => {
+    const [made] = temporary(discord);
+    if (!made || failures === 8 || r.method !== 'GET' || r.path !== `/channels/${made.id}`) return null;
+    failures += 1;
+    assert.equal(discord.requests.some(isDeleteOf(old.id)), false);
+    return refused(503, 0);
+  };
+  assert.match(await end(await go()), /^Replaced/);
+  assert.equal(failures, 8);
+});
+
+test('S8.3: a cancel while the two channels are looked at a last time is not too late', async (t) => {
+  const { discord, old, go, ask } = await recreating(t);
+  let looked = false;
+  discord.intercept = async (r) => {
+    const [made] = temporary(discord);
+    if (looked || !made || r.method !== 'GET' || r.path !== `/channels/${made.id}`) return null;
+    looked = true;
+    const listed = await ask(discord.moderator, 'clears');
+    discord.press(discord.moderator, listed.reply.buttons.find((b) => b.label.startsWith('Cancel'))?.id ?? '', listed.token);
+    await until('the cancelling to be saved', async () => /Cancelling/.test((await ask(discord.moderator, 'clears')).reply.text));
+    return null;
+  };
+  await go();
+  await until('the end', async () => /Cancelled\. Nothing was changed\./.test((await ask(discord.moderator, 'clears')).reply.text));
+  assert.deepEqual([discord.requests.some(isDeleteOf(old.id)), named(discord, 'plans'), temporary(discord)], [false, [old], []]);
+});
+
+for (const { name, change } of [
+  { name: 'its rules', change: { overwrites: [...rules, { id: '500' as Snowflake, type: 1 as const, allow: '0', deny: String(bits.view) }] } },
+  { name: 'its topic', change: { properties: { ...properties, topic: 'Something else' } } },
+  { name: 'its category', change: { parentId: null } },
+]) {
+  test(`S8.1: when someone changes ${name} during the recreate, the new channel gets the change too`, async (t) => {
+    const { discord, old, go, end } = await recreating(t);
+    let changed = false;
+    discord.intercept = () => {
+      if (changed || !temporary(discord)[0]) return null;
+      changed = true;
+      Object.assign(old, change);
+      return null;
+    };
+    assert.match(await end(await go()), /^Replaced/);
+    const [made, ...more] = named(discord, 'plans');
+    assert.ok(made && made.id !== old.id);
+    assert.deepEqual({ ...made, id: old.id }, { ...old, messages: [] });
+    assert.deepEqual([more, temporary(discord), discord.requests.filter(isCreate).length], [[], [], 2]);
+  });
+}
+
+test('S8.1: permission rules that Discord gives in another order are no change', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  discord.intercept = () => {
+    if (temporary(discord)[0]) old.overwrites = rules.toReversed();
+    return null;
+  };
+  assert.match(await end(await go()), /^Replaced/);
+  assert.equal(discord.requests.filter(isCreate).length, 1);
+});
+
+test('S8.1: a change is not missed when Discord does not answer at first how the old channel is', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let failures = 0;
+  discord.intercept = (r) => {
+    if (failures === 4 || !temporary(discord)[0] || r.method !== 'GET' || r.path !== `/channels/${old.id}`) return null;
+    failures += 1;
+    old.properties = { ...properties, topic: 'Something else' };
+    return refused(503, 0);
+  };
+  assert.match(await end(await go()), /^Replaced/);
+  assert.deepEqual([failures, named(discord, 'plans')[0]?.properties.topic], [4, 'Something else']);
+});
+
+test('S8.3: once a deletion was sent, a change to the old channel does not remove the new one', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let lost = false;
+  discord.intercept = (r) => {
+    if (lost || !isDeleteOf(old.id)(r)) return null;
+    lost = true;
+    old.properties = { ...properties, topic: 'Something else' };
+    return refused(502, 0);
+  };
+  assert.match(await end(await go()), /^Replaced/);
+  assert.deepEqual([named(discord, 'plans').length, discord.requests.filter(isCreate).length], [1, 1]);
+});
+
+test('S8.1: a new name given during the recreate is taken over, without making the channel again', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  discord.intercept = () => {
+    if (temporary(discord)[0]) old.name = 'new-plans';
+    return null;
+  };
+  assert.match(await end(await go()), /^Replaced/);
+  assert.deepEqual([named(discord, 'new-plans').length, named(discord, 'plans').length, discord.requests.filter(isCreate).length], [1, 0, 1]);
+});
+
 test('S8.3: when someone deletes the old channel first, the new one is not removed but takes its place', async (t) => {
   const { discord, old, go, end } = await recreating(t);
   discord.intercept = (r) => {
@@ -337,6 +450,13 @@ test('S8.7: recreating needs Manage Channels from the person and from the bot', 
   discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.helperRole, 'Helper', 2) });
   allowChannels(discord, false);
   assert.match(await refusal({ channel: old.id }), /^I need .*Manage Channels/);
+});
+
+test('S8.7: recreating a voice channel also needs Connect, from the person and from the bot', async (t) => {
+  const { discord, refusal } = await recreating(t);
+  const closedTo = (id: Snowflake, type: 0 | 1) => discord.addChannel(`closed-${id}`, { type: 2, overwrites: [{ id, type, allow: '0', deny: String(1n << 20n) }] });
+  assert.match(await refusal({ channel: closedTo(discord.moderator, 1).id }), /^You need .*Connect/);
+  assert.match(await refusal({ channel: closedTo(discord.botId, 1).id }), /^I need .*Connect/);
 });
 
 test('S8.8: when the last rename is refused, the report says so', async (t) => {
