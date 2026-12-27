@@ -94,7 +94,7 @@ Acceptance:
 Out of scope: filtering by text, links, attachments, embeds or polls
 
 ## S6 — Forums
-Status: todo
+Status: done
 Delivers: Clearing a forum removes its posts, and filters pick whole posts by who started them and when.
 Touches: discord, access, clearing, commands
 Depends on: S5

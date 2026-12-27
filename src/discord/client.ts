@@ -1,10 +1,10 @@
 import { type SessionInfo, WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
   type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, type APIThreadChannel,
-  ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType, GatewayCloseCodes,
+  ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ChannelFlags, ChannelType, ComponentType, GatewayCloseCodes,
   GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
   MessageFlags, MessageType, type RESTGetAPIChannelMessagesPinsResult, type RESTGetAPIChannelThreadsArchivedPublicResult,
-  type RESTGetAPIGuildThreadsResult, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
+  type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
 import { channelView, memberView, Picture, rolesView } from './picture.ts';
@@ -25,6 +25,8 @@ export interface DiscordRequests {
   /** `before` is the `next` of the page before. */
   listThreads(parent: ChannelId, set: ThreadSet, before: string | null): Answer<Page<ThreadView>>;
   getThread(id: ChannelId): Answer<ThreadView>;
+  /** Who wrote the first message of a post in a forum. Null when that message is gone. */
+  threadStarter(id: ChannelId): Answer<{ authorId: UserId; fromBot: boolean } | null>;
   setThreadArchived(id: ChannelId, archived: boolean, reason: string): Answer<void>;
   /** Without Read Message History the answer is always false. */
   hasPins(c: ChannelId): Answer<boolean>;
@@ -38,7 +40,7 @@ export interface DiscordRequests {
 /** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
 export interface InteractionView {
   id: Snowflake; guildId: GuildId; channelId: ChannelId; userId: UserId;
-  /** `options` holds only those that were given. A person is given as their ID. */
+  /** `options` holds only those that were given. A person or a channel is given as its ID. */
   what: { kind: 'command'; name: string; options: ReadonlyMap<string, string | number | boolean> } | { kind: 'choice'; id: string };
   /** Sets the private reply; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
   update(message: OutgoingMessage): Answer<void>;
@@ -47,7 +49,7 @@ export interface InteractionView {
 }
 
 /** Discord refuses a number below `minimum` and a text that is not one of the `choices`. */
-export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text'; minimum?: number; choices?: { name: string; value: string }[] }
+export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text' | 'channel'; minimum?: number; choices?: { name: string; value: string }[] }
 /** Without `neededPermissions`, Discord shows the command to everyone. */
 export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[] }
 
@@ -80,10 +82,15 @@ export interface DiscordClient {
   requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests;
 }
 
+const isFromBot = (m: APIMessage): boolean => m.author.bot === true || m.webhook_id !== undefined;
+
 const optionTypes = {
   switch: ApplicationCommandOptionType.Boolean, number: ApplicationCommandOptionType.Integer,
   person: ApplicationCommandOptionType.User, text: ApplicationCommandOptionType.String,
+  channel: ApplicationCommandOptionType.Channel,
 } as const;
+/** The channels Discord offers for an option of the kind `channel`: those that can be cleared. */
+const offered = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildForum];
 const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
   MessageType.ThreadStarterMessage,
@@ -100,8 +107,9 @@ function threadView(c: APIThreadChannel): ThreadView {
   const id = c.id as ChannelId;
   const created = c.thread_metadata?.create_timestamp;
   return {
-    id, parentId: c.parent_id as ChannelId, createdAt: (created ? Date.parse(created) : timeOf(id)) as Millis,
-    archived: c.thread_metadata?.archived ?? false, locked: c.thread_metadata?.locked ?? false, newestMessageId: (c.last_message_id ?? null) as MessageId | null,
+    id, parentId: c.parent_id as ChannelId, ownerId: c.owner_id as UserId, createdAt: (created ? Date.parse(created) : timeOf(id)) as Millis,
+    archived: c.thread_metadata?.archived ?? false, locked: c.thread_metadata?.locked ?? false,
+    pinned: ((c.flags ?? 0) & ChannelFlags.Pinned) !== 0, newestMessageId: (c.last_message_id ?? null) as MessageId | null,
   };
 }
 
@@ -255,7 +263,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       const found = await send<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
       return found.ok ? ok(found.value.map((m): MessageView => ({
         id: m.id as MessageId, pinned: m.pinned, deletable: !undeletable.has(m.type), starter: m.type === MessageType.ThreadStarterMessage,
-        authorId: m.author.id as UserId, fromBot: m.author.bot === true || m.webhook_id !== undefined,
+        authorId: m.author.id as UserId, fromBot: isFromBot(m),
       }))) : found;
     },
     async bulkDelete(c, ids, reason, halt) {
@@ -278,6 +286,12 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     async getThread(id) {
       const found = await send<APIThreadChannel>('get', Routes.channel(id));
       return found.ok ? ok(threadView(found.value)) : found;
+    },
+    async threadStarter(id) {
+      // The first message of a post has the ID of the post.
+      const found = await send<APIMessage>('get', Routes.channelMessage(id, id));
+      if (found.ok) return ok({ authorId: found.value.author.id as UserId, fromBot: isFromBot(found.value) });
+      return found.error.code === 'notFound' && found.error.discordCode === RESTJSONErrorCodes.UnknownMessage ? ok(null) : found;
     },
     async setThreadArchived(id, archived, reason) {
       return nothing(await send('patch', Routes.channel(id), { body: { archived }, reason, repeatable: true }));
@@ -343,6 +357,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
           options: (c.options ?? []).map((o) => ({
             type: optionTypes[o.kind], name: o.name, description: o.description,
             ...(o.minimum === undefined ? {} : { min_value: o.minimum }), ...(o.choices ? { choices: o.choices } : {}),
+            ...(o.kind === 'channel' ? { channel_types: offered } : {}),
           })),
           contexts: [InteractionContextType.Guild], integration_types: [ApplicationIntegrationType.GuildInstall],
         })),

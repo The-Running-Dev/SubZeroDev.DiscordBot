@@ -12,14 +12,14 @@ export const optionOf = {
 const example = '2026-12-31 or 2026-12-31 18:00';
 export const filterOptions: CommandOption[] = [
   { name: optionOf.lastN, kind: 'number', minimum: 1, description: 'Only this many: the newest that match the other options.' },
-  { name: optionOf.authorId, kind: 'person', description: 'Only messages from this person or bot.' },
+  { name: optionOf.authorId, kind: 'person', description: 'Only messages from this person or bot. In a forum: only posts they started.' },
   {
-    name: optionOf.authorKind, kind: 'text', description: 'Only messages from bots, or only from people.',
+    name: optionOf.authorKind, kind: 'text', description: 'Only messages from bots, or only from people. In a forum: only posts they started.',
     choices: [{ name: 'bots, apps and webhooks', value: 'bots' }, { name: 'people', value: 'people' }],
   },
-  { name: optionOf.before, kind: 'text', description: `Only messages sent before this moment in UTC: ${example}. No time means 00:00.` },
-  { name: optionOf.after, kind: 'text', description: `Only messages sent after this moment in UTC: ${example}. No time means 00:00.` },
-  { name: optionOf.keepPinned, kind: 'switch', description: 'Pinned messages stay, and so do threads that have one.' },
+  { name: optionOf.before, kind: 'text', description: `Only what was sent before this moment in UTC: ${example}. No time means 00:00.` },
+  { name: optionOf.after, kind: 'text', description: `Only what was sent after this moment in UTC: ${example}. No time means 00:00.` },
+  { name: optionOf.keepPinned, kind: 'switch', description: 'Pinned messages and posts stay, and so do threads and posts that have a pinned message.' },
 ];
 
 /** Reads `2026-12-31` (its first moment) and `2026-12-31 18:00`, in UTC. Null for anything else, also for a day that does not exist. */
@@ -62,12 +62,15 @@ export function invalidText(field: keyof ClearFilter): string {
   return `\`${optionOf[field]}\` cannot be used like this. Nothing was deleted.`;
 }
 
-/** Such as "the newest 10 messages from people sent after …, except pinned ones". `where` is the channel. */
-export function describe({ lastN, authorId, authorKind, before, after, keepPinned }: ClearFilter, where: string): string {
+/** Such as "the newest 10 messages from people sent after …, except pinned ones". `where` is the channel; a forum has posts. */
+export function describe({ lastN, authorId, authorKind, before, after, keepPinned }: ClearFilter, where: string, inForum: boolean): string {
+  const one = inForum ? 'post' : 'message';
+  const by = inForum ? ' started by' : ' from';
   const moment = (at: Millis): string => `<t:${Math.trunc(at / 1000)}:f>`;
-  const what = lastN === undefined ? 'every message' : lastN === 1 ? 'the newest message' : `the newest ${lastN.toLocaleString('en-US')} messages`;
-  const from = authorId !== undefined ? ` from <@${authorId}>` : authorKind === 'bots' ? ' from bots, apps and webhooks' : authorKind === 'people' ? ' from people' : '';
+  const what = lastN === undefined ? `every ${one}` : lastN === 1 ? `the newest ${one}` : `the newest ${lastN.toLocaleString('en-US')} ${one}s`;
+  const from = authorId !== undefined ? `${by} <@${authorId}>` : authorKind === 'bots' ? `${by} bots, apps and webhooks` : authorKind === 'people' ? `${by} people` : '';
   const when = [...(after === undefined ? [] : [`after ${moment(after)}`]), ...(before === undefined ? [] : [`before ${moment(before)}`])];
+  const sent = !inForum ? ' sent' : from === '' ? ' started' : '';
   const pinned = !keepPinned ? ', pinned ones included' : lastN === undefined ? ', except pinned ones' : ', not counting pinned ones, which stay';
-  return `${what}${from}${when.length === 0 ? '' : ` sent ${when.join(' and ')}`} in ${where}${pinned}`;
+  return `${what}${from}${when.length === 0 ? '' : `${sent} ${when.join(' and ')}`} in ${where}${pinned}`;
 }

@@ -1,13 +1,14 @@
 import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, needed } from '../access/index.ts';
 import { type Clearing, type ClearingError, type ClearPreview, type ClearView, isWipe, type RoughCount } from '../clearing/index.ts';
-import type { Actor, ChannelId, EntityId, Log } from '../core/index.ts';
+import { type Actor, type ChannelId, type EntityId, type Log, parseSnowflake } from '../core/index.ts';
 import type { CommandDefinition, DiscordClient, InteractionView } from '../discord/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 
+const channelOption = 'channel';
 export const definitions: CommandDefinition[] = [
   {
     name: 'clear', description: 'Delete all messages in this channel, or only some. Shows what will happen first.', neededPermissions: manageMessages,
-    options: filterOptions,
+    options: [{ name: channelOption, kind: 'channel', description: 'The channel or forum to clear. Without this, it is the channel you are in.' }, ...filterOptions],
   },
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
@@ -23,20 +24,34 @@ const permissionNames: Record<DiscordPermission, string> = {
 const list = (permissions: readonly DiscordPermission[]): string => permissions.map((p) => `**${permissionNames[p]}**`).join(', ');
 const counted = (count: number, one: string): string => `${count.toLocaleString('en-US')} ${one}${count === 1 ? '' : 's'}`;
 const messages = (count: number): string => counted(count, 'message');
+const posts = (count: number): string => counted(count, 'post');
 
-function countText(count: RoughCount | null): string {
+function countText(count: RoughCount | null, inForum: boolean): string {
   if (count === null) return 'I could not count them in time.';
-  if (count.items > 0) return `Right now that is ${count.atLeast ? 'at least ' : ''}${messages(count.items)}.`;
-  return count.atLeast ? 'I found none among the newest messages, and did not look further back yet.' : 'Right now there are none.';
+  if (count.items > 0) return `Right now that is ${count.atLeast ? 'at least ' : ''}${(inForum ? posts : messages)(count.items)}.`;
+  return count.atLeast ? `I found none among the newest ${inForum ? 'posts' : 'messages'}, and did not look further back yet.` : 'Right now there are none.';
+}
+
+function forumPreviewText(filter: ClearPreview['filter'], where: string, count: RoughCount | null): string {
+  return [
+    `Delete ${describe(filter, where, true)}?`,
+    countText(count, true),
+    'Method: in place. The forum stays, and these posts are deleted with all their replies, also those by other people.',
+    `One with something ${filter.keepPinned ? 'pinned or ' : ''}posted after you confirm stays, with only that.${filter.keepPinned ? ' Pinned posts stay as they are.' : ''}`,
+    ...(filter.authorKind === undefined ? [] : ['A post whose first message is gone stays too, because I cannot tell who started it.']),
+    'Anything posted after you confirm stays. **Deleted posts cannot be brought back.**',
+  ].join('\n');
 }
 
 function previewText(preview: ClearPreview): string {
   const pinned = preview.filter.keepPinned;
   const where = preview.channels.map((c) => `<#${c.id}>`).join(', ');
+  const forum = preview.channels.find((c) => c.kind === 'forum');
+  if (forum) return forumPreviewText(preview.filter, where, forum.count);
   const threads = preview.channels.filter((c) => c.kind !== 'voice');
   return [
-    `Delete ${describe(preview.filter, where)}?`,
-    [...preview.channels.map((c) => countText(c.count)), ...(threads.length === 0 ? [] : ['Messages in threads are not counted.'])].join(' '),
+    `Delete ${describe(preview.filter, where, false)}?`,
+    [...preview.channels.map((c) => countText(c.count, false)), ...(threads.length === 0 ? [] : ['Messages in threads are not counted.'])].join(' '),
     'Method: in place. The channel stays, and its messages are deleted. Those older than 14 days go one at a time, which is slow.',
     ...(threads.length === 0 ? [] : [!isWipe(preview.filter) ? 'Threads and what is in them stay.' : threads.some((c) => c.threadsKept)
       ? 'Threads stay as they are, because you do not have **Manage Threads**.'
@@ -49,10 +64,17 @@ type Lacks = (cap: Capability, channel: ChannelId) => DiscordPermission[];
 
 function clearText(view: ClearView, lacks: Lacks): string {
   return view.targets.map((t) => {
-    const count = `${t.countIsMinimum ? 'at least ' : ''}${messages(t.deleted)}${t.threadsDeleted > 0 ? ` and ${counted(t.threadsDeleted, 'thread')}` : ''}`;
+    const inForum = t.kind === 'forum';
+    const items = inForum
+      ? `${posts(t.threadsDeleted)}${t.deleted > 0 ? ` and ${messages(t.deleted)} in posts that stay` : ''}`
+      : `${messages(t.deleted)}${t.threadsDeleted > 0 ? ` and ${counted(t.threadsDeleted, 'thread')}` : ''}`;
+    const count = `${t.countIsMinimum ? 'at least ' : ''}${items}`;
     if (view.finishedAt === null) return `${t.state === 'cancelled' ? 'Cancelling the clear of' : 'Clearing'} <#${t.channelId}>: ${count} deleted so far.`;
     const lines = [`Deleted ${count} from <#${t.channelId}>.`];
-    if (t.threadsKept > 0) lines.push(`${counted(t.threadsKept, 'thread')} kept, for something newer${view.filter.keepPinned ? ' or pinned' : ''}.`);
+    if (t.threadsKept > 0) {
+      const unknown = inForum && view.filter.authorKind !== undefined ? ', or because the first message is gone' : '';
+      lines.push(`${(inForum ? posts : (n: number) => counted(n, 'thread'))(t.threadsKept)} kept, for something newer${view.filter.keepPinned ? ' or pinned' : ''}${unknown}.`);
+    }
     if (t.undeletable > 0) lines.push(`${messages(t.undeletable)} could not be deleted.`);
     if (t.failure?.code === 'forbidden') {
       // What the bot remembers can be a moment behind Discord; then it names all that clearing needs.
@@ -64,11 +86,11 @@ function clearText(view: ClearView, lacks: Lacks): string {
     if (view.clean && !isWipe(view.filter)) lines.push('Everything else was left alone.');
     else if (view.clean) {
       const left = [
-        ...(view.filter.keepPinned ? ['Pinned messages'] : []),
+        ...(view.filter.keepPinned ? [inForum ? 'Pinned posts and messages' : 'Pinned messages'] : []),
         ...(t.kind !== 'voice' && !t.includeThreads ? ['Threads'] : []),
       ];
       if (left.length > 0) lines.push(`${left.join(' and ').replace(' and T', ' and t')} were left alone.`);
-      else if (t.threadsKept === 0) lines.push('The channel is clean.');
+      else if (t.threadsKept === 0) lines.push(`The ${inForum ? 'forum' : 'channel'} is clean.`);
     }
     return lines.join(' ');
   }).join('\n');
@@ -80,16 +102,19 @@ export interface CommandsNeed { discord: DiscordClient; access: Access; clearing
 export function registerCommands({ discord, access, clearing, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
-  function refusalText(error: AccessError | ClearingError, actor: Actor, channel: ChannelId): string {
+  /** `here` is where the person is; another channel is named. */
+  function refusalText(error: AccessError | ClearingError, actor: Actor, here: ChannelId, asked: ChannelId = here): string {
     const lacking = (cap: Capability, channel?: ChannelId) => access.botLacks(actor.guildId, cap, channel);
+    const channel = ('channelId' in error ? error.channelId : undefined) ?? asked;
+    const there = channel === here ? 'this channel' : `<#${channel}>`;
     switch (error.code) {
-      case 'actorMissing': return `You need ${list(needed(error.capability, discord.guild(actor.guildId)?.channels.get(channel)?.kind))} in this channel to clear it. Nothing was deleted.`;
-      case 'botMissing': return `I need ${list(lacking(error.capability, error.channelId))} in this channel to clear it. Nothing was deleted.`;
+      case 'actorMissing': return `You need ${list(needed(error.capability, discord.guild(actor.guildId)?.channels.get(channel)?.kind))} in ${there} to clear it. Nothing was deleted.`;
+      case 'botMissing': return `I need ${list(lacking(error.capability, error.channelId))} in ${there} to clear it. Nothing was deleted.`;
       case 'notInServer': return 'You are not in this server. Nothing was deleted.';
       case 'cannotCheck': return 'Discord is not answering, so I could not check your permissions. Nothing was deleted. Try again shortly.';
-      case 'unsupportedChannel': return 'I can only clear text and announcement channels and the chat of voice channels for now. Nothing was deleted.';
+      case 'unsupportedChannel': return 'I can only clear text and announcement channels, forums, and the chat of voice channels. To clear the channel or forum a thread is in, name it with `channel`. Nothing was deleted.';
       case 'invalidFilter': return invalidText(error.field);
-      case 'channelBusy': return 'This channel is already being cleared. Use `/clears` to see how far it is, or to stop it.';
+      case 'channelBusy': return `${channel === here ? 'This channel' : there} is already being cleared. Use \`/clears\` to see how far it is, or to stop it.`;
       case 'previewExpired': return 'This confirmation was already used or is too old. Use `/clear` again.';
       case 'notFound': return 'Only the person who used `/clear` can confirm it.';
       case 'tooLateToCancel': return 'This clear has already ended.';
@@ -100,8 +125,11 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
   async function preview(interaction: InteractionView, actor: Actor, given: Parameters<typeof readFilter>[0]): Promise<void> {
     const filter = readFilter(given);
     if (typeof filter === 'string') return show(interaction, filter);
-    const made = await clearing.preview(actor, { targets: [interaction.channelId], method: 'inPlace', filter }, true);
-    if (!made.ok) return show(interaction, refusalText(made.error, actor, interaction.channelId));
+    const named = given.get(channelOption);
+    const channel = named === undefined ? interaction.channelId : (parseSnowflake(String(named)) as ChannelId | null);
+    if (channel === null) return show(interaction, 'I do not know this channel. Nothing was deleted.');
+    const made = await clearing.preview(actor, { targets: [channel], method: 'inPlace', filter }, true);
+    if (!made.ok) return show(interaction, refusalText(made.error, actor, interaction.channelId, channel));
     await show(interaction, previewText(made.value), [
       { id: `clear:confirm:${made.value.id}`, label: 'Confirm', danger: true },
       { id: 'clear:cancel', label: 'Cancel' },

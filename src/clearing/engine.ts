@@ -1,9 +1,9 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { AccessError, Capability } from '../access/index.ts';
 import { type ChannelId, compareSnowflakes, type EntityId, type MessageId, type Result, timeOf } from '../core/index.ts';
-import type { DiscordError, DiscordRequests, MessageView, ThreadSet } from '../discord/index.ts';
-import { type ClearRow, isNotWritable, type StoredFailure, type TargetRow, type Tx } from '../store/index.ts';
-import { isLast, matches, pageSize, startOf } from './filter.ts';
+import type { DiscordError, DiscordRequests, MessageView, ThreadSet, ThreadView } from '../discord/index.ts';
+import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
+import { isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
 import type { ClearingParts, ProgressPlace } from './index.ts';
 import { createReporter, type Reporter, waitAfter } from './progress.ts';
 
@@ -15,8 +15,8 @@ const bulkAge = 14 * 24 * 3_600_000 - 3_600_000;
 
 /** Active threads are asked for again at the end, for those opened while the archived ones were being read. */
 const threadSets: ThreadSet[] = ['active', 'archivedPublic', 'archivedPrivate', 'active'];
-/** Announcement channels have no private threads. */
-const setsIn = (kind: TargetRow['kind']): ThreadSet[] => threadSets.filter((set) => kind !== 'announcement' || set !== 'archivedPrivate');
+/** Announcement channels and forums have no private threads. */
+const setsIn = (kind: TargetRow['kind']): ThreadSet[] => threadSets.filter((set) => (kind !== 'announcement' && kind !== 'forum') || set !== 'archivedPrivate');
 
 type ClearCapability = Extract<Capability, 'clearInPlace' | 'deleteThreads'>;
 type Step = { kind: 'next' } | { kind: 'later'; mayHaveHappened: boolean } | { kind: 'failed'; failure: StoredFailure } | { kind: 'stopped' };
@@ -31,6 +31,8 @@ interface Work {
   /** Answers false when the clear was told to stop before its count could be saved. */
   saved(): Promise<boolean>;
 }
+/** Where messages are being cleared, and which. */
+interface Room { place: ChannelId; filter: StoredFilter; floorId: MessageId | null }
 interface Job { place: ProgressPlace | undefined; cancel: AbortController; ended: PromiseWithResolvers<void> }
 
 export interface Engine {
@@ -100,11 +102,11 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return next;
   }
 
-  async function deletePage(work: Work, place: ChannelId, page: MessageView[], readAt: number): Promise<Step | typeof readAgain> {
-    const { clear, target, requests, reason, halt, refused, saved } = work;
-    const isBelowFloor = (id: MessageId): boolean => target.floorId !== null && compareSnowflakes(id, target.floorId) < 0;
+  async function deletePage(work: Work, { place, filter, floorId }: Room, page: MessageView[], readAt: number): Promise<Step | typeof readAgain> {
+    const { target, requests, reason, halt, refused, saved } = work;
+    const isBelowFloor = (id: MessageId): boolean => floorId !== null && compareSnowflakes(id, floorId) < 0;
     // The first line of a thread belongs to the thread; like what the filter leaves out, it does not count as a failure.
-    const meant = page.filter((m) => !m.starter && matches(clear.filter, m) && !isBelowFloor(m.id));
+    const meant = page.filter((m) => !m.starter && matches(filter, m) && !isBelowFloor(m.id));
     for (const m of meant) if (!m.deletable) refused.add(m.id);
     const youngest = discord.serverTime() - bulkAge;
     const wanted = meant.filter((m) => !refused.has(m.id)).map((m) => m.id);
@@ -124,7 +126,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       }
     }
     // Old messages go slowly, and one further down the page may be pinned meanwhile.
-    return deleteSingly(work, place, singly, () => clear.filter.keepPinned && performance.now() - readAt >= pace.pinsTrusted);
+    return deleteSingly(work, place, singly, () => filter.keepPinned && performance.now() - readAt >= pace.pinsTrusted);
   }
 
   /** The channel looks empty. Without Read Message History, Discord shows that instead of an error. */
@@ -159,49 +161,88 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     };
   }
 
-  /** Works back from the cutoff, one page at a time, until nothing older is meant. `place` is the channel or a thread in it. */
-  async function clearPage(work: Work, place: ChannelId): Promise<Step | 'done'> {
-    const { clear: { filter, cutoffId }, target, requests, refused, saved } = work;
+  /** The threads of the channel, or posts of the forum, that were there at the cutoff. Newest first. */
+  async function threadsOf({ clear: { cutoffId }, target, requests, halt }: Work): Promise<Step | ThreadView[]> {
+    const found = new Map<ChannelId, ThreadView>();
+    for (const set of setsIn(target.kind)) {
+      for (let before: string | null = null; ;) {
+        if (halt.aborted) return { kind: 'stopped' };
+        const page: Awaited<ReturnType<DiscordRequests['listThreads']>> = await requests.listThreads(target.channelId, set, before);
+        if (!page.ok) return problemOf(page.error, 'deleteThreads');
+        for (const thread of page.value.items) {
+          // A thread has the ID of the message it began with, so one made after the cutoff can have an older ID.
+          if (compareSnowflakes(thread.id, cutoffId) < 0 && thread.createdAt < timeOf(cutoffId)) found.set(thread.id, thread);
+        }
+        before = page.value.next;
+        if (before === null) break;
+      }
+    }
+    return [...found.values()].sort((a, b) => compareSnowflakes(b.id, a.id));
+  }
+
+  /** The same for the newest N posts of a forum. Each call looks at one post. */
+  function postFloorSteps(work: Work): () => Promise<Step | 'done'> {
+    const { clear: { filter }, target, requests, saved } = work;
+    let posts: ThreadView[] | null = null;
+    let left = filter.lastN ?? 0;
+    let lowest: ChannelId | null = null;
+    return async () => {
+      if (posts === null) {
+        const listed = await threadsOf(work);
+        if (!Array.isArray(listed)) return listed;
+        posts = listed.filter((post) => matchesPost(filter, post) && !(filter.keepPinned && post.pinned));
+      }
+      const post = posts[0];
+      if (post !== undefined && left > 0) {
+        const meant = await startedAsMeant(filter, requests, post.id);
+        const problem = meant.ok ? null : problemOf(meant.error);
+        if (problem && !isRejected(problem, unknownChannel)) return problem;
+        posts.shift();
+        if (meant.ok && meant.value) left -= 1;
+        // A post whose start is gone does not count as one of the N, but it is within reach, so the report names it as kept.
+        if (meant.ok && meant.value !== false) lowest = post.id;
+        return next;
+      }
+      if (lowest === null) return 'done';
+      target.floorId = lowest;
+      target.phase = 'threads';
+      return (await saved()) ? next : { kind: 'stopped' };
+    };
+  }
+
+  /** Works back from the cutoff, one page at a time, until nothing older is meant. */
+  async function clearPage(work: Work, room: Room): Promise<Step | 'done'> {
+    const { clear: { cutoffId }, target, requests, refused, saved } = work;
+    const { place, filter, floorId } = room;
     const readAt = performance.now();
     const page = await requests.listMessages(place, target.cursorId ?? startOf(filter, cutoffId), pageSize);
     if (!page.ok) return problemOf(page.error);
     const oldest = page.value.at(-1);
     if (oldest === undefined) return (await emptyProblem(work)) ?? 'done';
-    const result = await deletePage(work, place, page.value, readAt);
+    const result = await deletePage(work, room, page.value, readAt);
     if (result === readAgain) return next;
     if (result.kind !== 'next') return result;
     target.cursorId = oldest.id;
     target.undeletable += refused.size;
     refused.clear();
     if (!(await saved())) return { kind: 'stopped' };
-    return isLast(filter, oldest.id) || (target.floorId !== null && compareSnowflakes(oldest.id, target.floorId) <= 0) ? 'done' : next;
+    return isLast(filter, oldest.id) || (floorId !== null && compareSnowflakes(oldest.id, floorId) <= 0) ? 'done' : next;
   }
 
-  /** Deals with the threads that existed at the cutoff, newest first. Each call does one step; the last one moves on to the messages. */
-  function threadSteps({ clear, target, requests, reason, halt, refused, saved }: Work, clearInside: (thread: ChannelId) => Promise<Step | 'done'>): () => Promise<Step> {
+  /**
+   * Deals with the threads that existed at the cutoff, newest first. Each call does one step; the last one moves on to the
+   * messages, which a forum has none of. The filter is about whole posts: what goes from one that stays is all but its pins.
+   */
+  function threadSteps(work: Work): () => Promise<Step | 'done'> {
+    const { clear, target, requests, reason, halt, refused, saved } = work;
     let left: ChannelId[] | null = null;
     /** What `deleted` was when this run opened the thread it is in. */
     let openedAt: number | null = null;
     const save = async (): Promise<Step> => ((await saved()) ? next : { kind: 'stopped' });
 
-    async function list(): Promise<Step | ChannelId[]> {
-      const found = new Set<ChannelId>();
-      for (const set of setsIn(target.kind)) {
-        for (let before: string | null = null; ;) {
-          if (halt.aborted) return { kind: 'stopped' };
-          const page: Awaited<ReturnType<DiscordRequests['listThreads']>> = await requests.listThreads(target.channelId, set, before);
-          if (!page.ok) return problemOf(page.error, 'deleteThreads');
-          for (const thread of page.value.items) {
-            // A thread has the ID of the message it began with, so one made after the cutoff can have an older ID.
-            const existed = compareSnowflakes(thread.id, clear.cutoffId) < 0 && thread.createdAt < timeOf(clear.cutoffId);
-            if (existed && (target.cursorId === null || compareSnowflakes(thread.id, target.cursorId) < 0)) found.add(thread.id);
-          }
-          before = page.value.next;
-          if (before === null) break;
-        }
-      }
-      return [...found].sort((a, b) => compareSnowflakes(b, a));
-    }
+    const isMeant = (thread: ThreadView): boolean => matchesPost(clear.filter, thread)
+      && (target.cursorId === null || compareSnowflakes(thread.id, target.cursorId) < 0)
+      && (target.floorId === null || compareSnowflakes(thread.id, target.floorId) >= 0);
 
     function leave(thread: ChannelId): Promise<Step> {
       target.threadId = null;
@@ -215,7 +256,20 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       return leave(thread);
     }
 
+    /** It stays as it is. */
+    function keep(thread: ChannelId): Promise<Step> {
+      target.threadsKept += 1;
+      return leave(thread);
+    }
+
     async function decide(id: ChannelId): Promise<Step> {
+      const meant = await startedAsMeant(clear.filter, requests, id);
+      if (!meant.ok) {
+        const problem = problemOf(meant.error);
+        return isRejected(problem, unknownChannel) ? leave(id) : problem;
+      }
+      if (meant.value === null) return keep(id);
+      if (!meant.value) return leave(id);
       let stays = false;
       if (clear.filter.keepPinned) {
         const pins = await requests.hasPins(id);
@@ -232,7 +286,8 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         const problem = problemOf(thread.error, 'deleteThreads');
         return isRejected(problem, unknownChannel) ? gone(id) : problem;
       }
-      const { newestMessageId, archived, locked } = thread.value;
+      const { newestMessageId, archived, locked, pinned } = thread.value;
+      if (clear.filter.keepPinned && pinned) return keep(id);
       stays ||= newestMessageId !== null && compareSnowflakes(newestMessageId, clear.cutoffId) >= 0;
       if (halt.aborted) return { kind: 'stopped' };
       if (stays) {
@@ -256,7 +311,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         if (problem && !isRejected(problem, unknownChannel)) return problem;
         openedAt = target.deleted;
       }
-      let result = await clearInside(id);
+      let result = await clearPage(work, { place: id, filter: { keepPinned: clear.filter.keepPinned }, floorId: null });
       if (isRejected(result, archivedThread) && openedAt !== target.deleted) {
         // Discord archives a quiet thread by itself, also while its messages are being deleted.
         target.threadReopened = true;
@@ -280,12 +335,13 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       if (possible) return possible;
       if (target.threadId !== null) return inside(target.threadId);
       if (left === null) {
-        const listed = await list();
+        const listed = await threadsOf(work);
         if (!Array.isArray(listed)) return listed;
-        left = listed;
+        left = listed.filter(isMeant).map((thread) => thread.id);
       }
       const thread = left[0];
       if (thread === undefined) {
+        if (target.kind === 'forum') return 'done';
         target.phase = 'messages';
         target.cursorId = null;
         return save();
@@ -299,8 +355,11 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
   /** What comes first differs: the floor for "the newest N", the threads for a wipe. The messages of the channel itself come last. */
   async function clearChannel(work: Work): Promise<StoredFailure | 'done' | 'stopped'> {
     const { clear, target, halt, refused, saved } = work;
-    const threadStep = threadSteps(work, (thread) => clearPage(work, thread));
-    const steps = { floor: floorSteps(work), threads: threadStep, messages: () => clearPage(work, target.channelId) };
+    const steps = {
+      floor: target.kind === 'forum' ? postFloorSteps(work) : floorSteps(work),
+      threads: threadSteps(work),
+      messages: () => clearPage(work, { place: target.channelId, filter: clear.filter, floorId: target.floorId }),
+    };
     let failures = 0;
     while (!halt.aborted) {
       const possible = accessProblem(access.checkBot(clear.guildId, 'clearInPlace', target.channelId));
