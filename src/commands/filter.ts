@@ -17,8 +17,8 @@ export const filterOptions: CommandOption[] = [
     name: optionOf.authorKind, kind: 'text', description: 'Only messages from bots, or only from people.',
     choices: [{ name: 'bots, apps and webhooks', value: 'bots' }, { name: 'people', value: 'people' }],
   },
-  { name: optionOf.before, kind: 'text', description: `Only messages sent before this moment in UTC: ${example}. A date alone means 00:00.` },
-  { name: optionOf.after, kind: 'text', description: `Only messages sent after this moment in UTC: ${example}. A date alone means 00:00.` },
+  { name: optionOf.before, kind: 'text', description: `Only messages sent before this moment in UTC: ${example}. No time means 00:00.` },
+  { name: optionOf.after, kind: 'text', description: `Only messages sent after this moment in UTC: ${example}. No time means 00:00.` },
   { name: optionOf.keepPinned, kind: 'switch', description: 'Pinned messages stay, and so do threads that have one.' },
 ];
 
