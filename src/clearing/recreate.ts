@@ -3,7 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { Access } from '../access/index.ts';
 import { type ChannelId, timeOf } from '../core/index.ts';
-import type { ChannelSnapshot, DiscordError } from '../discord/index.ts';
+import { type ChannelSnapshot, type DiscordError, isPassing } from '../discord/index.ts';
 import type { StoredFailure, Tx } from '../store/index.ts';
 import type { Ending, Work } from './engine.ts';
 import { type ClearingParts, hasBegun } from './index.ts';
@@ -23,8 +23,6 @@ interface Shared {
 }
 
 const failed = (failure: StoredFailure): Ending => ({ state: 'failed', failure });
-/** Waiting can help. */
-const isPassing = (error: DiscordError): boolean => error.code === 'unavailable' || error.code === 'badToken';
 /** Any other "not found" is no proof that the channel is gone. */
 const isGone = (error: DiscordError): boolean => error.code === 'notFound' && error.discordCode === unknownChannel;
 function refusalOf(error: DiscordError): StoredFailure {

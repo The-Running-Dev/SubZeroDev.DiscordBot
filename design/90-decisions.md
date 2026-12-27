@@ -4,6 +4,16 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S9: A command in a paused server is still answered
+Context: After 50 refused requests from one server the contract stops every request for it. An answer to a command is such a request too, and the design also asks that commands say why nothing happens.
+Chosen: Answers to a command or a button still go out, and say when to try again. They use the command's own token, so the server's permissions cannot make Discord refuse them. If one is refused all the same, answers stop as well until the pause ends.
+Rejected: **Stopping answers too** — Discord then shows "The application did not respond", and nobody learns why. **Never stopping answers** — the limit of 50 refusals would not hold.
+
+### 2026-12-27 — S9: The time comes from Discord also before the first command
+Context: A server's data is deleted 30 days after the bot was removed. Discord's clock was known only once someone used a command; until then the computer's own clock counted, and a wrong one could delete data early.
+Chosen: The clock is set by the date in Discord's first answer after the start, and more exactly by each command. Later answers do not change it, because their date is only to the second.
+Rejected: **The computer's clock until the first command** — a clock a month ahead would delete data at the start. **Waiting for a first command** — a bot nobody uses would never delete anything.
+
 ### 2026-12-27 — S8: Recreating a voice channel also needs Connect
 Context: The contract lists View Channel and Manage Channels for recreating. Discord takes away Manage Channels in a voice channel where Connect is denied, without showing it in the permissions themselves.
 Chosen: The person and the bot also need Connect in a voice or stage channel, as for clearing it in place.

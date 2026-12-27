@@ -7,14 +7,14 @@ import {
   type RESTGetAPIGuildOnboardingResult, type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
+import type { Lane } from './lanes.ts';
 import { requestFor, withoutFile } from './message.ts';
-import { bodyOf, snapshotOf } from './snapshot.ts';
 import { channelView, memberView, Picture, rolesView } from './picture.ts';
-import { createRest } from './rest.ts';
+import type { Purpose } from './refusals.ts';
+import { createRest, type Limits, type Send } from './rest.ts';
+import { bodyOf, snapshotOf } from './snapshot.ts';
 import type { ChannelSnapshot, DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
 
-export type Lane = 'interactive' | 'events' | 'background';
-export type Purpose = 'clearing';
 export type ThreadSet = 'active' | 'archivedPublic' | 'archivedPrivate';
 /** Only the letters and digits of a name. */
 const plain = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -71,6 +71,8 @@ export interface DiscordEvents {
   refused: DiscordError;
   ready: { guildIds: GuildId[] };
   guildJoined: { guildId: GuildId };
+  /** The bot is no longer in the server. Never comes for an outage. */
+  guildRemoved: { guildId: GuildId };
   interaction: InteractionView;
 }
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
@@ -82,13 +84,14 @@ export interface DiscordClient {
   /** At once, nothing waits for its turn any more and nothing is sent again. */
   disconnect(): Promise<void>;
   status(): ConnectionStatus;
-  /** Discord's clock, as shown by the latest interaction. */
+  /** Discord's clock, as shown by the latest interaction, or before the first one by Discord's first answer. */
   serverTime(): Millis;
   guild(id: GuildId): GuildView | null;
-  /** Asks Discord, not memory. */
-  fetchMember(guild: GuildId, user: UserId): Answer<MemberView>;
-  /** Asks Discord, not memory. */
-  freshChannel(guild: GuildId, channel: ChannelId): Answer<FreshChannel>;
+  /** Asks Discord, not memory. `lane` is `interactive` when nothing else is given. */
+  fetchMember(guild: GuildId, user: UserId, lane?: Lane): Answer<MemberView>;
+  /** Asks Discord, not memory. `lane` is `interactive` when nothing else is given. */
+  freshChannel(guild: GuildId, channel: ChannelId, lane?: Lane): Answer<FreshChannel>;
+  leave(guild: GuildId): Answer<void>;
   registerCommands(commands: CommandDefinition[]): Answer<void>;
   /** The handler is entered before anything else happens, so `serverTime()` read at its start is the moment of the event. */
   on<K extends keyof DiscordEvents>(event: K, handler: (e: DiscordEvents[K]) => Promise<void>): void;
@@ -157,8 +160,16 @@ function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) =>
 
 const nothing = (result: Result<unknown, DiscordError>): Result<void, DiscordError> => (result.ok ? ok(undefined) : result);
 
-export function createDiscord({ token, api, log }: { token: string; api?: string; log: Log }): DiscordClient {
-  const { rest, send, stop } = createRest({ token, api, log, onBadToken: () => refuse({ module: 'discord', code: 'badToken' }) });
+export function createDiscord({ token, api, log, limits }: { token: string; api?: string; log: Log; limits?: Partial<Limits> }): DiscordClient {
+  let clock = { discord: Date.now(), local: performance.now(), known: false };
+  const serverTime = (): Millis => Math.trunc(clock.discord + (performance.now() - clock.local)) as Millis;
+  const { rest, send, stop } = createRest({ token, api, log, limits, serverTime,
+    onBadToken: () => refuse({ module: 'discord', code: 'badToken' }),
+    // This computer's clock may be wrong, and data is deleted by date.
+    onTime(time) {
+      if (!clock.known) clock = { discord: time, local: performance.now(), known: true };
+    },
+  });
   const sessions = new Map<number, SessionInfo | null>();
   let stopping = false;
   const gateway = new WebSocketManager({
@@ -170,12 +181,12 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
   });
   const picture = new Picture();
   const firstTime = createRepeatFilter();
-  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], interaction: [] };
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], interaction: [] };
   const refusal = Promise.withResolvers<Result<never, DiscordError>>();
   let status: ConnectionStatus = 'connecting';
   let applicationId = '0' as Snowflake;
-  let guildsAtReady = new Set<string>();
-  let clock = { discord: Date.now(), local: performance.now() };
+  /** The servers the bot is in, those with an outage included. */
+  let guilds = new Set<string>();
 
   function emit<K extends keyof DiscordEvents>(event: K, value: DiscordEvents[K]): void {
     for (const handler of handlers[event]) {
@@ -197,7 +208,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
   function interaction(data: APIInteraction): InteractionView | null {
     const id = parseSnowflake(data.id);
     if (id === null) return null;
-    clock = { discord: timeOf(id), local: performance.now() };
+    clock = { discord: timeOf(id), local: performance.now(), known: true };
     if (data.guild_id === undefined || data.member === undefined || data.channel === undefined) return null;
     let what: InteractionView['what'];
     if (data.type === InteractionType.ApplicationCommand && data.data.type === ApplicationCommandType.ChatInput) {
@@ -207,8 +218,10 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     else if (data.type === InteractionType.MessageComponent) what = { kind: 'choice', id: data.data.custom_id };
     else return null;
 
+    const guildId = data.guild_id as GuildId;
+    const origin = { guild: guildId, lane: 'interactive', answer: true } as const;
     const acknowledged = send('post', Routes.interactionCallback(data.id, data.token), {
-      auth: false,
+      auth: false, origin,
       body: what.kind === 'command'
         ? { type: InteractionResponseType.DeferredChannelMessageWithSource, data: { flags: MessageFlags.Ephemeral } }
         : { type: InteractionResponseType.DeferredMessageUpdate },
@@ -216,18 +229,18 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     // Whoever replies sees a failure; until then it must not count as unhandled, which would stop the program.
     acknowledged.catch(() => undefined);
     return {
-      id, guildId: data.guild_id as GuildId, channelId: data.channel.id as ChannelId, userId: data.member.user.id as UserId, what,
+      id, guildId, channelId: data.channel.id as ChannelId, userId: data.member.user.id as UserId, what,
       async update(message) {
         const first = await acknowledged;
         if (!first.ok) return first;
-        return withoutFileIfRefused(message, async (m) => nothing(await send('patch', Routes.webhookMessage(applicationId, data.token, '@original'), { auth: false, ...requestFor(m, true), repeatable: true })));
+        return withoutFileIfRefused(message, async (m) => nothing(await send('patch', Routes.webhookMessage(applicationId, data.token, '@original'), { auth: false, origin, ...requestFor(m, true), repeatable: true })));
       },
       async tell(message) {
         const first = await acknowledged;
         if (!first.ok) return first;
         return withoutFileIfRefused(message, async (m) => {
           const { body, ...rest } = requestFor(m, false);
-          return nothing(await send('post', Routes.webhook(applicationId, data.token), { auth: false, ...rest, body: { ...body, flags: MessageFlags.Ephemeral } }));
+          return nothing(await send('post', Routes.webhook(applicationId, data.token), { auth: false, origin, ...rest, body: { ...body, flags: MessageFlags.Ephemeral } }));
         });
       },
     };
@@ -238,10 +251,16 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     picture.apply(event);
     if (event.t === GatewayDispatchEvents.Ready) {
       applicationId = event.d.application.id as Snowflake;
-      guildsAtReady = new Set(event.d.guilds.map((g) => g.id));
-      emit('ready', { guildIds: [...guildsAtReady] as GuildId[] });
-    } else if (event.t === GatewayDispatchEvents.GuildCreate && !event.d.unavailable && !guildsAtReady.has(event.d.id)) {
+      guilds = new Set(event.d.guilds.map((g) => g.id));
+      emit('ready', { guildIds: [...guilds] as GuildId[] });
+    } else if (event.t === GatewayDispatchEvents.GuildCreate && !event.d.unavailable) {
+      // The end of an outage looks the same as being added.
+      if (guilds.has(event.d.id)) return;
+      guilds.add(event.d.id);
       emit('guildJoined', { guildId: event.d.id as GuildId });
+    } else if (event.t === GatewayDispatchEvents.GuildDelete && !event.d.unavailable) {
+      guilds.delete(event.d.id);
+      emit('guildRemoved', { guildId: event.d.id as GuildId });
     } else if (event.t === GatewayDispatchEvents.InteractionCreate) {
       const view = interaction(event.d);
       if (view) emit('interaction', view);
@@ -265,80 +284,83 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     if (status !== 'refused') log('error', 'discord.connectionError', { problem: problem.message });
   });
 
-  const requests = (guild: GuildId): DiscordRequests => ({
-    async listMessages(c, before, limit) {
-      const found = await send<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
-      return found.ok ? ok(found.value.map((m): MessageView => ({
-        id: m.id as MessageId, pinned: m.pinned, deletable: !undeletable.has(m.type), starter: m.type === MessageType.ThreadStarterMessage,
-        authorId: m.author.id as UserId, fromBot: isFromBot(m),
-      }))) : found;
-    },
-    async bulkDelete(c, ids, reason, halt) {
-      return nothing(await send('post', Routes.channelBulkDelete(c), { body: { messages: ids }, reason, repeatable: true, halt }));
-    },
-    async deleteMessage(c, id, reason, halt) {
-      return nothing(await send('delete', Routes.channelMessage(c, id), { reason, halt }));
-    },
-    async listThreads(parent, set, before) {
-      if (set === 'active') {
-        const found = await send<RESTGetAPIGuildThreadsResult>('get', Routes.guildActiveThreads(guild));
-        return found.ok ? ok({ items: (found.value.threads as APIThreadChannel[]).filter((c) => c.parent_id === parent).map(threadView), next: null }) : found;
-      }
-      const query = new URLSearchParams({ limit: '100', ...(before === null ? {} : { before }) });
-      const found = await send<RESTGetAPIChannelThreadsArchivedPublicResult>('get', Routes.channelThreads(parent, set === 'archivedPublic' ? 'public' : 'private'), { query });
-      if (!found.ok) return found;
-      const threads = found.value.threads as APIThreadChannel[];
-      return ok({ items: threads.map(threadView), next: found.value.has_more ? (threads.at(-1)?.thread_metadata?.archive_timestamp ?? null) : null });
-    },
-    async getThread(id) {
-      const found = await send<APIThreadChannel>('get', Routes.channel(id));
-      return found.ok ? ok(threadView(found.value)) : found;
-    },
-    async threadStarter(id) {
-      // The first message of a post has the ID of the post.
-      const found = await send<APIMessage>('get', Routes.channelMessage(id, id));
-      if (found.ok) return ok({ authorId: found.value.author.id as UserId, fromBot: isFromBot(found.value) });
-      return found.error.code === 'notFound' && found.error.discordCode === RESTJSONErrorCodes.UnknownMessage ? ok(null) : found;
-    },
-    async setThreadArchived(id, archived, reason) {
-      return nothing(await send('patch', Routes.channel(id), { body: { archived }, reason, repeatable: true }));
-    },
-    async hasPins(c) {
-      const found = await send<RESTGetAPIChannelMessagesPinsResult>('get', Routes.channelMessagesPins(c), { query: new URLSearchParams({ limit: '1' }) });
-      return found.ok ? ok(found.value.items.length > 0) : found;
-    },
-    async deleteChannel(id, reason) {
-      return nothing(await send('delete', Routes.channel(id), { reason, once: true }));
-    },
-    async snapshotChannel(id) {
-      const found = await send<APIChannel>('get', Routes.channel(id));
-      return found.ok ? ok(snapshotOf(found.value)) : found;
-    },
-    async createChannel(like, name, reason, halt) {
-      const made = await send<APIChannel>('post', Routes.guildChannels(guild), { body: bodyOf(like, name), reason, halt });
-      return made.ok ? ok(made.value.id as ChannelId) : made;
-    },
-    async renameAndPlace(id, name, position, reason) {
-      return nothing(await send('patch', Routes.channel(id), { body: { name, position }, reason, repeatable: true }));
-    },
-    async findChannelsByTag(tag, createdAfter) {
-      const found = await send<APIChannel[]>('get', Routes.guildChannels(guild));
-      return found.ok ? ok(found.value.filter((c) => plain(c.name ?? '').includes(plain(tag)) && timeOf(c.id as Snowflake) >= createdAfter).map((c) => c.id as ChannelId)) : found;
-    },
-    async onboardingChannels() {
-      const found = await send<RESTGetAPIGuildOnboardingResult>('get', Routes.guildOnboarding(guild));
-      if (!found.ok) return found;
-      const { enabled, default_channel_ids: shown, prompts } = found.value;
-      return ok(enabled ? ([...new Set([...shown, ...prompts.flatMap((p) => p.options.flatMap((o) => o.channel_ids))])] as ChannelId[]) : []);
-    },
-    async post(c, message) {
-      const posted = await send<APIMessage>('post', Routes.channelMessages(c), requestFor(message, false));
-      return posted.ok ? ok(posted.value.id as MessageId) : posted;
-    },
-    async edit(c, id, message) {
-      return nothing(await send('patch', Routes.channelMessage(c, id), { ...requestFor(message, true), repeatable: true }));
-    },
-  });
+  function requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests {
+    const ask: Send = (method, route, options) => send(method, route, { ...options, origin: { guild, lane, purpose } });
+    return {
+      async listMessages(c, before, limit) {
+        const found = await ask<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
+        return found.ok ? ok(found.value.map((m): MessageView => ({
+          id: m.id as MessageId, pinned: m.pinned, deletable: !undeletable.has(m.type), starter: m.type === MessageType.ThreadStarterMessage,
+          authorId: m.author.id as UserId, fromBot: isFromBot(m),
+        }))) : found;
+      },
+      async bulkDelete(c, ids, reason, halt) {
+        return nothing(await ask('post', Routes.channelBulkDelete(c), { body: { messages: ids }, reason, repeatable: true, halt }));
+      },
+      async deleteMessage(c, id, reason, halt) {
+        return nothing(await ask('delete', Routes.channelMessage(c, id), { reason, halt }));
+      },
+      async listThreads(parent, set, before) {
+        if (set === 'active') {
+          const found = await ask<RESTGetAPIGuildThreadsResult>('get', Routes.guildActiveThreads(guild));
+          return found.ok ? ok({ items: (found.value.threads as APIThreadChannel[]).filter((c) => c.parent_id === parent).map(threadView), next: null }) : found;
+        }
+        const query = new URLSearchParams({ limit: '100', ...(before === null ? {} : { before }) });
+        const found = await ask<RESTGetAPIChannelThreadsArchivedPublicResult>('get', Routes.channelThreads(parent, set === 'archivedPublic' ? 'public' : 'private'), { query });
+        if (!found.ok) return found;
+        const threads = found.value.threads as APIThreadChannel[];
+        return ok({ items: threads.map(threadView), next: found.value.has_more ? (threads.at(-1)?.thread_metadata?.archive_timestamp ?? null) : null });
+      },
+      async getThread(id) {
+        const found = await ask<APIThreadChannel>('get', Routes.channel(id));
+        return found.ok ? ok(threadView(found.value)) : found;
+      },
+      async threadStarter(id) {
+        // The first message of a post has the ID of the post.
+        const found = await ask<APIMessage>('get', Routes.channelMessage(id, id));
+        if (found.ok) return ok({ authorId: found.value.author.id as UserId, fromBot: isFromBot(found.value) });
+        return found.error.code === 'notFound' && found.error.discordCode === RESTJSONErrorCodes.UnknownMessage ? ok(null) : found;
+      },
+      async setThreadArchived(id, archived, reason) {
+        return nothing(await ask('patch', Routes.channel(id), { body: { archived }, reason, repeatable: true }));
+      },
+      async hasPins(c) {
+        const found = await ask<RESTGetAPIChannelMessagesPinsResult>('get', Routes.channelMessagesPins(c), { query: new URLSearchParams({ limit: '1' }) });
+        return found.ok ? ok(found.value.items.length > 0) : found;
+      },
+      async deleteChannel(id, reason) {
+        return nothing(await ask('delete', Routes.channel(id), { reason, once: true }));
+      },
+      async snapshotChannel(id) {
+        const found = await ask<APIChannel>('get', Routes.channel(id));
+        return found.ok ? ok(snapshotOf(found.value)) : found;
+      },
+      async createChannel(like, name, reason, halt) {
+        const made = await ask<APIChannel>('post', Routes.guildChannels(guild), { body: bodyOf(like, name), reason, halt });
+        return made.ok ? ok(made.value.id as ChannelId) : made;
+      },
+      async renameAndPlace(id, name, position, reason) {
+        return nothing(await ask('patch', Routes.channel(id), { body: { name, position }, reason, repeatable: true }));
+      },
+      async findChannelsByTag(tag, createdAfter) {
+        const found = await ask<APIChannel[]>('get', Routes.guildChannels(guild));
+        return found.ok ? ok(found.value.filter((c) => plain(c.name ?? '').includes(plain(tag)) && timeOf(c.id as Snowflake) >= createdAfter).map((c) => c.id as ChannelId)) : found;
+      },
+      async onboardingChannels() {
+        const found = await ask<RESTGetAPIGuildOnboardingResult>('get', Routes.guildOnboarding(guild));
+        if (!found.ok) return found;
+        const { enabled, default_channel_ids: shown, prompts } = found.value;
+        return ok(enabled ? ([...new Set([...shown, ...prompts.flatMap((p) => p.options.flatMap((o) => o.channel_ids))])] as ChannelId[]) : []);
+      },
+      async post(c, message) {
+        const posted = await ask<APIMessage>('post', Routes.channelMessages(c), requestFor(message, false));
+        return posted.ok ? ok(posted.value.id as MessageId) : posted;
+      },
+      async edit(c, id, message) {
+        return nothing(await ask('patch', Routes.channelMessage(c, id), { ...requestFor(message, true), repeatable: true }));
+      },
+    };
+  }
 
   return {
     async connect() {
@@ -359,22 +381,27 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       await gateway.destroy();
     },
     status: () => status,
-    serverTime: () => Math.trunc(clock.discord + (performance.now() - clock.local)) as Millis,
+    serverTime,
     guild: (id) => picture.guild(id),
-    async fetchMember(guild, user) {
-      const found = await send<APIGuildMember>('get', Routes.guildMember(guild, user));
+    async fetchMember(guild, user, lane = 'interactive') {
+      const found = await send<APIGuildMember>('get', Routes.guildMember(guild, user), { origin: { guild, lane } });
       return found.ok ? ok(memberView(user, found.value)) : found;
     },
-    async freshChannel(guild, id) {
+    async freshChannel(guild, id, lane = 'interactive') {
       const self = picture.guild(guild)?.self.userId;
       if (self === undefined) return fail({ module: 'discord', code: 'unavailable', mayHaveHappened: false });
+      const sending = { origin: { guild, lane } };
       const [channel, roles, member] = await Promise.all([
-        send<APIChannel>('get', Routes.channel(id)), send<APIRole[]>('get', Routes.guildRoles(guild)), send<APIGuildMember>('get', Routes.guildMember(guild, self)),
+        send<APIChannel>('get', Routes.channel(id), sending), send<APIRole[]>('get', Routes.guildRoles(guild), sending),
+        send<APIGuildMember>('get', Routes.guildMember(guild, self), sending),
       ]);
       if (!channel.ok) return channel;
       if (!roles.ok) return roles;
       if (!member.ok) return member;
       return ok({ channel: channelView(channel.value), roles: rolesView(roles.value), self: memberView(self, member.value) });
+    },
+    async leave(guild) {
+      return nothing(await send('delete', Routes.userGuild(guild), { origin: { guild, lane: 'interactive' } }));
     },
     async registerCommands(commands) {
       return nothing(await send('put', Routes.applicationCommands(applicationId), {
@@ -394,7 +421,6 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     on(event, handler) {
       handlers[event].push(handler);
     },
-    // One order for all requests is enough until automatic work competes with commands.
-    requests: (guild) => requests(guild),
+    requests,
   };
 }

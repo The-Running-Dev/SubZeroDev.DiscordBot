@@ -1,4 +1,5 @@
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { type GuildId, parseSnowflake } from '../core/index.ts';
 
 export interface Settings {
   token: string;
@@ -10,6 +11,8 @@ export interface Settings {
   port: number;
   /** Where the source of this running version is. */
   sourceUrl: string;
+  /** Servers that the bot leaves. */
+  blockedGuildIds: GuildId[];
 }
 /** Never holds the value of a secret. */
 export interface SettingProblem { setting: string; problem: string; fix: string }
@@ -72,8 +75,11 @@ export function readSettings(env: Environment): { settings: Settings; problems: 
   const sourceUrl = text('SOURCE_URL') || usualSource;
   if (webAddress(sourceUrl) === null) wrong('SOURCE_URL', 'it is not a web address', 'Give the address where the source of the version you run can be read, or leave it out if you changed nothing.');
 
+  const blocked = text('BLOCKED_GUILD_IDS').split(',').map((id) => id.trim()).filter((id) => id !== '');
+  if (blocked.some((id) => parseSnowflake(id) === null)) wrong('BLOCKED_GUILD_IDS', 'something in it is not a server ID', 'Give server IDs with commas between them, or leave it out. To see a server\'s ID, switch on Developer Mode in Discord and right-click the server.');
+
   if (problems.length > 0 || url === null) return { settings: null, problems };
-  return { settings: { token, clientSecret, publicUrl: url.href.replace(/\/+$/, ''), dataDirectory: dataDirectoryOf(env), port: Number(port), sourceUrl }, problems: [] };
+  return { settings: { token, clientSecret, publicUrl: url.href.replace(/\/+$/, ''), dataDirectory: dataDirectoryOf(env), port: Number(port), sourceUrl, blockedGuildIds: blocked as GuildId[] }, problems: [] };
 }
 
 /** Looks at the data folder without making or changing anything. One that does not exist yet is fine: the bot makes it. */

@@ -25,7 +25,9 @@ export type StoredFailure =
   /** Not started within the hour after confirming. */
   | { code: 'expired' }
   /** When its turn came, the person who asked was no longer allowed to clear this channel. */
-  | { code: 'requesterNotAllowed' };
+  | { code: 'requesterNotAllowed' }
+  /** The bot was removed from the server. */
+  | { code: 'botRemoved' };
 const capabilities = ['clearInPlace', 'deleteThreads', 'recreateChannel'] as const;
 /** What a channel was like before it was replaced. */
 export interface StoredSnapshot {
@@ -71,7 +73,6 @@ export interface TargetRow {
 export interface ClearQueries {
   insert(clear: ClearRow, targets: TargetRow[]): void;
   get(id: EntityId): { clear: ClearRow; targets: TargetRow[] } | null;
-  /** The unfinished clear that holds this channel. */
   /** The unfinished clear that is about this channel, or is making it. */
   holding(channel: ChannelId): EntityId | null;
   unfinished(): EntityId[];
@@ -79,6 +80,7 @@ export interface ClearQueries {
   unreported(): EntityId[];
   /** One server's clears, newest first, starting below `before`. */
   list(guild: GuildId, finished: boolean, before: EntityId | null, limit: number): EntityId[];
+  /** An end is final: a channel that has ended is never changed again, and neither is the status of a clear that has. */
   saveTarget(target: TargetRow): void;
   setStatus(id: EntityId, status: ClearStatus, finishedAt: Millis | null): void;
   setProgress(id: EntityId, channel: ChannelId, message: MessageId | null): void;
@@ -109,7 +111,7 @@ function readFailure(text: string): StoredFailure {
       if (capability !== undefined) return { code: 'forbidden', capability };
     }
     if (value.code === 'rejected' && 'discordCode' in value && Number.isSafeInteger(value.discordCode)) return { code: 'rejected', discordCode: value.discordCode as number };
-    if (value.code === 'expired' || value.code === 'requesterNotAllowed' || value.code === 'channelLimit' || value.code === 'protectedChannel' || value.code === 'replacementGone') {
+    if (value.code === 'expired' || value.code === 'requesterNotAllowed' || value.code === 'botRemoved' || value.code === 'channelLimit' || value.code === 'protectedChannel' || value.code === 'replacementGone') {
       return { code: value.code };
     }
     if ((value.code === 'spareChannelLeft' || value.code === 'temporaryNameLeft') && 'channelId' in value) return { code: value.code, channelId: readId(value.channelId) };
@@ -156,7 +158,7 @@ function write<T>(value: T, read: (text: string) => T): string {
 export function clearQueries(db: DatabaseSync): ClearQueries {
   const insertClear = db.prepare(`INSERT INTO clear (id, guild_id, requested_by, source, method, filter, cutoff_id, confirmation, status, created_at, cancel_requested_at, finished_at,
     progress_channel_id, progress_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const insertTarget = db.prepare(`INSERT INTO clear_target (clear_id, position, channel_id, channel_name, kind, include_threads, state) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const insertTarget = db.prepare(`INSERT INTO clear_target (clear_id, position, channel_id, channel_name, kind, include_threads, state) VALUES (?, ?, ?, ?, ?, ?, 'pending')`);
   const selectClear = db.prepare('SELECT * FROM clear WHERE id = ?');
   const selectTargets = db.prepare('SELECT * FROM clear_target WHERE clear_id = ? ORDER BY position');
   const selectHolding = db.prepare(`SELECT clear_id FROM clear_target WHERE (channel_id = ?1 OR replacement_id = ?1) AND state IN ('pending','running')`);
@@ -164,8 +166,9 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
   const selectUnreported = db.prepare('SELECT id FROM clear WHERE finished_at IS NOT NULL AND progress_message_id IS NOT NULL ORDER BY id');
   const selectList = db.prepare('SELECT id FROM clear WHERE guild_id = ? AND (finished_at IS NOT NULL) = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?');
   const updateTarget = db.prepare(`UPDATE clear_target SET state = ?, phase = ?, floor_id = ?, cursor_id = ?, thread_id = ?, thread_reopened = ?, deleted = ?, threads_deleted = ?,
-    threads_kept = ?, undeletable = ?, count_is_minimum = ?, failure = ?, snapshot = ?, temporary_tag = ?, create_after = ?, replacement_id = ? WHERE clear_id = ? AND position = ?`);
-  const updateStatus = db.prepare('UPDATE clear SET status = ?, finished_at = ? WHERE id = ?');
+    threads_kept = ?, undeletable = ?, count_is_minimum = ?, failure = ?, snapshot = ?, temporary_tag = ?, create_after = ?, replacement_id = ? WHERE clear_id = ? AND position = ?
+    AND state IN ('pending','running')`);
+  const updateStatus = db.prepare('UPDATE clear SET status = ?, finished_at = ? WHERE id = ? AND finished_at IS NULL');
   const updateProgress = db.prepare('UPDATE clear SET progress_channel_id = ?, progress_message_id = ? WHERE id = ?');
   const updateCancel = db.prepare('UPDATE clear SET cancel_requested_at = ? WHERE id = ? AND cancel_requested_at IS NULL');
   const failureText = (failure: StoredFailure | null): string | null => (failure === null ? null : write(failure, readFailure));
@@ -183,7 +186,7 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
         clear.confirmation, clear.status, clear.createdAt, clear.cancelRequestedAt, clear.finishedAt,
         clear.progressChannelId, clear.progressMessageId);
       for (const t of targets) {
-        insertTarget.run(t.clearId, t.position, t.channelId, t.channelName, t.kind, t.includeThreads ? 1 : 0, t.state);
+        insertTarget.run(t.clearId, t.position, t.channelId, t.channelName, t.kind, t.includeThreads ? 1 : 0);
         saveTarget(t);
       }
     },

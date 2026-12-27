@@ -12,7 +12,7 @@ test('S3.3 the three needed settings are enough, and the rest have defaults', ()
   assert.deepEqual(readSettings(good), {
     settings: {
       token: 'secret-bot-token', clientSecret: 'secret-client-secret', publicUrl: 'https://bot.example.com', dataDirectory: '/data', port: 8080,
-      sourceUrl: `https://github.com/The-Running-Dev/SubZeroDev.DiscordBot${version === '0.0.0' ? '' : `/tree/v${version}`}`,
+      sourceUrl: `https://github.com/The-Running-Dev/SubZeroDev.DiscordBot${version === '0.0.0' ? '' : `/tree/v${version}`}`, blockedGuildIds: [],
     },
     problems: [],
   });
@@ -33,6 +33,13 @@ for (const [address, allowed] of [
 for (const [port, allowed] of [['1', true], ['65535', true], ['0', false], ['65536', false], ['80a', false], ['', true]] as const) {
   test(`S3.3 PORT "${port}" is ${allowed ? 'accepted' : 'refused'}`, () => assert.deepEqual(wrongIn({ PORT: port }), allowed ? [] : ['PORT']));
 }
+
+test('S9.4 blocked servers are given by ID, with commas between them', () => {
+  const blocked = (value: string) => readSettings({ ...good, BLOCKED_GUILD_IDS: value }).settings?.blockedGuildIds;
+  assert.deepEqual(blocked(' 9007199254740993, 9007199254740995,'), ['9007199254740993', '9007199254740995']);
+  assert.deepEqual(blocked(' '), []);
+  for (const value of ['my server', '9007199254740993 9007199254740995', '9007199254740993,x']) assert.deepEqual(wrongIn({ BLOCKED_GUILD_IDS: value }), ['BLOCKED_GUILD_IDS']);
+});
 
 test('S3.3 a secret can come from a file, and a problem with it names the setting but never the value', (t) => {
   const { path } = dataFolder(t);

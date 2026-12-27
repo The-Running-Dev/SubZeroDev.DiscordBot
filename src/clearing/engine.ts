@@ -1,7 +1,7 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { AccessError, Capability } from '../access/index.ts';
 import { type Actor, type ChannelId, compareSnowflakes, type EntityId, type GuildId, type MessageId, type Result, timeOf } from '../core/index.ts';
-import type { DiscordError, DiscordRequests, MessageView, ThreadSet, ThreadView } from '../discord/index.ts';
+import { type DiscordError, type DiscordRequests, isPassing, type MessageView, type ThreadSet, type ThreadView } from '../discord/index.ts';
 import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
 import { bulkAge, isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
 import { type ClearingParts, hasBegun, isLeft, type ProgressPlace } from './index.ts';
@@ -33,12 +33,14 @@ export interface Work {
 /** Where messages are being cleared, and which. */
 interface Room { place: ChannelId; filter: StoredFilter; floorId: MessageId | null }
 export interface Ending { state: 'done' | 'failed' | 'cancelled'; failure: StoredFailure | null }
-interface Job { place: ProgressPlace | undefined; cancel: AbortController; ended: PromiseWithResolvers<void> }
+interface Job { place: ProgressPlace | undefined; cancel: AbortController; dropped: AbortController; ended: PromiseWithResolvers<void> }
 
 export interface Engine {
   add(id: EntityId, place?: ProgressPlace): void;
   /** No delete request is sent after this call, apart from one already on its way. Resolves once the clear has ended. */
   cancel(id: EntityId): Promise<void>;
+  /** For a clear whose end was saved elsewhere: leaves everything as it is, and asks nothing more of Discord. */
+  drop(id: EntityId): void;
   run(signal: AbortSignal): Promise<void>;
 }
 
@@ -120,7 +122,7 @@ export function createEngine(parts: ClearingParts): Engine {
   /** What an error means when it is about the whole channel or thread; null when it is only about the request. */
   function placeProblem(error: DiscordError, capability: ClearCapability = 'clearInPlace'): Step | null {
     if (error.code === 'forbidden') return { kind: 'failed', failure: { code: 'forbidden', capability } };
-    if (error.code === 'unavailable' || error.code === 'badToken') return later(error);
+    if (isPassing(error)) return later(error);
     // Anything but the message being gone means the channel or the server is.
     if (error.code === 'notFound' && error.discordCode !== unknownMessage) return rejected(error.discordCode);
     return error.code === 'rejected' && error.discordCode === archivedThread ? rejected(archivedThread) : null;
@@ -179,7 +181,7 @@ export function createEngine(parts: ClearingParts): Engine {
   }
 
   /** The channel looks empty. Without Read Message History, Discord shows that instead of an error. */
-  const emptyProblem = async ({ clear, target }: Work): Promise<Step | null> => accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId));
+  const emptyProblem = async ({ clear, target }: Work): Promise<Step | null> => accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId, 'background'));
 
   /**
    * For "the newest N": walks back to the Nth message that matches and saves it, before anything is deleted. Then the clear
@@ -326,7 +328,7 @@ export function createEngine(parts: ClearingParts): Engine {
         if (problem) return isRejected(problem, unknownChannel) ? gone(id) : problem;
         stays = pins.ok && pins.value;
         // Without Read Message History, Discord shows no pins instead of an error.
-        const unreadable = stays ? null : accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId));
+        const unreadable = stays ? null : accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId, 'background'));
         if (unreadable) return unreadable;
       }
       // Asked last: pinning posts a message too, so this also shows a pin that was set since.
@@ -495,7 +497,7 @@ export function createEngine(parts: ClearingParts): Engine {
       const before = over();
       if (before) return before;
       const caps: ClearCapability[] = clear.method === 'recreate' ? ['recreateChannel'] : target.includeThreads ? ['clearInPlace', 'deleteThreads'] : ['clearInPlace'];
-      const checked = await Promise.all(caps.map((cap) => access.check(actor, cap, target.channelId)));
+      const checked = await Promise.all(caps.map((cap) => access.check(actor, cap, target.channelId, 'background')));
       const after = over();
       if (after) return after;
       const refused = checked.flatMap((c) => (c.ok ? [] : [c.error.code]));
@@ -575,11 +577,13 @@ export function createEngine(parts: ClearingParts): Engine {
   }
 
   const reporterFor = (clear: ClearRow, targets: TargetRow[], place: ProgressPlace | undefined, signal: AbortSignal): Reporter => createReporter({
-    clear, targets, place, pace, log, signal, requests: discord.requests(clear.guildId, 'interactive', 'clearing'),
+    clear, targets, place, pace, log, signal, requests: discord.requests(clear.guildId, 'background', 'clearing'),
     save: async (change) => (await save(change, signal)) !== null,
   });
 
-  async function perform(id: EntityId, job: Job, signal: AbortSignal): Promise<void> {
+  async function perform(id: EntityId, job: Job, stopping: AbortSignal): Promise<void> {
+    // A dropped clear ends the way the program does: nothing more is asked, changed or shown.
+    const signal = AbortSignal.any([stopping, job.dropped.signal]);
     const loaded = await load(id, signal);
     if (!loaded) return;
     const { clear, targets } = loaded;
@@ -607,7 +611,7 @@ export function createEngine(parts: ClearingParts): Engine {
 
   return {
     add(id, place) {
-      const job: Job = { place, cancel: new AbortController(), ended: Promise.withResolvers() };
+      const job: Job = { place, cancel: new AbortController(), dropped: new AbortController(), ended: Promise.withResolvers() };
       jobs.set(id, job);
       launch?.(id, job);
     },
@@ -615,6 +619,9 @@ export function createEngine(parts: ClearingParts): Engine {
       const job = jobs.get(id);
       job?.cancel.abort();
       await job?.ended.promise;
+    },
+    drop(id) {
+      jobs.get(id)?.dropped.abort();
     },
     async run(signal) {
       const working = new Set<Promise<void>>();

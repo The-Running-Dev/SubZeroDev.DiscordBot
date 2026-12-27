@@ -1,7 +1,7 @@
 import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, needed } from '../access/index.ts';
 import { type Clearing, type ClearingError, type ClearPreview, type ClearView, type Confirmation, isWipe, mostUnfinished, type RoughCount } from '../clearing/index.ts';
-import type { Actor, ChannelId, EntityId, Log } from '../core/index.ts';
-import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, type OutgoingMessage } from '../discord/index.ts';
+import type { Actor, ChannelId, EntityId, Log, Millis } from '../core/index.ts';
+import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, isPassing, type OutgoingMessage } from '../discord/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated } from './recreate.ts';
 import { readTargets, targetOptions } from './targets.ts';
@@ -184,6 +184,7 @@ function targetText(view: ClearView, t: Target, lacks: Lacks): string {
   } else if (t.failure?.code === 'rejected') lines.push(`Stopped: Discord refused with code ${t.failure.discordCode}.`);
   else if (t.failure?.code === 'expired') lines.push('Not started within an hour after it was confirmed, so it was left alone.');
   else if (t.failure?.code === 'requesterNotAllowed') lines.push('Left alone, because the person who asked for it may no longer clear it.');
+  else if (t.failure?.code === 'botRemoved') lines.push('Stopped, because I was removed from the server.');
   else if (t.state === 'failed') lines.push('Stopped by a problem inside the bot. Use `/clear` to delete the rest.');
   else if (t.state === 'cancelled') lines.push('Cancelled before the end.');
   if (isClean(t) && !isWipe(view.filter)) lines.push('Everything else was left alone.');
@@ -197,6 +198,12 @@ function targetText(view: ClearView, t: Target, lacks: Lacks): string {
   }
   return lines.join(' ');
 }
+
+/** `until` is when Discord may be asked again, after it refused too much. */
+const unchecked = (until?: Millis): string => (until === undefined
+  ? 'Discord is not answering, so I could not check your permissions.'
+  : 'Discord refused many of my requests, so I am making none for now and could not check your permissions.');
+const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
 export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; log: Log; about: About }
@@ -230,7 +237,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       case 'actorMissing': return `You need ${list(needed(error.capability, discord.guild(actor.guildId)?.channels.get(channel)?.kind))} in ${there} to clear it. Nothing was deleted.`;
       case 'botMissing': return `I need ${list(lacking(error.capability, error.channelId))} in ${there} to clear it. Nothing was deleted.`;
       case 'notInServer': return 'You are not in this server. Nothing was deleted.';
-      case 'cannotCheck': return 'Discord is not answering, so I could not check your permissions. Nothing was deleted. Try again shortly.';
+      case 'cannotCheck': return `${unchecked(error.until)} Nothing was deleted. ${tryAgain(error.until)}`;
       case 'unsupportedChannel': return 'I can only clear text and announcement channels, forums, and the chat of voice channels. To clear the channel or forum a thread is in, name it with `channel`. Nothing was deleted.';
       case 'nothingToClear': return 'None of these channels can be cleared. To see why, name one alone with `channel`. Nothing was deleted.';
       case 'tooMany': return error.limit === mostUnfinished
@@ -280,8 +287,8 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       const text = textOf(view, actor);
       const stop = view.targets.length > 1 ? '\nUse `/clears` to stop it.' : ' Use `/clears` to stop it.';
       const shown = await interaction.update(fit(view.finishedAt === null ? text + stop : text, namesIn([view])));
-      // Discord being away for a moment does not end the private reply, unless this was the last chance to use it.
-      return shown.ok || (shown.error.code === 'unavailable' && view.finishedAt === null);
+      // Discord being away for a moment does not end the private reply, unless this was the last chance to use it. "badToken" here is about the reply's own token.
+      return shown.ok || (isPassing(shown.error) && shown.error.code !== 'badToken' && view.finishedAt === null);
     };
     try {
       const started = await clearing.start(actor, previewId, confirmation, { channelId: interaction.channelId, report });
@@ -301,7 +308,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
   }
 
   const listRefusal = (error: AccessError | ClearingError, actor: Actor, channel: ChannelId): string => {
-    if (error.code === 'cannotCheck') return 'Discord is not answering, so I could not check your permissions. Try again shortly.';
+    if (error.code === 'cannotCheck') return `${unchecked(error.until)} ${tryAgain(error.until)}`;
     if (error.code === 'notWritable') return 'I cannot use my database right now, so clears are paused. Try again shortly.';
     if (error.code === 'notFound') return 'I cannot find this clear, or you may not stop it.';
     return refusalText(error, actor, channel);

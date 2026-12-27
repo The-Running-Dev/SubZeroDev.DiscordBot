@@ -17,6 +17,8 @@ interface FakeOverwrite { id: Snowflake; type: 0 | 1; allow: string; deny: strin
 /** `type` is Discord's number: 0 text, 2 voice, 4 category, 5 announcement, 13 stage, 15 forum. */
 export interface FakeChannel { id: Snowflake; name: string; type: number; parentId: Snowflake | null; position: number;
   overwrites: FakeOverwrite[]; messages: FakeMessage[];
+  /** The server it is in. */
+  guildId: Snowflake;
   /** What else Discord keeps, under the names it uses: `topic`, `rate_limit_per_user` and so on. */
   properties: Record<string, unknown>;
 }
@@ -36,8 +38,12 @@ export class FakeDiscord {
   readonly channelId = '200' as Snowflake;
   /** A second channel, which is always an ordinary one. */
   readonly office = { id: '250' as Snowflake, messages: [] as FakeMessage[] };
-  /** Those added by `addChannel`. */
+  /** Those added by `addChannel`, those of further servers too. */
   others: FakeChannel[] = [];
+  /** The servers the bot is in. All but the first have only the channels added to them. */
+  readonly servers = new Set<Snowflake>([this.guildId]);
+  /** Those of them that Discord cannot serve now. */
+  readonly outage = new Set<Snowflake>();
   /** The server's special channels, and whether it is a Community server. */
   readonly server = {
     features: [] as string[], afk_channel_id: null as Snowflake | null, system_channel_id: null as Snowflake | null,
@@ -97,6 +103,7 @@ export class FakeDiscord {
       this.requests.push(seen);
       const allowed = /^\/(interactions|webhooks)\//.test(seen.path) || request.headers.authorization === `Bot ${this.token}`;
       const answer = (await this.intercept(seen)) ?? (allowed ? this.#answer(seen) : this.#refuse(401, 0));
+      response.setHeader('date', new Date(this.now()).toUTCString());
       response.writeHead(answer.status, answer.status === 204 ? {} : { 'content-type': 'application/json', ...answer.headers });
       response.end(answer.status === 204 ? undefined : JSON.stringify(answer.body ?? {}));
     });
@@ -158,9 +165,9 @@ export class FakeDiscord {
     this.#ready.add(socket);
     this.dispatch('READY', {
       v: 10, user: { id: this.botId, username: 'bot' }, session_id: `s${this.#session}`, resume_gateway_url: this.#gatewayUrl, application: { id: '900', flags: 0 },
-      guilds: [{ id: this.guildId, unavailable: true }],
+      guilds: [...this.servers].map((id) => ({ id, unavailable: true })),
     });
-    this.dispatch('GUILD_CREATE', this.#guild());
+    for (const id of this.servers) if (!this.outage.has(id)) this.dispatch('GUILD_CREATE', this.#guild(id));
   }
 
   #resume(socket: WebSocket, session: string, sequence: number): void {
@@ -209,9 +216,32 @@ export class FakeDiscord {
     return made;
   }
 
+  /** Somebody invites the bot to a further server, or again to one it was in. */
+  invite(id: Snowflake): Snowflake {
+    this.servers.add(id);
+    this.dispatch('GUILD_CREATE', this.#guild(id));
+    return id;
+  }
+
+  /** The bot is no longer in the server, whoever wanted that. */
+  removeBot(id: Snowflake): void {
+    this.servers.delete(id);
+    this.dispatch('GUILD_DELETE', { id });
+  }
+
+  /** The server is out of reach for a while; `servers` still has it. */
+  beginOutage(id: Snowflake): void {
+    this.outage.add(id);
+    this.dispatch('GUILD_DELETE', { id, unavailable: true });
+  }
+  endOutage(id: Snowflake): void {
+    this.outage.delete(id);
+    this.dispatch('GUILD_CREATE', this.#guild(id));
+  }
+
   /** The bot hears of it at once when it is connected. */
-  addChannel(name: string, { type = 0, parentId = null, position = this.others.length + 2, overwrites = [], properties = {} }: Partial<FakeChannel> = {}): FakeChannel {
-    const made: FakeChannel = { id: this.#id(this.now()), name, type, parentId, position, overwrites, properties, messages: [] };
+  addChannel(name: string, { type = 0, parentId = null, position = this.others.length + 2, overwrites = [], properties = {}, guildId = this.guildId }: Partial<FakeChannel> = {}): FakeChannel {
+    const made: FakeChannel = { id: this.#id(this.now()), name, type, parentId, position, overwrites, properties, guildId, messages: [] };
     this.others.push(made);
     this.dispatch('CHANNEL_CREATE', this.otherChannel(made));
     return made;
@@ -224,8 +254,17 @@ export class FakeDiscord {
     this.dispatch('CHANNEL_DELETE', this.otherChannel(gone));
   }
 
-  otherChannel({ messages: _, parentId, overwrites, properties, ...made }: FakeChannel): object {
-    return { ...properties, ...made, guild_id: this.guildId, parent_id: parentId, permission_overwrites: overwrites };
+  otherChannel({ messages: _, parentId, overwrites, properties, guildId, ...made }: FakeChannel): object {
+    return { ...properties, ...made, guild_id: guildId, parent_id: parentId, permission_overwrites: overwrites };
+  }
+
+  #serverOf(channel: Snowflake): Snowflake {
+    return this.others.find((one) => one.id === channel)?.guildId ?? this.guildId;
+  }
+
+  #channelsOf(server: Snowflake): object[] {
+    const added = this.others.filter((one) => one.guildId === server).map((one) => this.otherChannel(one));
+    return server === this.guildId ? [this.channel(), this.#officeItself(), ...added] : added;
   }
 
   #typeOf(id: Snowflake): number | undefined {
@@ -275,7 +314,7 @@ export class FakeDiscord {
     const token = `secret-interaction-${id}`;
     this.replies.set(token, []);
     this.dispatch('INTERACTION_CREATE', {
-      id, application_id: '900', token, version: 1, guild_id: this.guildId, channel_id: this.commandsIn,
+      id, application_id: '900', token, version: 1, guild_id: this.#serverOf(this.commandsIn), channel_id: this.commandsIn,
       channel: { id: this.commandsIn, type: this.#typeOf(this.commandsIn) ?? 11 }, member: { user: { id: user, username: 'Secret Name' }, roles: [] }, ...what,
     });
     return token;
@@ -285,17 +324,18 @@ export class FakeDiscord {
     return this.api.replace('http', 'ws').replace('/api', '');
   }
 
-  #guild(): object {
+  #guild(id: Snowflake): object {
     return {
-      id: this.guildId, name: 'Server', owner_id: '700', member_count: 3, ...this.server,
-      roles: this.#roles(),
-      channels: [this.channel(), this.#officeItself(), ...this.others.map((one) => this.otherChannel(one))], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
+      id, name: 'Server', owner_id: '700', member_count: 3, ...this.server,
+      roles: this.#roles(id),
+      channels: this.#channelsOf(id), members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
   }
 
-  #roles(): object[] {
+  /** The same in every server. */
+  #roles(server: Snowflake): object[] {
     return [
-      this.role(this.guildId, '@everyone', 0),
+      { ...this.role(this.guildId, '@everyone', 0), id: server },
       this.role(this.moderatorRole, 'Moderator', 1),
       this.role(this.helperRole, 'Helper', 2),
     ];
@@ -362,15 +402,22 @@ export class FakeDiscord {
       else replies.push(reply);
       return { status: 200, body: { id: '1' } };
     }
+    if (kind === 'users') {
+      if (!this.servers.has(last as Snowflake)) return this.#refuse(404, 10004);
+      this.removeBot(last as Snowflake);
+      return { status: 204 };
+    }
+    if (kind === 'guilds' && !this.servers.has(id as Snowflake)) return this.#refuse(404, 10004);
+    if (kind === 'channels' && !this.servers.has(this.#serverOf(id as Snowflake))) return this.#refuse(403, 50001);
     if (kind === 'guilds' && what === 'members') {
       const roles = this.memberRoles.get(last as Snowflake);
       return roles ? { status: 200, body: { user: { id: last }, roles } } : this.#refuse(404, 10007);
     }
-    if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles() };
-    if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived).map((one) => this.#thread(one)), members: [] } };
+    if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles(id as Snowflake) };
+    if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived && this.#serverOf(one.parentId) === id).map((one) => this.#thread(one)), members: [] } };
     if (kind === 'guilds' && what === 'onboarding') return { status: 200, body: { guild_id: id, mode: 0, ...this.onboarding } };
     if (kind === 'guilds' && what === 'channels') {
-      return method === 'POST' ? this.#create(body) : { status: 200, body: [this.channel(), this.#officeItself(), ...this.others.map((one) => this.otherChannel(one))] };
+      return method === 'POST' ? this.#create(id as Snowflake, body) : { status: 200, body: this.#channelsOf(id as Snowflake) };
     }
     const thread = kind === 'channels' ? this.threads.find((one) => one.id === id) : undefined;
     // A thread has the ID of the message it was started from, never that of its channel.
@@ -422,12 +469,12 @@ export class FakeDiscord {
     return this.#refuse(404, 0);
   }
 
-  #create(body: unknown): Answer {
+  #create(guildId: Snowflake, body: unknown): Answer {
     if (!this.#botMay(bits.channels)) return this.#refuse(403, 50013);
     const { name, type, parent_id: parentId, position, permission_overwrites: overwrites, ...properties } = body as {
       name: string; type: number; parent_id: Snowflake | null; position: number; permission_overwrites: FakeOverwrite[]; [property: string]: unknown;
     };
-    return { status: 201, body: this.otherChannel(this.addChannel(name, { type, parentId, position, overwrites, properties })) };
+    return { status: 201, body: this.otherChannel(this.addChannel(name, { type, parentId, position, overwrites, properties, guildId })) };
   }
 
   #channelItself(method: string, one: FakeChannel, body: unknown): Answer {
@@ -442,7 +489,7 @@ export class FakeDiscord {
 
   #thread(one: FakeThread): object {
     return {
-      id: one.id, guild_id: this.guildId, parent_id: one.parentId, owner_id: one.owner, name: 'Secret Thread', type: one.private ? 12 : 11, flags: one.pinned ? 2 : 0, last_message_id: one.newest,
+      id: one.id, guild_id: this.#serverOf(one.parentId), parent_id: one.parentId, owner_id: one.owner, name: 'Secret Thread', type: one.private ? 12 : 11, flags: one.pinned ? 2 : 0, last_message_id: one.newest,
       thread_metadata: {
         archived: one.archived, locked: one.locked, auto_archive_duration: 60, archive_timestamp: new Date(one.archivedAt).toISOString(),
         create_timestamp: new Date(one.createdAt).toISOString(),

@@ -88,6 +88,11 @@ export interface Clearing {
   cancel(actor: Actor, id: EntityId): Promise<Result<ClearView, AccessError | ClearingError>>;
   /** Unfinished clears first, then the newest. A page can hold fewer than `limit`: what the person may not see is left out. */
   list(actor: Actor, page: PageRequest): Promise<Result<Page<ClearView>, AccessError | ClearingError>>;
+  /**
+   * Ends every clear of a server as cancelled, as part of the same change to the database, and stops asking Discord for them at once.
+   * If the change cannot be saved, the caller has to try again.
+   */
+  cancelAll(tx: Tx, guild: GuildId, why: 'botRemoved'): void;
   /** Does the deleting: takes up unfinished clears again, and returns after `signal` aborts. */
   run(signal: AbortSignal): Promise<void>;
 }
@@ -410,6 +415,20 @@ export function createClearing(parts: ClearingParts): Clearing {
       }
       const last = read.value.rows.at(-1)?.clear;
       return ok({ items, next: read.value.more && last ? `${last.finishedAt === null ? 'unfinished' : 'ended'}:${last.id}` : null });
+    },
+
+    cancelAll(tx, guild, why) {
+      const now = discord.serverTime();
+      for (const id of tx.clears.list(guild, false, null, -1)) {
+        engine.drop(id);
+        const found = tx.clears.get(id);
+        if (!found) continue;
+        for (const target of found.targets) if (isLeft(target)) tx.clears.saveTarget({ ...target, state: 'cancelled', failure: { code: why }, snapshot: null });
+        tx.clears.setStatus(id, 'cancelled', now);
+        // Nobody can bring that message up to date any more.
+        if (found.clear.progressChannelId !== null) tx.clears.setProgress(id, found.clear.progressChannelId, null);
+        log('info', 'clear.cancelledForServer', { clearId: id, guildId: guild, why });
+      }
     },
 
     run: (signal) => engine.run(signal),

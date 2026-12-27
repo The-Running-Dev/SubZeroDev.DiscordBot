@@ -38,6 +38,8 @@ export function explain(error: StartError, copy: string | null): Explanation {
         fix: `Start the version of the bot you had before. A copy from before the upgrade is at ${error.copyAt}.`,
       };
     case 'unavailable':
+    case 'refusalsPaused':
+    case 'tooBusy':
       return { setting: null, problem: 'Discord cannot be reached', fix: 'Check the internet connection and status.discord.com, then start the bot again.' };
     default:
       return { setting: null, problem: `Discord refused the connection (${reasonOf(error)})`, fix: 'Update the bot. If that does not help, report it to the project.' };

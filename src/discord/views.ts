@@ -44,8 +44,15 @@ export type DiscordError = { module: 'discord' } & (
   /** Discord refused for another reason; its own number says which. */
   | { code: 'rejected'; discordCode: number }
   | { code: 'badToken' }
+  /** Discord refused so much that nothing is sent for this server, or for this kind of work, until then. */
+  | { code: 'refusalsPaused'; until: Millis }
+  /** Too much automatic work is waiting for this server already. */
+  | { code: 'tooBusy' }
   /** An access that has to be switched on for the application is off. */
   | { code: 'accessNotEnabled'; which: 'serverMembers' });
+
+/** Nothing is wrong with the request itself, so waiting can help. */
+export const isPassing = ({ code }: DiscordError): boolean => code === 'unavailable' || code === 'badToken' || code === 'refusalsPaused' || code === 'tooBusy';
 
 /**
  * At most 25 choices. The file is a text file. `needsFile` is on a choice that nobody can make without having seen the file:
