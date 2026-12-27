@@ -14,7 +14,9 @@ export interface MessageView {
   fromBot: boolean;
 }
 export interface ThreadView {
-  id: ChannelId; parentId: ChannelId; createdAt: Millis; archived: boolean; locked: boolean;
+  id: ChannelId; parentId: ChannelId; ownerId: UserId; createdAt: Millis; archived: boolean; locked: boolean;
+  /** Only a post in a forum can be. */
+  pinned: boolean;
   /** Discord may name a message here that was deleted since. */
   newestMessageId: MessageId | null;
 }

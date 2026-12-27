@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S6: A forum is cleared by naming it with a `channel` option
+Context: The slices say what clearing a forum does, not how to ask for it. A forum has no message box of its own, so `/clear` can only be given inside one of its posts or in another channel.
+Chosen: `/clear` gets an optional `channel`, which takes any channel that can be cleared. Without it, the channel the command is given in is meant. Inside a post or thread, the refusal says to name the forum or channel.
+Rejected: **Inside a post, clear its forum** — someone who means one post could lose the whole forum. **A command of its own for forums** — the same options and texts twice.
+
 ### 2026-12-27 — S5: Dates in `before` and `after` are read as UTC, and only in one form
 Context: Discord has no option type for a date, so it arrives as text. A server's time zone becomes a setting only in a later slice, and a misread date deletes the wrong messages.
 Chosen: `2026-12-31` or `2026-12-31 18:00`, in UTC; the option and the README say so. Anything else is refused. The preview shows the moment in the reader's own time zone, so a wrong one is noticed before Confirm.

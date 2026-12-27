@@ -20,12 +20,15 @@ export interface FakeThread {
   messages: FakeMessage[];
   /** Stays as it is when that message is deleted. */
   newest: Snowflake | null;
+  owner: Snowflake; pinned: boolean;
 }
 
 /** Behaves like Discord as far as the bot uses it, on this computer, with a clock that tests can move. */
 export class FakeDiscord {
   readonly guildId = '100' as Snowflake;
   readonly channelId = '200' as Snowflake;
+  /** A second channel, which is always an ordinary one. */
+  readonly office = { id: '250' as Snowflake, messages: [] as FakeMessage[] };
   readonly botId = '300' as Snowflake;
   readonly moderator = '400' as Snowflake;
   readonly member = '500' as Snowflake;
@@ -52,7 +55,10 @@ export class FakeDiscord {
   ]);
   /** Replies by interaction: the first is the private original, the rest came after it. */
   readonly replies = new Map<string, Reply[]>();
+  /** 15 makes it a forum: it has no messages then, only posts, which are threads. */
   channelType = 0;
+  /** Where commands are given: a channel or a thread. */
+  commandsIn = this.channelId;
   /** The channel's own rules. Changing them tells the bot nothing until an event is dispatched. */
   overwrites: { id: Snowflake; type: 0 | 1; allow: string; deny: string }[] = [];
   /** Looked at before the ordinary answer; null means "answer as usual". */
@@ -167,15 +173,22 @@ export class FakeDiscord {
     return made.map((m) => m.id);
   }
 
-  /** A thread with `replies` messages as old as itself. One started `from` a message has that message's ID. */
-  thread({ daysOld = 0, replies = 0, from, parentId = this.channelId, ...rest }: {
-    daysOld?: number; replies?: number; from?: Snowflake; parentId?: Snowflake; private?: boolean; locked?: boolean; archived?: boolean;
+  /**
+   * A thread with `replies` messages as old as itself. One started `from` a message has that message's ID. In a forum it is a
+   * post, whose first message has the ID of the post.
+   */
+  thread({ daysOld = 0, replies = 0, from, parentId = this.channelId, by = { id: this.member }, ...rest }: {
+    daysOld?: number; replies?: number; from?: Snowflake; parentId?: Snowflake; by?: FakeAuthor; private?: boolean; locked?: boolean; archived?: boolean; pinned?: boolean;
   } = {}): FakeThread {
     const at = this.now() - daysOld * day;
     const made: FakeThread = {
-      private: false, locked: false, archived: false, ...rest, id: from ?? this.#id(at), parentId, createdAt: at, archivedAt: at + this.threads.length, messages: [], newest: null,
+      private: false, locked: false, archived: false, pinned: false, ...rest, owner: by.id, id: from ?? this.#id(at), parentId, createdAt: at, archivedAt: at + this.threads.length, messages: [], newest: null,
     };
     this.threads.push(made);
+    if (this.channelType === 15 && parentId === this.channelId) {
+      made.messages.push({ id: made.id, type: 0, content: 'first', pinned: false, author: by });
+      made.newest = made.id;
+    }
     if (from !== undefined) this.post(1, { daysOld, type: 21, to: made });
     if (replies > 0) this.post(replies, { daysOld, to: made });
     return made;
@@ -194,7 +207,7 @@ export class FakeDiscord {
   }
 
   command(user: Snowflake, name = 'clear', options: GivenOptions = {}): string {
-    const typeOf = (name: string, value: GivenOptions[string]): number => (typeof value === 'boolean' ? 5 : typeof value === 'number' ? 4 : name === 'user' ? 6 : 3);
+    const typeOf = (name: string, value: GivenOptions[string]): number => (typeof value === 'boolean' ? 5 : typeof value === 'number' ? 4 : name === 'user' ? 6 : name === 'channel' ? 7 : 3);
     const given = Object.entries(options).map(([option, value]) => ({ name: option, type: typeOf(option, value), value }));
     return this.#interact(user, { type: 2, data: { id: '1', name, type: 1, ...(given.length > 0 ? { options: given } : {}) } });
   }
@@ -224,8 +237,8 @@ export class FakeDiscord {
     const token = `secret-interaction-${id}`;
     this.replies.set(token, []);
     this.dispatch('INTERACTION_CREATE', {
-      id, application_id: '900', token, version: 1, guild_id: this.guildId, channel_id: this.channelId,
-      channel: { id: this.channelId, type: this.channelType }, member: { user: { id: user, username: 'Secret Name' }, roles: [] }, ...what,
+      id, application_id: '900', token, version: 1, guild_id: this.guildId, channel_id: this.commandsIn,
+      channel: { id: this.commandsIn, type: this.commandsIn === this.channelId ? this.channelType : this.commandsIn === this.office.id ? 0 : 11 }, member: { user: { id: user, username: 'Secret Name' }, roles: [] }, ...what,
     });
     return token;
   }
@@ -238,7 +251,7 @@ export class FakeDiscord {
     return {
       id: this.guildId, name: 'Server', owner_id: '700', member_count: 3,
       roles: this.#roles(),
-      channels: [this.channel()], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
+      channels: [this.channel(), this.#officeItself()], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
   }
 
@@ -261,6 +274,10 @@ export class FakeDiscord {
 
   channel(): object {
     return { id: this.channelId, guild_id: this.guildId, name: 'general', type: this.channelType, position: 0, permission_overwrites: this.overwrites };
+  }
+
+  #officeItself(): object {
+    return { id: this.office.id, guild_id: this.guildId, name: 'office', type: 0, position: 1, permission_overwrites: [] };
   }
 
   async #read(request: IncomingMessage): Promise<Seen> {
@@ -303,10 +320,12 @@ export class FakeDiscord {
     if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived).map((one) => this.#thread(one)), members: [] } };
     const thread = kind === 'channels' ? this.threads.find((one) => one.id === id) : undefined;
     // A thread has the ID of the message it was started from, never that of its channel.
-    const place = thread ?? this;
-    if (kind === 'channels' && !thread && id !== this.channelId) return this.#refuse(404, 10003);
+    const inOffice = id === this.office.id;
+    const place = thread ?? (inOffice ? this.office : this);
+    if (kind === 'channels' && !thread && !inOffice && id !== this.channelId) return this.#refuse(404, 10003);
     if (thread && what === undefined) return this.#threadItself(method, thread, body);
-    if (kind === 'channels' && what === undefined) return { status: 200, body: this.channel() };
+    if (kind === 'channels' && what === undefined) return { status: 200, body: inOffice ? this.#officeItself() : this.channel() };
+    if (this.channelType === 15 && place === this && what === 'messages') return this.#refuse(400, 50024);
     if (kind === 'channels' && what === 'threads') return this.#archivedThreads(parts.at(-1) === 'private', url.searchParams);
     // Discord lets messages in an archived thread be deleted, unless it is locked too.
     const closed = thread?.archived && thread.locked;
@@ -315,8 +334,8 @@ export class FakeDiscord {
     if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages, place);
     if (kind === 'channels' && what === 'messages' && (method === 'POST' || method === 'PATCH')) {
       const { content } = body as { content: string };
-      if (method === 'POST') return { status: 200, body: { id: this.post(1, { content, by: { id: this.botId, bot: true } })[0] } };
-      const found = this.messages.find((m) => m.id === last);
+      if (method === 'POST') return { status: 200, body: { id: this.post(1, { content, by: { id: this.botId, bot: true }, to: place })[0] } };
+      const found = place.messages.find((m) => m.id === last);
       if (!found) return this.#refuse(404, 10008);
       found.content = content;
       return { status: 200, body: { id: found.id } };
@@ -325,12 +344,17 @@ export class FakeDiscord {
       // Discord shows an empty channel, not an error, to whoever may not read its history.
       const hidden = this.overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n);
       if (last === 'pins') return { status: 200, body: { items: hidden ? [] : place.messages.filter((m) => m.pinned).map((message) => ({ pinned_at: '', message })), has_more: false } };
-      if (hidden) return { status: 200, body: [] };
+      if (hidden) return last === undefined ? { status: 200, body: [] } : this.#refuse(403, 50001);
+      const shown = ({ author: { webhook, ...author }, ...m }: FakeMessage): object => ({
+        ...m, channel_id: id, author: { ...author, username: 'Secret Name' }, ...(webhook ? { webhook_id: author.id } : {}),
+      });
+      if (last !== undefined) {
+        const one = place.messages.find((m) => m.id === last);
+        return one ? { status: 200, body: shown(one) } : this.#refuse(404, 10008);
+      }
       const before = BigInt(url.searchParams.get('before') ?? 2n ** 64n);
       const page = place.messages.filter((m) => BigInt(m.id) < before).slice(-Number(url.searchParams.get('limit') ?? 50));
-      return { status: 200, body: page.reverse().map(({ author: { webhook, ...author }, ...m }) => ({
-        ...m, channel_id: id, author: { ...author, username: 'Secret Name' }, ...(webhook ? { webhook_id: author.id } : {}),
-      })) };
+      return { status: 200, body: page.reverse().map(shown) };
     }
     if (kind === 'channels' && method === 'DELETE') {
       const found = place.messages.find((m) => m.id === last);
@@ -344,7 +368,7 @@ export class FakeDiscord {
 
   #thread(one: FakeThread): object {
     return {
-      id: one.id, guild_id: this.guildId, parent_id: one.parentId, owner_id: this.member, name: 'Secret Thread', type: one.private ? 12 : 11, last_message_id: one.newest,
+      id: one.id, guild_id: this.guildId, parent_id: one.parentId, owner_id: one.owner, name: 'Secret Thread', type: one.private ? 12 : 11, flags: one.pinned ? 2 : 0, last_message_id: one.newest,
       thread_metadata: {
         archived: one.archived, locked: one.locked, auto_archive_duration: 60, archive_timestamp: new Date(one.archivedAt).toISOString(),
         create_timestamp: new Date(one.createdAt).toISOString(),

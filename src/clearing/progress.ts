@@ -25,7 +25,10 @@ interface ReporterParts {
 
 /** Everyone in the channel can read this, so it has counts only: no channel name, and not who asked. */
 function publicText(target: TargetRow, ended: boolean): string {
-  const count = `${target.countIsMinimum ? 'at least ' : ''}${target.deleted.toLocaleString('en')} ${target.deleted === 1 ? 'message' : 'messages'} deleted`;
+  const counted = (count: number, one: string): string => `${count.toLocaleString('en')} ${one}${count === 1 ? '' : 's'}`;
+  const messages = counted(target.deleted, 'message');
+  const items = target.kind !== 'forum' ? messages : `${counted(target.threadsDeleted, 'post')}${target.deleted > 0 ? ` and ${messages}` : ''}`;
+  const count = `${target.countIsMinimum ? 'at least ' : ''}${items} deleted`;
   if (!ended) return `Clearing: ${count} so far.`;
   const kept = target.undeletable > 0 ? `, ${target.undeletable.toLocaleString('en')} could not be deleted` : '';
   return `Clearing has ended: ${count}${kept}. Use /clears for details.`;
@@ -47,8 +50,8 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
   /** Answers null when the message was shown or can never be, and the error when trying again could help. */
   async function showPublicly(ended: boolean): Promise<DiscordError | null> {
     const channel = clear.progressChannelId;
-    // After a "forbidden" no request goes to this channel any more, so its progress message stays as it is.
-    if (!publicly || channel === null || target.failure?.code === 'forbidden') return null;
+    // After a "forbidden" no request goes to the cleared channel any more, so a progress message there stays as it is.
+    if (!publicly || channel === null || (target.failure?.code === 'forbidden' && channel === target.channelId)) return null;
     const message = { text: publicText(target, ended) };
     let done: Result<unknown, DiscordError>;
     if (clear.progressMessageId === null) {

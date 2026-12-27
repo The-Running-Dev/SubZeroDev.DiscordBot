@@ -1,5 +1,5 @@
-import { type MessageId, type Snowflake, snowflakeAt, timeOf } from '../core/index.ts';
-import type { DiscordRequests, MessageView } from '../discord/index.ts';
+import { type ChannelId, type MessageId, ok, type Result, type Snowflake, snowflakeAt, timeOf } from '../core/index.ts';
+import type { DiscordError, DiscordRequests, MessageView, ThreadSet, ThreadView } from '../discord/index.ts';
 import type { StoredFilter } from '../store/index.ts';
 
 /** The most messages Discord gives in one answer. */
@@ -31,6 +31,22 @@ export function matches({ authorId, authorKind, before, after, keepPinned }: Sto
     && (after === undefined || sent > after);
 }
 
+/**
+ * Whether the filter can mean this post, by who started it and when. `startedAsMeant` answers the rest: Discord does not say
+ * with the post whether a bot started it.
+ */
+export function matchesPost({ authorId, before, after }: StoredFilter, post: ThreadView): boolean {
+  const started = timeOf(post.id);
+  return (authorId === undefined || post.ownerId === authorId) && (before === undefined || started < before) && (after === undefined || started > after);
+}
+
+/** Null when the first message of the post is gone, so that nobody can tell. */
+export async function startedAsMeant({ authorKind }: StoredFilter, requests: Pick<DiscordRequests, 'threadStarter'>, post: ChannelId): Promise<Result<boolean | null, DiscordError>> {
+  if (authorKind === undefined) return ok(true);
+  const starter = await requests.threadStarter(post);
+  return starter.ok ? ok(starter.value && starter.value.fromBot === (authorKind === 'bots')) : starter;
+}
+
 /** Where reading back starts: below the cutoff, and below `before` when that is earlier. */
 export function startOf({ before }: StoredFilter, cutoffId: Snowflake): Snowflake {
   return before !== undefined && before < timeOf(cutoffId) ? snowflakeAt(before) : cutoffId;
@@ -39,9 +55,12 @@ export function startOf({ before }: StoredFilter, cutoffId: Snowflake): Snowflak
 /** Whether nothing older than this message can match. */
 export const isLast = ({ after }: StoredFilter, id: MessageId): boolean => after !== undefined && timeOf(id) <= after;
 
+/** Answers null once `late` aborts. */
+const lateness = (late: AbortSignal): Promise<null> => new Promise((resolve) => { late.addEventListener('abort', () => resolve(null), { once: true }); });
+
 /** Counts what the filter means among the newest messages, until `late` aborts. Null when nothing could be read. */
 export async function countRoughly(read: (before: Snowflake) => ReturnType<DiscordRequests['listMessages']>, filter: StoredFilter, newest: Snowflake, late: AbortSignal): Promise<RoughCount | null> {
-  const tooLate = new Promise<null>((resolve) => { late.addEventListener('abort', () => resolve(null), { once: true }); });
+  const tooLate = lateness(late);
   let before = startOf(filter, newest);
   let items = 0;
   for (let seen = 0; seen < mostCounted; seen += pageSize) {
@@ -54,4 +73,30 @@ export async function countRoughly(read: (before: Snowflake) => ReturnType<Disco
     before = oldest.id;
   }
   return { items, atLeast: true };
+}
+
+/** The same for the posts of a forum. */
+export async function countPosts(requests: Pick<DiscordRequests, 'listThreads' | 'threadStarter'>, forum: ChannelId, filter: StoredFilter, late: AbortSignal): Promise<RoughCount | null> {
+  const tooLate = lateness(late);
+  const seen = new Set<ChannelId>();
+  let items = 0;
+  for (const set of ['active', 'archivedPublic'] satisfies ThreadSet[]) {
+    for (let before: string | null = null; ;) {
+      const page: Awaited<ReturnType<DiscordRequests['listThreads']>> | null = await Promise.race([requests.listThreads(forum, set, before), tooLate]);
+      if (!page?.ok) return seen.size === 0 ? null : { items, atLeast: true };
+      for (const post of page.value.items) {
+        if (seen.has(post.id)) continue;
+        if (seen.size === mostCounted) return { items, atLeast: true };
+        seen.add(post.id);
+        if (!matchesPost(filter, post) || (filter.keepPinned && post.pinned)) continue;
+        const meant = await Promise.race([startedAsMeant(filter, requests, post.id), tooLate]);
+        if (!meant?.ok) return { items, atLeast: true };
+        if (meant.value) items += 1;
+        if (filter.lastN !== undefined && items >= filter.lastN) return { items: filter.lastN, atLeast: false };
+      }
+      before = page.value.next;
+      if (before === null) break;
+    }
+  }
+  return { items, atLeast: false };
 }

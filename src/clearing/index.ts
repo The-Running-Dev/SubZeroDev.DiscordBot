@@ -6,7 +6,7 @@ import {
 import type { DiscordClient } from '../discord/index.ts';
 import { type ClearRow, type ClearStatus, isNotWritable, type Store, type StoredFailure, type StoredFilter, type TargetRow, type TargetState, type Tx } from '../store/index.ts';
 import { createEngine } from './engine.ts';
-import { countRoughly, isWipe, pageSize, problemIn, type RoughCount } from './filter.ts';
+import { countPosts, countRoughly, isWipe, pageSize, problemIn, type RoughCount } from './filter.ts';
 
 export { isWipe, type RoughCount } from './filter.ts';
 
@@ -28,10 +28,10 @@ export interface ClearRequest { targets: [ChannelId]; method: 'inPlace'; filter:
 export interface ClearPreview {
   id: EntityId; expiresAt: Millis; method: 'inPlace'; filter: ClearFilter;
   channels: {
-    id: ChannelId; name: string; kind: 'text' | 'announcement' | 'voice';
+    id: ChannelId; name: string; kind: 'text' | 'announcement' | 'forum' | 'voice';
     /** Threads will not be touched, because the clear is no wipe or the person may not delete them. */
     threadsKept: boolean;
-    /** Only to inform: what gets deleted never depends on it. Null when it was not asked for or nothing could be read in time. */
+    /** In posts for a forum, otherwise in messages. Only to inform: what gets deleted never depends on it. Null when it was not asked for or nothing could be read in time. */
     count: RoughCount | null;
   }[];
 }
@@ -146,11 +146,11 @@ export function createClearing(parts: ClearingParts): Clearing {
     const allowed = await access.check(actor, 'clearInPlace', channelId);
     if (!allowed.ok) return allowed;
     const channel = discord.guild(actor.guildId)?.channels.get(channelId);
-    if (channel?.kind !== 'text' && channel?.kind !== 'announcement' && channel?.kind !== 'voice') return fail({ module: 'clearing', code: 'unsupportedChannel' });
+    if (channel?.kind !== 'text' && channel?.kind !== 'announcement' && channel?.kind !== 'forum' && channel?.kind !== 'voice') return fail({ module: 'clearing', code: 'unsupportedChannel' });
     const possible = access.checkBot(actor.guildId, 'clearInPlace', channelId);
     if (!possible.ok) return possible;
     let threadsKept = false;
-    if (channel.kind !== 'voice') {
+    if (channel.kind === 'text' || channel.kind === 'announcement') {
       const threads = withThreads ? await access.check(actor, 'deleteThreads', channelId) : null;
       if (threads && !threads.ok && threads.error.code !== 'actorMissing') return threads;
       threadsKept = !threads?.ok;
@@ -163,12 +163,13 @@ export function createClearing(parts: ClearingParts): Clearing {
     return ok({ id: channelId, name: channel.name, kind: channel.kind, threadsKept });
   }
 
-  async function count(guild: GuildId, channel: ChannelId, filter: ClearFilter): Promise<RoughCount | null> {
+  async function count(guild: GuildId, { id, kind }: Pick<ClearPreview['channels'][number], 'id' | 'kind'>, filter: ClearFilter): Promise<RoughCount | null> {
     const late = new AbortController();
     const timer = setTimeout(() => late.abort(), pace.counting);
     const requests = discord.requests(guild, 'background', 'clearing');
     try {
-      return await countRoughly((before) => requests.listMessages(channel, before, pageSize), filter, snowflakeAt(discord.serverTime()), late.signal);
+      if (kind === 'forum') return await countPosts(requests, id, filter, late.signal);
+      return await countRoughly((before) => requests.listMessages(id, before, pageSize), filter, snowflakeAt(discord.serverTime()), late.signal);
     } finally {
       clearTimeout(timer);
     }
@@ -180,7 +181,7 @@ export function createClearing(parts: ClearingParts): Clearing {
       if (field !== null) return fail({ module: 'clearing', code: 'invalidFilter', field });
       const channel = await clearable(actor, request.targets[0], isWipe(request.filter));
       if (!channel.ok) return channel;
-      const counted = withCount ? await count(actor.guildId, channel.value.id, request.filter) : null;
+      const counted = withCount ? await count(actor.guildId, channel.value, request.filter) : null;
       if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
       const now = discord.serverTime();
       for (const [id, made] of previews) if (made.preview.expiresAt <= now) previews.delete(id);
@@ -204,10 +205,12 @@ export function createClearing(parts: ClearingParts): Clearing {
       const channel = await clearable(actor, target.id, !target.threadsKept);
       if (!channel.ok) return channel;
       const includeThreads = channel.value.kind !== 'voice' && !channel.value.threadsKept;
+      // A message posted in a thread would be newer than the clear, and so keep a thread that is meant to go.
+      const progressChannelId = progress && discord.guild(actor.guildId)?.channels.has(progress.channelId) ? progress.channelId : null;
       const clear: ClearRow = {
         id: newEntityId(now), guildId: actor.guildId, requestedBy: actor.userId, source: actor.via, method: made.preview.method,
         filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
-        finishedAt: null, progressChannelId: progress?.channelId ?? null, progressMessageId: null,
+        finishedAt: null, progressChannelId, progressMessageId: null,
       };
       const row: TargetRow = {
         clearId: clear.id, position: 0, channelId: target.id, channelName: channel.value.name, kind: channel.value.kind, state: 'pending',
