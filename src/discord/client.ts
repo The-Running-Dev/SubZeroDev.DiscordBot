@@ -47,6 +47,8 @@ export interface DiscordRequests {
   setSlowMode(c: ChannelId, seconds: number, reason: string): Answer<void>;
   /** Giving a role the member already has changes nothing. */
   addRole(user: UserId, role: RoleId, reason: string): Answer<void>;
+  /** Taking a role the member does not have changes nothing. */
+  removeRole(user: UserId, role: RoleId, reason: string): Answer<void>;
   /** Never sent again by itself: the person may have come back meanwhile. */
   kick(user: UserId, reason: string): Answer<void>;
   /** The user need not be a member. Banning someone already banned changes nothing, the reason included. */
@@ -67,7 +69,7 @@ export interface DiscordRequests {
 export interface InteractionView {
   id: Snowflake; guildId: GuildId; channelId: ChannelId; userId: UserId;
   /** `options` holds only those that were given. A person or a channel is given as its ID. */
-  what: { kind: 'command'; name: string; options: ReadonlyMap<string, string | number | boolean> } | { kind: 'choice'; id: string };
+  what: { kind: 'command'; name: string; options: ReadonlyMap<string, string | number | boolean> } | { kind: 'choice'; id: string; /** The message it was made on. */ messageId: MessageId; /** What was picked in a list; empty for a button. */ values: string[] };
   /** Sets the private reply; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
   update(message: OutgoingMessage): Answer<void>;
   /** Sends one more private message and leaves the first as it is. */
@@ -96,6 +98,8 @@ export interface DiscordEvents {
   memberLeft: { guildId: GuildId; userId: UserId; displayName: string; isBot: boolean };
   /** Agreed to the server's rules. Comes only for someone whose joining the bot saw since it started. */
   memberPassedScreening: { guildId: GuildId; member: MemberView };
+  /** One message or many, which may be any messages: nothing but their IDs is told. */
+  messageDeleted: { guildId: GuildId; channelId: ChannelId; messageIds: MessageId[] };
   interaction: InteractionView;
 }
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
@@ -219,7 +223,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   const sessions = new Map<number, SessionInfo | null>();
   let stopping = false;
   const gateway = new WebSocketManager({
-    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers, rest,
+    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers | GatewayIntentBits.GuildMessages, rest,
     // The library waits a moment before it replaces a dropped connection, and `destroy` does nothing during that wait.
     // It asks for the session right before connecting, so not answering is what keeps a stopped bot from connecting again.
     retrieveSessionInfo: (shard) => (stopping ? new Promise<never>(() => {}) : (sessions.get(shard) ?? null)),
@@ -227,7 +231,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   });
   const picture = new Picture();
   const firstTime = createRepeatFilter();
-  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], interaction: [] };
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messageDeleted: [], interaction: [] };
   /** Who joined and has not yet agreed to the rules, as "server user". */
   const screening = new Set<string>();
   let self = '';
@@ -266,7 +270,9 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       const given = (sub ? (sub.options ?? []) : top).flatMap((o) => ('value' in o ? [[o.name, o.value] as const] : []));
       what = { kind: 'command', name: sub ? `${data.data.name} ${sub.name}` : data.data.name, options: new Map(given) };
     }
-    else if (data.type === InteractionType.MessageComponent) what = { kind: 'choice', id: data.data.custom_id };
+    else if (data.type === InteractionType.MessageComponent) {
+      what = { kind: 'choice', id: data.data.custom_id, messageId: data.message.id as MessageId, values: 'values' in data.data ? data.data.values.map(String) : [] };
+    }
     else return null;
 
     const guildId = data.guild_id as GuildId;
@@ -325,6 +331,9 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       const { guild_id: guildId, user } = event.d;
       if (!screening.delete(`${guildId} ${user.id}`)) return;
       emit('memberPassedScreening', { guildId: guildId as GuildId, member: memberView(user.id as UserId, event.d as APIGuildMember) });
+    } else if ((event.t === GatewayDispatchEvents.MessageDelete || event.t === GatewayDispatchEvents.MessageDeleteBulk) && event.d.guild_id !== undefined) {
+      const ids = 'ids' in event.d ? event.d.ids : [event.d.id];
+      emit('messageDeleted', { guildId: event.d.guild_id as GuildId, channelId: event.d.channel_id as ChannelId, messageIds: ids as MessageId[] });
     } else if (event.t === GatewayDispatchEvents.InteractionCreate) {
       const view = interaction(event.d);
       if (view) emit('interaction', view);
@@ -362,6 +371,9 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       },
       async addRole(user, role, reason) {
         return nothing(await ask('put', Routes.guildMemberRole(guild, user, role), { reason }));
+      },
+      async removeRole(user, role, reason) {
+        return nothing(await ask('delete', Routes.guildMemberRole(guild, user, role), { reason }));
       },
       async kick(user, reason) {
         return nothing(await ask('delete', Routes.guildMember(guild, user), { reason, repeatable: false }));

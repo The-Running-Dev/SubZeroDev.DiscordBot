@@ -402,6 +402,16 @@ Context: Giving roles needs Manage Roles. Ban Members had been left out of the l
 Chosen: Add both. A server invited earlier grants them by hand.
 Rejected: **Waiting for the self-role slice** — automatic roles would not work from a fresh invite.
 
+### 2026-12-28 — Deleted messages are noticed from Discord's deletion events
+Context: A self-role message deleted by hand must be shown as gone.
+Chosen: Ask for the Guild Messages intent. It is not privileged, and without the Message Content intent the events carry no text. A deletion made while the bot is away is noticed when the message is next edited.
+Rejected: **Reading each message at startup** — up to 50 requests per server for a case that one edit shows.
+
+### 2026-12-28 — A self-role message is saved before it is posted
+Context: A message with buttons that the bot knows nothing about would do nothing when pressed.
+Chosen: Save first, then post, and remove the record if posting fails.
+Rejected: **Posting first** — a restart in between leaves dead buttons in the channel.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

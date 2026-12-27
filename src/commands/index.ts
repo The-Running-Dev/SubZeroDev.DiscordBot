@@ -1,13 +1,14 @@
 import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, manageServer, needed } from '../access/index.ts';
 import { type Clearing, type ClearingError, type ClearPreview, type ClearView, type Confirmation, isWipe, mostUnfinished, type RoughCount } from '../clearing/index.ts';
-import type { Actor, ChannelId, EntityId, Log, Millis } from '../core/index.ts';
+import type { Actor, ChannelId, EntityId, Log, Millis, RoleId } from '../core/index.ts';
 import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, isPassing, type OutgoingMessage } from '../discord/index.ts';
 import type { Settings, SettingsError } from '../settings/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
+import type { Roles } from '../roles/index.ts';
 import type { Schedules } from '../schedules/index.ts';
 import type { Moderation } from '../moderation/index.ts';
 import { moderationCommands, moderationDefinitions } from './moderation.ts';
-import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated } from './recreate.ts';
+import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated, selfRoleLines } from './recreate.ts';
 import { scheduleCommands, scheduleDefinition } from './schedule.ts';
 import { readTargets, targetOptions } from './targets.ts';
 
@@ -25,7 +26,7 @@ export const definitions: CommandDefinition[] = [
     options: [
       { name: 'feature', kind: 'text', description: 'Which feature', choices: [
         { name: 'clearing', value: 'clearing' }, { name: 'moderation', value: 'moderation' }, { name: 'welcome', value: 'welcome' },
-        { name: 'goodbye', value: 'goodbye' }, { name: 'automatic roles', value: 'autoRoles' },
+        { name: 'goodbye', value: 'goodbye' }, { name: 'automatic roles', value: 'autoRoles' }, { name: 'self roles', value: 'selfRoles' },
       ] },
       { name: 'state', kind: 'text', description: 'On or off', choices: [{ name: 'on', value: 'on' }, { name: 'off', value: 'off' }] },
     ],
@@ -34,8 +35,8 @@ export const definitions: CommandDefinition[] = [
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
 
-const switchable = ['clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles'] as const;
-const switchedNames = { moderation: 'Moderation is', welcome: 'The welcome is', goodbye: 'The goodbye is', autoRoles: 'Automatic roles are' };
+const switchable = ['clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles', 'selfRoles'] as const;
+const switchedNames = { moderation: 'Moderation is', welcome: 'The welcome is', goodbye: 'The goodbye is', autoRoles: 'Automatic roles are', selfRoles: 'Self roles are' };
 
 /** As many as surely fit in one message. */
 const clearsShown = 8;
@@ -109,6 +110,7 @@ function severalPreviewText(preview: ClearPreview, why: (left: ClearPreview['exc
       : `Threads are deleted too${kept.length === 0 ? '' : ', except where the list says that they stay'}. ${newer}`]),
     ...(only ? [] : ['At most 3 channels of a server are cleared at a time. One that is not started within an hour is left alone.']),
     ...(preview.warnings.includes('recreateIsFaster') ? [faster] : []),
+    ...selfRoleLines(channels),
     'Anything posted after you confirm stays. **What is deleted cannot be brought back.**',
     `\n**To clear (${channels.length}):**`,
     ...channels.map((c) => `- <#${c.id}>: ${count(c)}${isWipe(filter) && kept.includes(c) && kept.length < withThreads.length ? ', threads stay' : ''}`),
@@ -142,6 +144,7 @@ function previewText(preview: ClearPreview): string {
       ? 'Threads stay as they are, because you do not have **Manage Threads**.'
       : `Threads are deleted too. One with something ${pinned ? 'pinned or ' : ''}posted after you confirm stays, with only that.`]),
     ...(preview.warnings.includes('recreateIsFaster') ? [faster] : []),
+    ...selfRoleLines(preview.channels),
     'Anything posted after you confirm stays. **Deleted messages cannot be brought back.**',
   ].join('\n');
 }
@@ -228,9 +231,9 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; settings: Settings; publicUrl: string; log: Log; about: About }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; settings: Settings; publicUrl: string; log: Log; about: About }
 
-export function registerCommands({ discord, access, clearing, schedules, moderation, settings, publicUrl, log, about }: CommandsNeed): void {
+export function registerCommands({ discord, access, clearing, schedules, moderation, roles, settings, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
@@ -399,6 +402,22 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
     if (!cancelled.ok) await interaction.tell({ text: refusalText(cancelled.error, actor, interaction.channelId) });
   }
 
+  /** A press or a pick on a message where members choose roles. The answer is private, and the message stays. */
+  async function choose(interaction: InteractionView, { id, messageId, values }: Extract<InteractionView['what'], { kind: 'choice' }>): Promise<void> {
+    const picked = id === 'selfrole' ? values : [id.slice('selfrole:'.length)];
+    const chosen = await roles.onChoice(interaction.guildId, interaction.userId, messageId, picked);
+    const named = (ids: RoleId[]): string => ids.map((role) => `<@&${role}>`).join(', ');
+    let text: string;
+    if (chosen.ok) {
+      const { added, removed } = chosen.value;
+      text = [...(added.length > 0 ? [`You now have ${named(added)}.`] : []), ...(removed.length > 0 ? [`You no longer have ${named(removed)}.`] : [])].join(' ') || 'Nothing changed.';
+    } else if (chosen.error.code === 'featureOff') text = 'Choosing roles is turned off in this server. Nothing was changed.';
+    else if (chosen.error.code === 'cannotGrant') text = `I could not give or take ${named([chosen.error.roleId])}. Someone who manages this server can see why in its log.`;
+    else text = 'This message no longer offers that. Nothing was changed.';
+    const told = await interaction.tell({ text });
+    if (!told.ok) log('warn', 'reply.notShown', { reason: told.error.code });
+  }
+
   async function show(interaction: InteractionView, message: string | OutgoingMessage, choices?: OutgoingMessage['choices']): Promise<void> {
     const shown = await interaction.update({ ...(typeof message === 'string' ? { text: message } : message), ...(choices ? { choices } : {}) });
     if (!shown.ok) log('warn', 'reply.notShown', { reason: shown.error.code });
@@ -421,6 +440,7 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
     const clearId = after('clears:cancel:') as EntityId | null;
     const older = after('clears:after:');
     try {
+      if (what.kind === 'choice' && (choice === 'selfrole' || choice.startsWith('selfrole:'))) return await choose(interaction, what);
       if (await schedule(interaction, actor) || await moderate(interaction, actor)) return;
       if (previewId !== undefined) await begin(interaction, actor, previewId as EntityId, Number(expected), 'confirmed');
       else if (clearId !== null) await cancel(interaction, actor, clearId);

@@ -1,5 +1,5 @@
 import type { Access, AccessError } from '../access/index.ts';
-import { type ChannelReplaced, type ClearFilter, type Clearing, mostChannels } from '../clearing/index.ts';
+import { type ChannelReplaced, type ClearFilter, type Clearing, mostChannels, type CountSelfRoles } from '../clearing/index.ts';
 import { type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Result, type UserId } from '../core/index.ts';
 import { type ChannelView, channelsOf, type DiscordClient } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
@@ -49,7 +49,7 @@ export interface Schedules {
 
 export interface ScheduleParts {
   access: Pick<Access, 'check' | 'checkBot'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>;
-  clearing: Pick<Clearing, 'startScheduled'>; store: Store; log: Log;
+  clearing: Pick<Clearing, 'startScheduled'>; countSelfRoles: CountSelfRoles; store: Store; log: Log;
 }
 
 const clearableKinds: ReadonlySet<ChannelView['kind']> = new Set(['text', 'announcement', 'forum', 'voice']);
@@ -66,7 +66,7 @@ function problemIn({ targets, what, repeat }: ScheduleInput): 'targets' | 'age' 
 const holdsOf = (row: ScheduleRow): Hold[] =>
   ([['byAdmin', row.heldByAdmin], ['featureOff', row.heldFeatureOff], ['botRemoved', row.heldBotRemoved]] as const).flatMap(([hold, held]) => (held ? [hold] : []));
 
-export function createSchedules({ access, discord, settings, journal, clearing, store, log }: ScheduleParts): Schedules {
+export function createSchedules({ access, discord, settings, journal, clearing, countSelfRoles, store, log }: ScheduleParts): Schedules {
   const invalid = (field: 'targets' | 'age' | 'hours' | 'days' | 'time') => fail({ module: 'schedules', code: 'invalid', field } as const);
   const off = fail({ module: 'schedules', code: 'featureOff' } as const);
   const notFound = fail({ module: 'schedules', code: 'notFound' } as const);
@@ -185,7 +185,7 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
         return kind === 'forum' || (input.what.kind === 'wipe' && kind !== 'voice');
       });
       return ok({
-        channels: targets.map((id) => ({ id, name: channels?.get(id)?.name ?? '', selfRoleMessages: 0 })),
+        channels: targets.map((id) => ({ id, name: channels?.get(id)?.name ?? '', selfRoleMessages: countSelfRoles(actor.guildId, id) })),
         warnings: [...(later ? (['laterChannelsIncluded'] as const) : []), ...(threads ? (['threadsDeleted'] as const) : []), ...(input.keepPinned ? [] : (['pinsLost'] as const))],
       });
     },

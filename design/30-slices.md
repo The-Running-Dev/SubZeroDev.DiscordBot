@@ -307,7 +307,7 @@ Acceptance:
 Out of scope: private messages, images, rule-acceptance steps of the bot's own
 
 ## S20 — Pick your own roles with buttons or a menu
-Status: todo
+Status: done
 Delivers: Admins post a message where members choose roles, by buttons or a menu, optionally limited to one.
 Touches: store, discord, roles, clearing, commands, web, app
 Depends on: S19

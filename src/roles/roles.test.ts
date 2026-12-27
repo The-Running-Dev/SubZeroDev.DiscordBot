@@ -212,12 +212,12 @@ test('S19.7 the next entry comes after an hour, and each feature has its own', a
   let now = 1_000_000;
   const added: string[] = [];
   const roles = createRoles({
-    access: { botCanGrant: () => ({ ok: false, error: { module: 'access', code: 'botOutranked' } }) },
+    access: { botCanGrant: () => ({ ok: false, error: { module: 'access', code: 'botOutranked' } }) } as never,
     discord: {
       guild: () => ({ name: 'Server', memberCount: 1, roles: new Map() }) as never,
       requests: () => ({ post: async () => ({ ok: false, error: { module: 'discord', code: 'forbidden' } }) }) as never,
       serverTime: () => now as Millis,
-    },
+    } as never,
     settings: { read: (_, feature) => ({ enabled: true, revision: 1, config: feature === 'autoRoles' ? { roleIds: ['801'] } : { channelId: '200', text: 'hi' } }) as never },
     journal: { add: (_, __, entry) => { added.push(entry.summary); return '1' as never; } },
     store: { transaction: (run: (tx: never) => unknown) => run(undefined as never) } as never,

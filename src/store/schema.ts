@@ -144,4 +144,25 @@ CREATE INDEX action_by_member ON moderation_action(guild_id, member_id, id);
   PRIMARY KEY (guild_id, member_id)
 );
 `,
+  `CREATE TABLE self_role_message (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL,
+  message_id TEXT UNIQUE, -- null until it is posted
+  text TEXT NOT NULL,
+  style TEXT NOT NULL CHECK (style IN ('buttons','menu','reactions')),
+  one_pick INTEGER NOT NULL,
+  missing INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX self_role_by_guild ON self_role_message(guild_id);
+CREATE TABLE self_role_option (
+  self_role_id TEXT NOT NULL REFERENCES self_role_message(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  role_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  emoji TEXT,
+  PRIMARY KEY (self_role_id, position),
+  UNIQUE (self_role_id, role_id)
+);
+`,
 ];

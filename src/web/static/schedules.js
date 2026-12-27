@@ -159,7 +159,7 @@ export function scheduleSection({ element, ask, grouped, labelled, marks }, serv
       dialog.close();
       say('Nothing was saved.');
     });
-    const reached = preview.channels.length > 0 ? preview.channels.map((one) => `${marks[one.kind] ?? '#'} ${one.name}`) : input.targets.map(named);
+    const reached = preview.channels.length > 0 ? preview.channels.map((one) => `${marks[one.kind] ?? '#'} ${one.name}${one.selfRoleMessages > 0 ? `, holds ${one.selfRoleMessages === 1 ? '1 message' : `${one.selfRoleMessages} messages`} where members choose roles` : ''}`) : input.targets.map(named);
     dialog.replaceChildren(
       element('h3', 'Save this repeating clear?'),
       element('ul', reached.map((text) => element('li', text))),

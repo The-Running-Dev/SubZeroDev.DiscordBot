@@ -4,6 +4,7 @@ import type { CommandDefinition, DiscordClient, InteractionView, OutgoingMessage
 import type { Repeat, ScheduleError, ScheduleInput, ScheduleView, Schedules } from '../schedules/index.ts';
 import { optionOf } from './filter.ts';
 import { readTargets } from './targets.ts';
+import { selfRoleLines } from './recreate.ts';
 
 const ageOption = 'older-than-days';
 const hoursOption = 'every-hours';
@@ -166,6 +167,7 @@ export function scheduleCommands({ discord, access, schedules, timeZone, permiss
       input.keepPinned ? 'Pinned messages and posts are kept.' : 'Pinned messages are deleted too.',
       !warnings.includes('threadsDeleted') ? 'Threads and what is in them stay. In a forum, old posts are deleted with all their replies.' : 'Threads and forum posts are deleted too, with all their replies.',
       ...(warnings.includes('laterChannelsIncluded') ? [`${input.targets.filter((id) => discord.guild(actor.guildId)?.channels.get(id)?.kind === 'category').map((id) => `<#${id}>`).join(', ')}: this also covers channels added to it later, private ones included.`] : []),
+      ...selfRoleLines(channels),
       'A channel that is being cleared at that moment is left out of that run.',
     ].join('\n');
     const names = new Map([...(discord.guild(actor.guildId)?.channels ?? [])].map(([channelId, channel]) => [channelId, channel.name]));

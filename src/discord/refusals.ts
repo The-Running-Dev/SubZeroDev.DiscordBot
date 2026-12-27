@@ -1,7 +1,7 @@
 import type { GuildId } from '../core/index.ts';
 import type { Lane } from './lanes.ts';
 
-export type Purpose = 'clearing' | 'journal' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles';
+export type Purpose = 'clearing' | 'journal' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles' | 'selfRoles';
 /** Whose request it is. `answer` marks the private answer to a command or a press. */
 export interface Origin { guild: GuildId | null; lane: Lane; purpose?: Purpose; answer?: boolean }
 

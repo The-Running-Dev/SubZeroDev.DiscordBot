@@ -64,6 +64,8 @@ export interface ClearPreview {
     count: RoughCount | null;
     /** At least 100 messages are too old to be deleted many at a time. Only asked for together with `count`. */
     manyOldMessages: boolean;
+    /** How many of the bot's messages where members choose roles are in the channel. */
+    selfRoleMessages: number;
   }[];
   /** Named, but not going to be cleared. The name is empty where the person lacks a right, because they may not even see that channel. */
   excluded: { id: ChannelId; name: string; reason: AccessError | ClearingError }[];
@@ -112,8 +114,10 @@ export interface Clearing {
 
 /** Moves everything that refers to a channel to the one that replaced it, as part of the same change to the database. */
 export type ChannelReplaced = (tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId) => void;
+/** How many messages where members choose roles are posted in a channel. */
+export type CountSelfRoles = (guild: GuildId, channel: ChannelId) => number;
 export interface ClearingParts {
-  discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; access: Access; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log; pace: Pace; channelReplaced: ChannelReplaced;
+  discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; access: Access; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log; pace: Pace; channelReplaced: ChannelReplaced; countSelfRoles: CountSelfRoles;
 }
 
 /** Waiting times in milliseconds. Tests use shorter ones. */
@@ -173,12 +177,12 @@ export function viewOf(clear: ClearRow, targets: TargetRow[]): ClearView {
   };
 }
 
-type Clearable = Omit<ClearPreview['channels'][number], 'count' | 'manyOldMessages'>;
+type Clearable = Omit<ClearPreview['channels'][number], 'count' | 'manyOldMessages' | 'selfRoleMessages'>;
 /** What reading a channel before the preview told. */
 type Seen = Pick<ClearPreview['channels'][number], 'count' | 'manyOldMessages'>;
 
 export function createClearing(parts: ClearingParts): Clearing {
-  const { discord, access, settings, journal, store, log, pace } = parts;
+  const { discord, access, settings, journal, store, log, pace, countSelfRoles } = parts;
   const switchedOff = (guild: GuildId): boolean => !settings.read(guild, 'clearing').enabled;
   const off = fail({ module: 'clearing', code: 'featureOff' } as const);
   const engine = createEngine(parts);
@@ -316,7 +320,7 @@ export function createClearing(parts: ClearingParts): Clearing {
       }
       if (channels.length === 0) return fail({ module: 'clearing', code: 'nothingToClear' });
       const seen = withCount ? await readAll(actor, channels, request.method, request.filter) : null;
-      const listed = channels.map((c) => ({ ...c, ...(seen?.get(c.id) ?? { count: null, manyOldMessages: false }) }));
+      const listed = channels.map((c) => ({ ...c, ...(seen?.get(c.id) ?? { count: null, manyOldMessages: false }), selfRoleMessages: countSelfRoles(actor.guildId, c.id) }));
       const warnings = await warningsFor(actor.guildId, request.method, listed);
       if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
       const now = discord.serverTime();
