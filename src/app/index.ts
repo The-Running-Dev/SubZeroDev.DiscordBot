@@ -89,7 +89,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     return served;
   }
 
-  const servers = createServers({ store, clearing, discord, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
+  const servers = createServers({ store, clearing, schedules, discord, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
   /** Only while connected: otherwise the bot may have been invited back without knowing it. */
   function forgetServers(): void {
     if (discord.status() === 'ready') servers.tick(discord.serverTime());

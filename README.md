@@ -65,7 +65,8 @@ either `every-hours`, or `weekdays` (such as `mon thu`, or `daily`) with a `time
 is UTC until changed. `older-than-days` deletes only what is older than that; without it, everything goes. The bot shows what it
 will do and saves nothing until you confirm; after that no run asks again. Setting up, changing and removing need Manage Server
 as well as the rights a clear needs. `/schedule list` shows each schedule with its next run; `pause`, `resume` and `remove` are
-next to it. Turning clearing off holds every schedule until it is turned on again. Runs missed while the bot was stopped are made
+next to it. Turning clearing off holds every schedule until it is turned on again, and removing the bot holds them until
+someone resumes them. Runs missed while the bot was stopped are made
 up once. A server can have 25 schedules.
 
 ## The dashboard

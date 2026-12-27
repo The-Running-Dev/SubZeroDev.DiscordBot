@@ -283,3 +283,30 @@ test('a channel already being cleared is left out of the run and named in the lo
   discord.intercept = () => null;
   await ran(0);
 });
+
+test('a schedule stays paused after the bot is removed and added back, until an admin resumes it', async (t) => {
+  const { discord, add, list, later, change, clears, ran } = await scheduling(t);
+  await add();
+  discord.removeBot(discord.guildId);
+  await wait(100);
+  discord.post(3, { daysOld: 1 });
+  discord.invite(discord.guildId);
+  await wait(200);
+  await later(3 * hour);
+  await wait(100);
+  assert.equal(clears().length, 0);
+  assert.match(await list(), /removed from the server/);
+  await change('resume', 0);
+  await later(2 * hour);
+  await ran(1);
+});
+
+test('a list too long for one message names the channels in its file', async (t) => {
+  const { discord, add, ask } = await scheduling(t);
+  const channels = Array.from({ length: 10 }, (_, at) => discord.addChannel(`room-${at}`).id);
+  for (let at = 0; at < 9; at += 1) await add({ channels: channels.map((id) => `<#${id}>`).join(' '), 'every-hours': 1 });
+  const { token } = await ask(discord.moderator, 'schedule list');
+  const file = discord.replies.get(token)?.[0]?.file;
+  assert.match(file?.text ?? '', /#room-9/);
+  assert.doesNotMatch(file?.text ?? '', /<#|<t:/);
+});

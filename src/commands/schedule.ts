@@ -1,6 +1,6 @@
 import { type Access, type AccessError, needed } from '../access/index.ts';
 import { type Actor, type ChannelId, type EntityId, type Millis, newEntityId } from '../core/index.ts';
-import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, type OutgoingMessage } from '../discord/index.ts';
+import type { CommandDefinition, DiscordClient, InteractionView, OutgoingMessage } from '../discord/index.ts';
 import type { Repeat, ScheduleError, ScheduleInput, ScheduleView, Schedules } from '../schedules/index.ts';
 import { optionOf } from './filter.ts';
 import { readTargets } from './targets.ts';
@@ -98,9 +98,11 @@ export interface ScheduleCommandNeed {
   permissionList(permissions: ReturnType<Access['botLacks']>): string;
   unchecked(until?: Millis): string;
   show(interaction: InteractionView, message: string | OutgoingMessage, choices?: OutgoingMessage['choices']): Promise<void>;
+  /** A message that names channels in full also when it is too long and goes into a file. */
+  fit(text: string, names: ReadonlyMap<ChannelId, string>): OutgoingMessage;
 }
 
-export function scheduleCommands({ discord, access, schedules, timeZone, permissionList, unchecked, show }: ScheduleCommandNeed) {
+export function scheduleCommands({ discord, access, schedules, timeZone, permissionList, unchecked, show, fit }: ScheduleCommandNeed) {
   const previews = new Map<string, { actor: Actor; input: ScheduleInput; until: Millis }>();
 
   function refusal(error: AccessError | ScheduleError, actor: Actor, here: ChannelId): string {
@@ -142,8 +144,8 @@ export function scheduleCommands({ discord, access, schedules, timeZone, permiss
     const zone = timeZone(actor.guildId);
     const lines = views.map((view, at) => `**${at + 1}.** ${channelsText(view.targets)}: ${whatText(view)}, ${repeatText(view.repeat, zone)} — ${stateText(view)}`);
     const verb = { list: null, pause: 'Pause', resume: 'Resume', remove: 'Remove' }[what];
-    const text = `${done}${lines.join('\n')}`;
-    await show(interaction, fitMessage(text, text.replaceAll('**', '')), verb === null ? [] : views.map((view, at) => ({ id: `schedule:${what}:${view.id}`, label: `${verb} ${at + 1}`, danger: what === 'remove' })));
+    const names = new Map([...(discord.guild(actor.guildId)?.channels ?? [])].map(([id, channel]) => [id, channel.name]));
+    await show(interaction, fit(`${done}${lines.join('\n')}`, names), verb === null ? [] : views.map((view, at) => ({ id: `schedule:${what}:${view.id}`, label: `${verb} ${at + 1}`, danger: what === 'remove' })));
   }
 
   async function add(interaction: InteractionView, actor: Actor, given: Given): Promise<void> {
@@ -163,7 +165,7 @@ export function scheduleCommands({ discord, access, schedules, timeZone, permiss
       !warnings.includes('threadsDeleted') ? 'Threads and what is in them stay. In a forum, old posts are deleted with all their replies.' : 'Threads and forum posts are deleted too, with all their replies.',
       'A channel that is being cleared at that moment is left out of that run.',
     ].join('\n');
-    await show(interaction, fitMessage(text, text.replaceAll('**', '')), [{ id: `schedule:confirm:${id}`, label: 'Confirm', danger: true }, { id: 'schedule:cancel', label: 'Cancel' }]);
+    await show(interaction, fit(text, new Map(channels.map((c) => [c.id, c.name]))), [{ id: `schedule:confirm:${id}`, label: 'Confirm', danger: true }, { id: 'schedule:cancel', label: 'Cancel' }]);
   }
 
   async function confirm(interaction: InteractionView, actor: Actor, id: string): Promise<void> {

@@ -14,9 +14,9 @@ Context: Setting up, showing, pausing, resuming and removing need different opti
 Chosen: The Discord module learns subcommands, and gives one as "schedule add". Pause, resume and remove show the numbered list with one button for each schedule, so nobody types an ID.
 Rejected: **Five separate commands** — they crowd Discord's command list. **An option that takes the ID** — IDs are long and mean nothing to the person.
 
-### 2026-12-27 — S13: Turning clearing off already holds the schedules
+### 2026-12-27 — S13: Both holds are here already, for clearing turned off and for the bot removed
 Context: S14 has the criterion that switching clearing off holds every schedule. From S13 on, a schedule exists, and one that stays due while clearing is off would be run at once when it is turned on again.
-Chosen: S13 holds and lifts them with the switch. Holding after the bot is removed, categories and changing a schedule stay in S14.
+Chosen: S13 holds and lifts them with the switch, and holds them when the bot is removed until an admin resumes them, so that adding the bot back never empties a channel. Categories and changing a schedule stay in S14.
 Rejected: **Leaving it to S14** — between the two, the switch would not do what it says.
 
 ### 2026-12-27 — S13: Reading inside a change is part of that change

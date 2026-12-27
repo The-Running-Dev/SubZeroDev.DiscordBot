@@ -53,7 +53,7 @@ const and = (parts: string[]): string => parts.join(', ').replace(/, ([^,]*)$/, 
 type Names = ReadonlyMap<ChannelId, string>;
 
 /** In a file Discord shows no mentions, times or bold text. A channel without a known name keeps its number. */
-function fit(text: string, names: Names): OutgoingMessage {
+export function fit(text: string, names: Names): OutgoingMessage {
   return fitMessage(text, text
     .replace(/<#(\d+)>/g, (_, id: string) => (names.get(id as ChannelId) ? `#${names.get(id as ChannelId)}` : `channel ${id}`))
     .replace(/<@(\d+)>/g, 'user $1')
@@ -386,7 +386,7 @@ export function registerCommands({ discord, access, clearing, schedules, setting
   }
 
   const schedule = scheduleCommands({
-    discord, access, schedules, show, unchecked, permissionList: list, timeZone: (guild) => settings.read(guild, 'general').config.timeZone,
+    discord, access, schedules, show, unchecked, fit, permissionList: list, timeZone: (guild) => settings.read(guild, 'general').config.timeZone,
   });
 
   discord.on('interaction', async (interaction) => {

@@ -2,6 +2,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import type { Clearing } from '../clearing/index.ts';
 import type { GuildId, Log, Millis } from '../core/index.ts';
 import { type DiscordClient, isPassing } from '../discord/index.ts';
+import type { Schedules } from '../schedules/index.ts';
 import { isNotWritable, type Store, type Tx } from '../store/index.ts';
 
 /** How long the data of a server is kept after the bot was removed from it. */
@@ -19,12 +20,12 @@ export interface Servers {
 /** Waiting times in milliseconds, as in the module `clearing`. */
 export interface ServersPace { saving: number; firstRetry: number; longestRetry: number }
 export interface ServersParts {
-  store: Store; clearing: Pick<Clearing, 'cancelAll'>; discord: Pick<DiscordClient, 'leave'>; log: Log; blocked: readonly GuildId[]; pace: ServersPace;
+  store: Store; clearing: Pick<Clearing, 'cancelAll'>; schedules: Pick<Schedules, 'holdAll'>; discord: Pick<DiscordClient, 'leave'>; log: Log; blocked: readonly GuildId[]; pace: ServersPace;
   /** Ends all waiting. What was not saved by then is found at the next start. */
   signal: AbortSignal;
 }
 
-export function createServers({ store, clearing, discord, log, blocked, pace, signal }: ServersParts): Servers {
+export function createServers({ store, clearing, schedules, discord, log, blocked, pace, signal }: ServersParts): Servers {
   const isBlocked = (guild: GuildId): boolean => blocked.includes(guild);
   /** Which servers the bot is in has been saved since the program started. */
   let isKnown = false;
@@ -63,6 +64,8 @@ export function createServers({ store, clearing, discord, log, blocked, pace, si
   function removed(tx: Tx, guild: GuildId, now: Millis): void {
     tx.guilds.markRemoved(guild, now);
     clearing.cancelAll(tx, guild, 'botRemoved');
+    // Held until an admin resumes them, so that adding the bot back never empties a channel.
+    schedules.holdAll(tx, guild, 'botRemoved');
   }
 
   async function leave(guild: GuildId): Promise<void> {
