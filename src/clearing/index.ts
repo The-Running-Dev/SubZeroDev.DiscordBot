@@ -3,7 +3,7 @@ import type { Access, AccessError } from '../access/index.ts';
 import {
   type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type Snowflake, snowflakeAt, type UserId,
 } from '../core/index.ts';
-import type { DiscordClient } from '../discord/index.ts';
+import { channelsOf, type DiscordClient } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
 import { type ClearRow, type ClearStatus, isNotWritable, type Store, type StoredFailure, type StoredFilter, type TargetRow, type TargetState, type Tx } from '../store/index.ts';
@@ -249,15 +249,6 @@ export function createClearing(parts: ClearingParts): Clearing {
     return ok({ id: channelId, name: channel.name, kind: channel.kind, threadsKept });
   }
 
-  /** Puts the channels of a category in its place, in the order Discord shows them. */
-  function expand(guildId: GuildId, targets: ChannelId[]): ChannelId[] {
-    const channels = discord.guild(guildId)?.channels;
-    return [...new Set(targets.flatMap((id) => (channels?.get(id)?.kind !== 'category' ? id : [...channels.values()]
-      .filter((c) => c.parentId === id)
-      .sort((a, b) => Number(a.kind === 'voice') - Number(b.kind === 'voice') || a.position - b.position)
-      .map((c) => c.id))))];
-  }
-
   const fullServer = (tx: Tx, guild: GuildId): boolean => tx.clears.list(guild, false, null, mostUnfinished).length >= mostUnfinished;
   const tooMany = (limit: number) => fail({ module: 'clearing', code: 'tooMany', limit } as const);
   /** These say nothing about the channel, so leaving it out would be wrong. */
@@ -309,7 +300,7 @@ export function createClearing(parts: ClearingParts): Clearing {
       const field = problemIn(request.filter);
       if (field !== null) return fail({ module: 'clearing', code: 'invalidFilter', field });
       if (request.method === 'recreate' && (request.filter.keepPinned || !isWipe(request.filter))) return fail({ module: 'clearing', code: 'recreateWithFilter' });
-      const ids = expand(actor.guildId, request.targets);
+      const ids = channelsOf(discord.guild(actor.guildId)?.channels, request.targets);
       if (ids.length > mostChannels) return tooMany(mostChannels);
       const full = saving((tx) => fullServer(tx, actor.guildId));
       if (!full.ok) return full;

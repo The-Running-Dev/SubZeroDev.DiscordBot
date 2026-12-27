@@ -81,7 +81,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, discord, log, publicUrl, sourceUrl, version });
+  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();

@@ -219,7 +219,7 @@ Acceptance:
 Out of scope: categories, the dashboard
 
 ## S14 — Schedules for categories, and on the dashboard
-Status: todo
+Status: done
 Delivers: A schedule can cover a category, including channels added later, and schedules are managed on the dashboard.
 Touches: settings, schedules, servers, commands, web, app
 Depends on: S13

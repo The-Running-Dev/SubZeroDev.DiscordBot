@@ -4,6 +4,16 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S14: A schedule keeps the channels of its categories that it has known
+Context: The log must name a channel as new the first time a scheduled clear reaches it after it was added to a category. The contract says "no recorded clear of the schedule has it as a target", which also names every channel on the first run.
+Chosen: The channels a category holds when it is named are kept with the schedule. A run logs those not among them, once a clear has started for them, and adds them.
+Rejected: **Reading the schedule's earlier clears** — it calls every channel new on the first run, and again once old clears are deleted.
+
+### 2026-12-27 — S14: The preview of a change names the schedule being changed
+Context: A server can have 25 schedules. The contract's preview takes only what is asked for, so changing the 25th would be refused as one too many.
+Chosen: `preview`, and its route, take the id of the schedule being changed as well, and then leave the limit alone.
+Rejected: **No preview for a change** — the dashboard would save without showing which channels are reached and what is lost.
+
 ### 2026-12-27 — S13: A new time zone takes effect after the next weekly run
 Context: A weekly schedule keeps the moment of its next run. Changing the server's time zone does not say anything about that moment, and neither the brief nor the design asks what happens to it.
 Chosen: The run already set happens at its old moment, and every later one is at the named time in the new zone.

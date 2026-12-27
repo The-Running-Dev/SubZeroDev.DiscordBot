@@ -59,3 +59,11 @@ export const isPassing = ({ code }: DiscordError): boolean => code === 'unavaila
  * where Discord refuses the file, the choice is left out and this text says why.
  */
 export interface OutgoingMessage { text: string; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean; needsFile?: string }[] }
+
+/** The targets with each category replaced by what is in it, in the order Discord shows them. */
+export function channelsOf(channels: ReadonlyMap<ChannelId, ChannelView> | undefined, targets: ChannelId[]): ChannelId[] {
+  return [...new Set(targets.flatMap((id) => (channels?.get(id)?.kind !== 'category' ? id : [...channels.values()]
+    .filter((c) => c.parentId === id)
+    .sort((a, b) => Number(a.kind === 'voice') - Number(b.kind === 'voice') || a.position - b.position)
+    .map((c) => c.id))))];
+}

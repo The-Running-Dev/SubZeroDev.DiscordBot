@@ -6,6 +6,7 @@ import type { DiscordClient, GuildView } from '../discord/index.ts';
 import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
 import type { Journal } from '../journal/index.ts';
 import { type ClearingDoor, createClearRoutes } from './clears.ts';
+import { createScheduleRoutes, type SchedulingDoor } from './schedules.ts';
 import { type Feature, features, type Settings, type SettingsError } from '../settings/index.ts';
 import { createGate } from './gate.ts';
 
@@ -15,6 +16,7 @@ export interface WebNeeds {
   settings: Pick<Settings, 'view' | 'change'>;
   journal: Pick<Journal, 'list'>;
   clearing: ClearingDoor;
+  schedules: SchedulingDoor;
   discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
   log: Log;
   publicUrl: string;
@@ -37,7 +39,7 @@ const file = (name: string): string => readFileSync(new URL(`static/${name}`, im
 const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Answers everything on the dashboard's port but the health address. */
-export function createWeb({ identity, access, settings, journal, clearing, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+export function createWeb({ identity, access, settings, journal, clearing, schedules, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
   const own = new URL(publicUrl);
   const base = `${own.pathname.replace(/\/$/, '')}/`;
   const secure = own.protocol === 'https:';
@@ -48,6 +50,7 @@ export function createWeb({ identity, access, settings, journal, clearing, disco
   const assets: Record<string, { type: string; body: string }> = {
     '/dashboard.js': { type: 'text/javascript', body: file('dashboard.js') },
     '/clear.js': { type: 'text/javascript', body: file('clear.js') },
+    '/schedules.js': { type: 'text/javascript', body: file('schedules.js') },
     '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
   };
 
@@ -204,6 +207,7 @@ export function createWeb({ identity, access, settings, journal, clearing, disco
   }
 
   const clears = createClearRoutes<Call>({ clearing, access, json, refuse, notFound, body, inServer });
+  const scheduled = createScheduleRoutes<Call>({ schedules, access, json, refuse, notFound, body, inServer });
 
   async function showServer(call: Call, actor: Actor, guild: GuildView): Promise<void> {
     const { id: guildId } = guild;
@@ -237,6 +241,11 @@ export function createWeb({ identity, access, settings, journal, clearing, disco
     const [, clearsOf, clearsPath = ''] = /^\/api\/servers\/([^/]+)\/clears(\/.*)?$/.exec(path) ?? [];
     if (clearsOf !== undefined) {
       if (!(await clears(call, clearsOf, clearsPath))) notFound(call);
+      return;
+    }
+    const [, schedulesOf, schedulesPath = ''] = /^\/api\/servers\/([^/]+)\/schedules(\/.*)?$/.exec(path) ?? [];
+    if (schedulesOf !== undefined) {
+      if (!(await scheduled(call, schedulesOf, schedulesPath))) notFound(call);
       return;
     }
     const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log)(?:\/([^/]+))?)?$/.exec(path) ?? [];
