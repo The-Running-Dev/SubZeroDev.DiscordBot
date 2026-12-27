@@ -189,8 +189,8 @@ for (const options of [{ last: 5 }, { user: '500' }, { from: 'people' }, { befor
 
 for (const { name, posted, options = {}, says, reads } of [
   { name: '40 messages', posted: 40, says: 'Right now that is 40 messages.', reads: 1 },
-  { name: '1,500 messages', posted: 1500, says: 'Right now that is at least 1,000 messages.', reads: 10 },
-  { name: 'exactly 200 messages', posted: 200, says: 'Right now that is 200 messages.', reads: 3 },
+  { name: '1,500 messages', posted: 1500, says: 'Right now that is at least 1,000 messages.', reads: 11 },
+  { name: 'exactly 200 messages', posted: 200, says: 'Right now that is 200 messages.', reads: 4 },
   { name: 'an empty channel', posted: 0, says: 'Right now there are none.', reads: 1 },
   { name: '`last` 150 of 500', posted: 500, options: { last: 150 }, says: 'Right now that is 150 messages.', reads: 2 },
   { name: 'none by that person among many', posted: 1500, options: { user: '501' }, says: 'I found none among the newest messages, and did not look further back yet.', reads: 10 },
@@ -263,6 +263,7 @@ test('the options are registered as Discord expects them', async (t) => {
     { type: 3, name: 'before' },
     { type: 3, name: 'after' },
     { type: 5, name: 'keep-pinned' },
+    { type: 3, name: 'method', choices: [{ name: 'in place', value: 'inPlace' }, { name: 'recreate', value: 'recreate' }] },
     { type: 5, name: 'skip-confirmation' },
   ]);
 });

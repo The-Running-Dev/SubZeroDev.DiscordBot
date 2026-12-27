@@ -4,17 +4,20 @@ import {
   ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ChannelFlags, ChannelType, GatewayCloseCodes,
   GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
   MessageFlags, MessageType, type RESTGetAPIChannelMessagesPinsResult, type RESTGetAPIChannelThreadsArchivedPublicResult,
-  type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, Routes,
+  type RESTGetAPIGuildOnboardingResult, type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
 import { requestFor, withoutFile } from './message.ts';
+import { bodyOf, snapshotOf } from './snapshot.ts';
 import { channelView, memberView, Picture, rolesView } from './picture.ts';
 import { createRest } from './rest.ts';
-import type { DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
+import type { ChannelSnapshot, DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
 
 export type Lane = 'interactive' | 'events' | 'background';
 export type Purpose = 'clearing';
 export type ThreadSet = 'active' | 'archivedPublic' | 'archivedPrivate';
+/** Only the letters and digits of a name. */
+const plain = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '');
 type Answer<T> = Promise<Result<T, DiscordError>>;
 
 export interface DiscordRequests {
@@ -33,6 +36,15 @@ export interface DiscordRequests {
   hasPins(c: ChannelId): Answer<boolean>;
   /** Also for a thread. Never sent again by itself, because what is in it may have changed meanwhile. */
   deleteChannel(id: ChannelId, reason: string): Answer<void>;
+  /** Everything a new channel needs to be like this one. Fails with `notFound` when the channel is gone. */
+  snapshotChannel(id: ChannelId): Answer<ChannelSnapshot>;
+  /** Never tried twice, because there could then be two. */
+  createChannel(like: ChannelSnapshot, name: string, reason: string, halt?: AbortSignal): Answer<ChannelId>;
+  renameAndPlace(id: ChannelId, name: string, position: number, reason: string): Answer<void>;
+  /** Asks Discord. Compares only letters and digits and ignores case, because Discord may change a channel's name. */
+  findChannelsByTag(tag: string, createdAfter: Millis): Answer<ChannelId[]>;
+  /** The channels new members are shown or can pick. */
+  onboardingChannels(): Answer<ChannelId[]>;
   /** An ordinary message everyone in the channel can read. Never tried twice, because it could then appear twice. */
   post(c: ChannelId, message: OutgoingMessage): Answer<MessageId>;
   edit(c: ChannelId, id: MessageId, message: OutgoingMessage): Answer<void>;
@@ -297,6 +309,27 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     },
     async deleteChannel(id, reason) {
       return nothing(await send('delete', Routes.channel(id), { reason, once: true }));
+    },
+    async snapshotChannel(id) {
+      const found = await send<APIChannel>('get', Routes.channel(id));
+      return found.ok ? ok(snapshotOf(found.value)) : found;
+    },
+    async createChannel(like, name, reason, halt) {
+      const made = await send<APIChannel>('post', Routes.guildChannels(guild), { body: bodyOf(like, name), reason, halt });
+      return made.ok ? ok(made.value.id as ChannelId) : made;
+    },
+    async renameAndPlace(id, name, position, reason) {
+      return nothing(await send('patch', Routes.channel(id), { body: { name, position }, reason, repeatable: true }));
+    },
+    async findChannelsByTag(tag, createdAfter) {
+      const found = await send<APIChannel[]>('get', Routes.guildChannels(guild));
+      return found.ok ? ok(found.value.filter((c) => plain(c.name ?? '').includes(plain(tag)) && timeOf(c.id as Snowflake) >= createdAfter).map((c) => c.id as ChannelId)) : found;
+    },
+    async onboardingChannels() {
+      const found = await send<RESTGetAPIGuildOnboardingResult>('get', Routes.guildOnboarding(guild));
+      if (!found.ok) return found;
+      const { enabled, default_channel_ids: shown, prompts } = found.value;
+      return ok(enabled ? ([...new Set([...shown, ...prompts.flatMap((p) => p.options.flatMap((o) => o.channel_ids))])] as ChannelId[]) : []);
     },
     async post(c, message) {
       const posted = await send<APIMessage>('post', Routes.channelMessages(c), requestFor(message, false));

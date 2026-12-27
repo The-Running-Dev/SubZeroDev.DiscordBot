@@ -5,7 +5,7 @@ import { type ClearQueries, clearQueries } from './clears.ts';
 import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
 import { upgrades } from './schema.ts';
 
-export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, TargetRow, TargetState } from './clears.ts';
+export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot, TargetRow, TargetState } from './clears.ts';
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
 

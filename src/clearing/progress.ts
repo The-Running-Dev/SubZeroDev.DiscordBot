@@ -24,7 +24,11 @@ interface ReporterParts {
 }
 
 /** Everyone in the channel can read this, so it has counts only: no channel name, and not who asked. */
-function publicText(targets: TargetRow[], ended: boolean, channel: ChannelId): string {
+function publicText({ method }: ClearRow, targets: TargetRow[], ended: boolean, channel: ChannelId): string {
+  if (method === 'recreate') {
+    const count = `${targets.filter((t) => t.phase === 'finish').length} of ${targets.length} replaced`;
+    return ended ? `Replacing channels by empty ones has ended: ${count}. Use /clears for details.` : `Replacing channels by empty ones: ${count} so far.`;
+  }
   const clearing = targets.length > 1 ? `Clearing ${targets.length} channels` : targets[0]?.channelId === channel ? 'Clearing' : 'Clearing another channel';
   const sum = (part: (t: TargetRow) => number): number => targets.reduce((all, t) => all + part(t), 0);
   const deleted = sum((t) => t.deleted);
@@ -58,21 +62,22 @@ export function createReporter({ clear, targets, place, requests, pace, log, sig
     const channel = clear.progressChannelId;
     // After a "forbidden" no request goes to the cleared channel any more, so a progress message there stays as it is.
     if (!publicly || channel === null || targets.some((t) => t.failure?.code === 'forbidden' && t.channelId === channel)) return null;
-    const message = { text: publicText(targets, ended, channel) };
+    const message = { text: publicText(clear, targets, ended, channel) };
     let done: Result<unknown, DiscordError>;
     if (clear.progressMessageId === null) {
       const posted = requests.post(channel, message).then(async (answer) => {
-        if (answer.ok) await saveMessage(answer.value);
+        // Otherwise it was in a channel that has been replaced since, and is gone with it.
+        if (answer.ok && clear.progressChannelId === channel) await saveMessage(answer.value);
         return answer;
       });
       posting = posted.then(() => undefined, () => undefined);
       done = await posted;
       // It may be there already, so posting again could leave two.
-      if (!done.ok && done.error.code === 'unavailable' && done.error.mayHaveHappened) publicly = false;
+      if (!done.ok && done.error.code === 'unavailable' && done.error.mayHaveHappened && clear.progressChannelId === channel) publicly = false;
     } else {
       done = await requests.edit(channel, clear.progressMessageId, message);
     }
-    if (done.ok) return null;
+    if (done.ok || clear.progressChannelId !== channel) return null;
     if (done.error.code !== 'unavailable') publicly = false;
     if (publicly) return done.error;
     log('warn', 'clear.progressNotShown', { clearId: clear.id, reason: done.error.code });

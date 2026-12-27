@@ -1,9 +1,11 @@
-import { type ChannelId, type MessageId, ok, type Result, type Snowflake, snowflakeAt, timeOf } from '../core/index.ts';
+import { type ChannelId, type MessageId, type Millis, ok, type Result, type Snowflake, snowflakeAt, timeOf } from '../core/index.ts';
 import type { DiscordError, DiscordRequests, MessageView, ThreadSet, ThreadView } from '../discord/index.ts';
 import type { StoredFilter } from '../store/index.ts';
 
 /** The most messages Discord gives in one answer. */
 export const pageSize = 100;
+/** Discord deletes many at a time only up to 14 days. An hour less, so that no message passes that age on its way. */
+export const bulkAge = 14 * 24 * 3_600_000 - 3_600_000;
 /** A count looks no further back than this. */
 const mostCounted = 1000;
 
@@ -57,6 +59,13 @@ export const isLast = ({ after }: StoredFilter, id: MessageId): boolean => after
 
 /** Answers null once `late` aborts. */
 const lateness = (late: AbortSignal): Promise<null> => new Promise((resolve) => { late.addEventListener('abort', () => resolve(null), { once: true }); });
+
+/** Whether there are so many messages Discord deletes only one at a time that the clear takes long. False when it could not be read in time. */
+export async function hasManyOld(read: (before: Snowflake) => ReturnType<DiscordRequests['listMessages']>, now: Millis, late: AbortSignal): Promise<boolean> {
+  if (late.aborted) return false;
+  const page = await Promise.race([read(snowflakeAt((now - bulkAge) as Millis)), lateness(late)]);
+  return page?.ok === true && page.value.length === pageSize;
+}
 
 /** Counts what the filter means among the newest messages, until `late` aborts. Null when nothing could be read. */
 export async function countRoughly(read: (before: Snowflake) => ReturnType<DiscordRequests['listMessages']>, filter: StoredFilter, newest: Snowflake, late: AbortSignal): Promise<RoughCount | null> {

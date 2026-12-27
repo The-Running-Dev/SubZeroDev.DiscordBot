@@ -3,13 +3,14 @@ import { type Clearing, type ClearingError, type ClearPreview, type ClearView, t
 import type { Actor, ChannelId, EntityId, Log } from '../core/index.ts';
 import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, type OutgoingMessage } from '../discord/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
+import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated } from './recreate.ts';
 import { readTargets, targetOptions } from './targets.ts';
 
 const skipOption = 'skip-confirmation';
 export const definitions: CommandDefinition[] = [
   {
     name: 'clear', description: 'Delete all messages in one or more channels, or only some. Shows what will happen first.', neededPermissions: manageMessages,
-    options: [...targetOptions, ...filterOptions, { name: skipOption, kind: 'switch', description: 'Start at once, without asking. Deleted messages cannot be brought back.' }],
+    options: [...targetOptions, ...filterOptions, ...methodOptions, { name: skipOption, kind: 'switch', description: 'Start at once, without asking. Deleted messages cannot be brought back.' }],
   },
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
@@ -22,7 +23,7 @@ const channelsNamed = 10;
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
-  manageThreads: 'Manage Threads', connect: 'Connect',
+  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels',
 };
 const list = (permissions: readonly DiscordPermission[]): string => permissions.map((p) => `**${permissionNames[p]}**`).join(', ');
 const counted = (count: number, one: string): string => `${count.toLocaleString('en-US')} ${one}${count === 1 ? '' : 's'}`;
@@ -59,13 +60,22 @@ function totalText(channels: ClearPreview['channels']): string {
 }
 
 /** The lists come last, because the end is what a long text loses. */
-function severalPreviewText({ channels, excluded, filter }: ClearPreview, why: (left: ClearPreview['excluded'][number]) => string): string {
+function severalPreviewText(preview: ClearPreview, why: (left: ClearPreview['excluded'][number]) => string): string {
+  const { channels, excluded, filter } = preview;
   const only = channels.length === 1 ? channels[0] : undefined;
   const forums = channels.filter((c) => c.kind === 'forum');
   const withThreads = channels.filter((c) => c.kind === 'text' || c.kind === 'announcement');
   const kept = withThreads.filter((c) => c.threadsKept);
   const newer = `One with something ${filter.keepPinned ? 'pinned or ' : ''}posted after you confirm stays, with only that.`;
   const count = ({ kind, count: c }: ClearPreview['channels'][number]): string => (c === null ? 'not counted' : `${c.atLeast ? 'at least ' : ''}${(kind === 'forum' ? posts : messages)(c.items)}`);
+  const left = excluded.length === 0 ? [] : [`\n**Not ${preview.method === 'recreate' ? 'replaced' : 'cleared'} (${excluded.length}):**`, ...excluded.map((e) => `- <#${e.id}>: ${why(e)}`)];
+  if (preview.method === 'recreate') {
+    return [
+      ...recreatePreview(preview, totalText(channels)),
+      ...(only ? [] : ['At most 3 channels of a server are worked on at a time. One that is not done within an hour is left alone.']),
+      `\n**To replace (${channels.length}):**`, ...channels.map((c) => `- <#${c.id}>: ${count(c)}`), ...left,
+    ].join('\n');
+  }
   return [
     `Delete ${describe(filter, only ? `<#${only.id}>` : `each of these ${channels.length} channels`, forums.length === channels.length)}?`,
     `${totalText(channels)}${withThreads.length === 0 ? '' : ' Messages in threads are not counted.'}`,
@@ -77,10 +87,11 @@ function severalPreviewText({ channels, excluded, filter }: ClearPreview, why: (
       ? 'Threads stay as they are, because you do not have **Manage Threads**.'
       : `Threads are deleted too${kept.length === 0 ? '' : ', except where the list says that they stay'}. ${newer}`]),
     ...(only ? [] : ['At most 3 channels of a server are cleared at a time. One that is not started within an hour is left alone.']),
+    ...(preview.warnings.includes('recreateIsFaster') ? [faster] : []),
     'Anything posted after you confirm stays. **What is deleted cannot be brought back.**',
     `\n**To clear (${channels.length}):**`,
     ...channels.map((c) => `- <#${c.id}>: ${count(c)}${isWipe(filter) && kept.includes(c) && kept.length < withThreads.length ? ', threads stay' : ''}`),
-    ...(excluded.length === 0 ? [] : [`\n**Not cleared (${excluded.length}):**`, ...excluded.map((e) => `- <#${e.id}>: ${why(e)}`)]),
+    ...left,
   ].join('\n');
 }
 
@@ -96,6 +107,7 @@ function forumPreviewText(filter: ClearPreview['filter'], where: string, count: 
 }
 
 function previewText(preview: ClearPreview): string {
+  if (preview.method === 'recreate') return recreatePreview(preview, countText(preview.channels[0]?.count ?? null, preview.channels[0]?.kind === 'forum')).join('\n');
   const pinned = preview.filter.keepPinned;
   const where = preview.channels.map((c) => `<#${c.id}>`).join(', ');
   const forum = preview.channels.find((c) => c.kind === 'forum');
@@ -108,6 +120,7 @@ function previewText(preview: ClearPreview): string {
     ...(threads.length === 0 ? [] : [!isWipe(preview.filter) ? 'Threads and what is in them stay.' : threads.some((c) => c.threadsKept)
       ? 'Threads stay as they are, because you do not have **Manage Threads**.'
       : `Threads are deleted too. One with something ${pinned ? 'pinned or ' : ''}posted after you confirm stays, with only that.`]),
+    ...(preview.warnings.includes('recreateIsFaster') ? [faster] : []),
     'Anything posted after you confirm stays. **Deleted messages cannot be brought back.**',
   ].join('\n');
 }
@@ -116,6 +129,10 @@ type Target = ClearView['targets'][number];
 type Lacks = (cap: Capability, channel: ChannelId) => DiscordPermission[];
 
 function clearText(view: ClearView, lacks: Lacks): string {
+  if (view.method === 'recreate') {
+    const lacking: Parameters<typeof recreateText>[2] = (failure, t) => list(permissionsFor(failure, t, lacks(failure.capability, t.channelId)));
+    return view.targets.length > 1 ? severalRecreated(view, lacking).join('\n') : view.targets.map((t) => recreateText(view, t, lacking)).join('\n');
+  }
   if (view.targets.length > 1) return severalText(view, lacks).join('\n');
   return view.targets.map((t) => targetText(view, t, lacks)).join('\n');
 }
@@ -163,8 +180,7 @@ function targetText(view: ClearView, t: Target, lacks: Lacks): string {
   if (t.undeletable > 0) lines.push(`${messages(t.undeletable)} could not be deleted.`);
   if (t.failure?.code === 'forbidden') {
     // What the bot remembers can be a moment behind Discord; then it names all that clearing needs.
-    const missing = lacks(t.failure.capability, t.channelId);
-    lines.push(`Stopped: I no longer have ${list(missing.length > 0 ? missing : needed(t.failure.capability, t.kind))} there.`);
+    lines.push(`Stopped: I no longer have ${list(permissionsFor(t.failure, t, lacks(t.failure.capability, t.channelId)))} there.`);
   } else if (t.failure?.code === 'rejected') lines.push(`Stopped: Discord refused with code ${t.failure.discordCode}.`);
   else if (t.failure?.code === 'expired') lines.push('Not started within an hour after it was confirmed, so it was left alone.');
   else if (t.failure?.code === 'requesterNotAllowed') lines.push('Left alone, because the person who asked for it may no longer clear it.');
@@ -188,7 +204,9 @@ export interface CommandsNeed { discord: DiscordClient; access: Access; clearing
 export function registerCommands({ discord, access, clearing, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
-  const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.map((t) => [t.channelId, t.name])));
+  const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
+
+  const whoMayCopy = (needsAdministrator: boolean): string => (needsAdministrator ? 'because only an administrator may' : 'because I do not have all the permissions in it');
 
   /** Why a channel is left out of a clear of several. */
   function whyLeft(actor: Actor, { id, reason }: ClearPreview['excluded'][number]): string {
@@ -197,6 +215,8 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       case 'botMissing': return `I need ${list(access.botLacks(actor.guildId, reason.capability, id))} there`;
       case 'unsupportedChannel': return 'I cannot clear this kind of channel';
       case 'channelBusy': return 'it is already being cleared';
+      case 'protectedChannel': return 'a Community server needs it. You can clear it in place';
+      case 'cannotCopyPermissions': return `it has a permission rule that I may not copy, ${whoMayCopy(reason.needsAdministrator)}. You can clear it in place`;
       default: return 'I could not check it';
     }
   }
@@ -217,10 +237,13 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
         ? `This server already has ${error.limit} clears that have not ended. Use \`/clears\` to see or stop them. Nothing was deleted.`
         : `One clear can have at most ${error.limit} channels. Nothing was deleted.`;
       case 'invalidFilter': return invalidText(error.field);
+      case 'recreateWithFilter': return 'Recreating a channel removes everything in it, so leave out `keep-pinned` and the options that choose messages, or use `method: in place`. Nothing was deleted.';
+      case 'protectedChannel': return `A Community server needs ${there} for its rules or updates, so it cannot be recreated. Use \`method: in place\` to clear it. Nothing was deleted.`;
+      case 'cannotCopyPermissions': return `I cannot recreate ${there}: it has a permission rule that I may not copy, ${whoMayCopy(error.needsAdministrator)}. Use \`method: in place\` to clear it. Nothing was deleted.`;
       case 'channelBusy': return `${channel === here ? 'This channel' : there} is already being cleared. Use \`/clears\` to see how far it is, or to stop it.`;
       case 'previewExpired': return 'This confirmation was already used or is too old. Use `/clear` again.';
       case 'notFound': return 'Only the person who used `/clear` can confirm it.';
-      case 'tooLateToCancel': return 'This clear has already ended.';
+      case 'tooLateToCancel': return 'It is too late to cancel this: it has ended, or the old channel is already being deleted.';
       case 'notWritable': return 'I cannot save anything right now, so nothing was done. Try again shortly; if it stays like this, whoever runs the bot should check its disk.';
     }
   }
@@ -231,7 +254,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
     const targets = readTargets(given, interaction.channelId);
     if (typeof targets === 'string') return show(interaction, targets);
     const skipped = given.get(skipOption) === true;
-    const made = await clearing.preview(actor, { targets, method: 'inPlace', filter }, !skipped);
+    const made = await clearing.preview(actor, { targets, method: readMethod(given.get(methodOption)), filter }, !skipped);
     if (!made.ok) return show(interaction, refusalText(made.error, actor, interaction.channelId, targets[0]));
     const { id, channels, excluded } = made.value;
     const names: Names = new Map([...channels, ...excluded].map((c) => [c.id, c.name]));
@@ -266,7 +289,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
         const { targets } = started.value;
         const dropped = expected - targets.length;
         const which = targets.length > channelsNamed ? `${targets.length} channels` : targets.map((t) => `<#${t.channelId}>`).join(', ');
-        await show(interaction, `Clearing ${which}…${dropped > 0 ? ` ${counted(dropped, 'channel')} left alone, because that is no longer possible there.` : ''}`);
+        await show(interaction, `${started.value.method === 'recreate' ? 'Replacing' : 'Clearing'} ${which}…${dropped > 0 ? ` ${counted(dropped, 'channel')} left alone, because that is no longer possible there.` : ''}`);
       }
       // The message may already show a running clear, so it is left alone.
       else if (started.error.code === 'previewExpired' || started.error.code === 'notFound') await interaction.tell({ text: refusalText(started.error, actor, interaction.channelId) });
@@ -310,6 +333,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
     const cancelled = await clearing.cancel(actor, id);
     if (!cancelled.ok && cancelled.error.code !== 'tooLateToCancel') return void (await interaction.tell({ text: listRefusal(cancelled.error, actor, interaction.channelId) }));
     await clears(interaction, actor);
+    if (!cancelled.ok) await interaction.tell({ text: refusalText(cancelled.error, actor, interaction.channelId) });
   }
 
   async function show(interaction: InteractionView, message: string | OutgoingMessage, choices?: OutgoingMessage['choices']): Promise<void> {

@@ -23,7 +23,7 @@ You need Docker with Compose. `/clear` deletes for good, so try it first on a se
    ```
 
 5. Add the bot to your server, with your application's ID in this address:
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=17180994560`
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=17180994576`
 
 Then use `/clear` in a text or announcement channel, or in the chat of a voice channel, or name another one with `channel`. It
 deletes the threads too, if you have Manage Threads. The confirmation says roughly how many messages there are. To delete only
@@ -43,13 +43,19 @@ confirmation lists what will be cleared, and what will not with the reason; a ch
 clear takes up to 100 channels, a server can have 10 unfinished clears, and 3 channels of a server are cleared at a time. A channel
 that has not been started an hour after you confirmed is left alone, and the report says so.
 
+**To empty a channel at once, however full it is,** use `method: recreate`. The bot makes a new channel with the same name, place,
+settings and permissions, and then deletes the old one with everything in it. The new channel has a new ID: links to the old one,
+its webhooks, its invites and its pinned messages are gone, and other bots may have to be told about it. You and the bot need Manage
+Channels. A channel with a permission rule that the bot may not set, because it lacks that permission itself, cannot be recreated;
+neither can the rules or updates channel of a Community server. If anything goes wrong before the old channel is deleted, it stays as it was.
+
 With `skip-confirmation`, the clear starts at once: nothing is counted, and nobody is asked.
 
 To clear a forum, name it with `channel`, from anywhere in the server; it needs Manage Threads. A forum is cleared by whole posts:
 the options above are then about who started a post and when, and its replies go with it. A post with a reply newer than the
 clear stays, with only what is newer.
 
-`/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop
+`/clears` shows how far a clear is and can stop it, until an old channel is being deleted. A clear that was cut off by a stop
 goes on at the next start.
 
 **If something is wrong,** `docker compose logs bot` names the setting and the fix. `http://localhost:8080/healthz` says whether

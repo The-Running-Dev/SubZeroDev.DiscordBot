@@ -28,6 +28,7 @@ const clear = (id: string): ClearRow => ({
 const target = (id: string): TargetRow => ({
   clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', phase: 'threads', includeThreads: true, floorId: large, cursorId: large,
   threadId: large, threadReopened: true, deleted: 0, threadsDeleted: 1, threadsKept: 2, undeletable: 0, countIsMinimum: false, failure: null,
+  snapshot: null, temporaryTag: null, createAfter: null, replacementId: null,
 });
 
 test('S1.10 an ID too large for an ordinary number is stored and read back without change', (t) => {
@@ -151,3 +152,57 @@ test('a database from a newer version, or a file that is not one, is refused', (
   const damaged = openStore(broken);
   assert.deepEqual(damaged, { ok: false, error: { module: 'store', code: 'damaged' } });
 });
+
+const snapshot: TargetRow['snapshot'] = {
+  name: 'general', kind: 'text', parentId: large, position: 3,
+  overwrites: [{ id: large, subject: 'member', allow: 1n << 60n, deny: 9007199254740993n }], properties: { topic: 'Hello', nsfw: false, available_tags: [{ name: 'a' }] },
+};
+
+test('what a recreate has to remember is read back without change, and the new channel is held like the old one', (t) => {
+  const store = openTemporary(t);
+  const row: TargetRow = { ...target('A'), state: 'running', phase: 'deleteOld', snapshot, temporaryTag: 'abc', createAfter: at, replacementId: '9007199254740995' as Snowflake };
+  store.transaction((tx) => {
+    tx.guilds.ensure(clear('A').guildId, at);
+    tx.clears.insert({ ...clear('A'), method: 'recreate' }, [target('A')]);
+    assert.equal(tx.clears.holding('9007199254740995' as Snowflake), null);
+    tx.clears.saveTarget(row);
+  });
+  store.transaction((tx) => {
+    assert.deepEqual(tx.clears.get('A' as EntityId)?.targets, [row]);
+    assert.equal(tx.clears.holding('9007199254740995' as Snowflake), 'A');
+    assert.equal(tx.clears.holding(large), 'A');
+    tx.clears.saveTarget({ ...row, state: 'done', phase: 'finish' });
+    assert.equal(tx.clears.holding('9007199254740995' as Snowflake), null);
+  });
+});
+
+test('each way a recreate can fail is read back without change', (t) => {
+  const store = openTemporary(t);
+  store.transaction((tx) => {
+    tx.guilds.ensure(clear('A').guildId, at);
+    tx.clears.insert(clear('A'), [target('A')]);
+    for (const failure of [
+      { code: 'channelLimit' }, { code: 'protectedChannel' }, { code: 'replacementGone' }, { code: 'spareChannelLeft', channelId: large }, { code: 'temporaryNameLeft', channelId: large },
+      { code: 'severalReplacements', channelIds: [large, '5' as Snowflake] }, { code: 'forbidden', capability: 'recreateChannel' },
+    ] satisfies TargetRow['failure'][]) {
+      tx.clears.saveTarget({ ...target('A'), state: 'failed', failure });
+      assert.deepEqual(tx.clears.get('A' as EntityId)?.targets[0]?.failure, failure);
+    }
+  });
+});
+
+for (const [name, change] of Object.entries({
+  'no name': { name: '' }, 'an unknown kind': { kind: 'stage' }, 'a position that is no whole number': { position: 1.5 }, 'an ID that is a number': { parentId: 5 },
+  'a rule for something unknown': { overwrites: [{ id: '5', subject: 'team', allow: '0', deny: '0' }] }, 'a rule without what it allows': { overwrites: [{ id: '5', subject: 'role', deny: '0' }] },
+  'no settings': { properties: null },
+})) {
+  test(`a copy of a channel with ${name} is refused, because a channel would be made from it`, (t) => {
+    const store = openTemporary(t);
+    const broken = { ...snapshot, ...change } as unknown as TargetRow['snapshot'];
+    assert.throws(() => store.transaction((tx) => {
+      tx.guilds.ensure(clear('A').guildId, at);
+      tx.clears.insert(clear('A'), [target('A')]);
+      tx.clears.saveTarget({ ...target('A'), snapshot: broken });
+    }), /snapshot does not match its schema|Discord ID is not valid/);
+  });
+}

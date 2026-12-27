@@ -1,8 +1,8 @@
 import { type Actor, type ChannelId, fail, type GuildId, ok, type Result } from '../core/index.ts';
 import type { ChannelView, DiscordClient, DiscordError, GuildView, MemberView } from '../discord/index.ts';
 
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'manageSettings';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'connect' | 'manageServer';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
@@ -15,19 +15,27 @@ export interface Access {
   check(actor: Actor, cap: Capability, channel?: ChannelId): Promise<Result<void, AccessError>>;
   checkBot(guild: GuildId, cap: Capability, channel?: ChannelId): Result<void, AccessError>;
   botLacks(guild: GuildId, cap: Capability, channel?: ChannelId): DiscordPermission[];
+  /**
+   * Whether the bot could give a new channel the same rules as this one. Discord lets a bot set only permissions it has itself in the whole server, and
+   * Manage Permissions only as an administrator.
+   */
+  canCopyRules(guild: GuildId, channel: ChannelId): 'yes' | 'lacksPermissions' | 'needsAdministrator';
   /** Asks Discord, because what the bot remembers can be a moment behind. */
   checkBotFresh(guild: GuildId, cap: Capability, channel: ChannelId): Promise<Result<void, AccessError>>;
 }
 
 const administrator = 1n << 3n;
+/** For a whole server, the same permission is called Manage Roles. */
+const managePermissions = 1n << 28n;
 const bits: Record<DiscordPermission, bigint> = {
-  manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
+  manageChannels: 1n << 4n, manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
 };
 const everything = ~0n;
 
 const needs: Record<Capability, readonly DiscordPermission[]> = {
   clearInPlace: ['manageMessages', 'viewChannel', 'readMessageHistory'],
   deleteThreads: ['manageThreads'],
+  recreateChannel: ['viewChannel', 'manageChannels'],
   manageSettings: ['manageServer'],
 };
 /** The chat of a voice channel is closed to those who may not connect. Clearing a forum means deleting threads. */
@@ -100,6 +108,16 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
     botLacks(guildId, cap, channelId) {
       const guild = discord.guild(guildId);
       return guild ? lacks(guild, guild.self, cap, channelId) : needed(cap);
+    },
+    canCopyRules(guildId, channelId) {
+      const guild = discord.guild(guildId);
+      const channel = guild?.channels.get(channelId);
+      if (!guild || !channel) return 'lacksPermissions';
+      const named = channel.overwrites.reduce((all, o) => all | o.allow | o.deny, 0n);
+      const held = permissionsOf(guild, guild.self, null, discord.serverTime());
+      if (held === everything) return 'yes';
+      if (named & managePermissions) return 'needsAdministrator';
+      return (named & ~held) === 0n ? 'yes' : 'lacksPermissions';
     },
     async checkBotFresh(guildId, cap, channelId) {
       const fresh = await discord.freshChannel(guildId, channelId);

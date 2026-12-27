@@ -15,7 +15,7 @@ const member = (userId: Snowflake, roleIds: Snowflake[], timedOutUntil: number |
 const rule = (ruleId: Snowflake, subject: 'role' | 'member', allow: bigint, deny: bigint): OverwriteView => ({ id: ruleId, subject, allow, deny });
 const channel = (...overwrites: OverwriteView[]): ChannelView => ({ id: room, name: 'general', kind: 'text', parentId: null, position: 0, overwrites });
 const guild = (c: ChannelView, extra: ReturnType<typeof role>[] = []): GuildView => ({
-  id: server, ownerId: owner, available: true, channels: new Map([[room, c]]), self: member(bot, [moderator]),
+  id: server, ownerId: owner, available: true, afkChannelId: null, systemChannelId: null, rulesChannelId: null, updatesChannelId: null, channels: new Map([[room, c]]), self: member(bot, [moderator]),
   roles: new Map([role(server, view | history), role(moderator, manage), role(muted, 0n), ...extra]),
 });
 const held = (g: GuildView, m: MemberView): bigint => permissionsOf(g, m, g.channels.get(room) ?? null, 1000);
@@ -66,4 +66,23 @@ test('the fresh check goes by what Discord says now, not by what the bot remembe
   assert.deepEqual(await asked({ ok: true, value: { channel: channel(rule(server, 'role', 0n, history)), roles, self } }), botMissing);
   assert.deepEqual(await asked({ ok: true, value: { channel: channel(), roles, self: member(bot, []) } }), botMissing);
   assert.deepEqual(await asked({ ok: false, error: { module: 'discord', code: 'forbidden' } }), botMissing);
+});
+
+test('rules can be copied only when Discord lets the bot set each of them', () => {
+  const send = 1n << 11n;
+  const managePermissions = 1n << 28n;
+  const answer = (c: ChannelView, ...extra: ReturnType<typeof role>[]) => {
+    const g = guild(c, extra);
+    return createAccess({
+      guild: () => g, serverTime: () => 1000 as Millis,
+      fetchMember: async () => ({ ok: true, value: g.self }), freshChannel: async () => ({ ok: true, value: { channel: c, roles: g.roles, self: g.self } }),
+    }).canCopyRules(server, room);
+  };
+  assert.equal(answer(channel()), 'yes');
+  assert.equal(answer(channel(rule(muted, 'role', view, manage), rule(person, 'member', history, 0n))), 'yes');
+  assert.equal(answer(channel(rule(muted, 'role', send, 0n))), 'lacksPermissions');
+  assert.equal(answer(channel(rule(muted, 'role', 0n, send))), 'lacksPermissions', 'forbidding something needs the permission too');
+  assert.equal(answer(channel(rule(moderator, 'role', send, 0n))), 'lacksPermissions', 'what only the channel gives the bot does not count');
+  assert.equal(answer(channel(rule(muted, 'role', managePermissions, 0n)), role(moderator, manage | managePermissions)), 'needsAdministrator');
+  assert.equal(answer(channel(rule(muted, 'role', managePermissions | send, 0n)), role(moderator, 1n << 3n)), 'yes', 'an administrator may set everything');
 });
