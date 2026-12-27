@@ -60,6 +60,15 @@ clear stays, with only what is newer.
 `/clears` shows how far a clear is and can stop it, until an old channel is being deleted. A clear that was cut off by a stop
 goes on at the next start.
 
+**To clear again and again,** use `/schedule add`. Name channels as for `/clear` (categories cannot be scheduled yet), and give
+either `every-hours`, or `weekdays` (such as `mon thu`, or `daily`) with a `time`, in the time zone set for the server, which
+is UTC until changed. `older-than-days` deletes only what is older than that; without it, everything goes. The bot shows what it
+will do and saves nothing until you confirm; after that no run asks again. Setting up, changing and removing need Manage Server
+as well as the rights a clear needs. `/schedule list` shows each schedule with its next run; `pause`, `resume` and `remove` are
+next to it. Turning clearing off holds every schedule until it is turned on again, and removing the bot holds them until
+someone resumes them. Runs missed while the bot was stopped are made
+up once. A server can have 25 schedules.
+
 ## The dashboard
 
 At the web address, people sign in with Discord and see the servers that they and the bot are both in, with the channels they

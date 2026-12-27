@@ -36,6 +36,7 @@ function servers(t: TestContext, { blocked = [], leave = () => ok(undefined) }: 
   const made = createServers({
     store, blocked, signal: stopping.signal, pace: { saving: 5, firstRetry: 5, longestRetry: 10 },
     clearing: { cancelAll: (_tx, guild, why) => void cancelled.push(`${guild} ${why}`) },
+    schedules: { holdAll: () => undefined },
     discord: { leave: async (guild) => { left.push(guild); state.tries += 1; return leave(state.tries); } },
     log: (_level, event, fields) => void logged.push([event, fields?.guildId, fields?.reason].filter(Boolean).join(' ')),
   });

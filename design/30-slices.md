@@ -202,7 +202,7 @@ Acceptance:
 Out of scope: schedules
 
 ## S13 — Clear on a schedule
-Status: todo
+Status: done
 Delivers: Admins set up repeating clears by command, and a missed one runs once when the bot is back.
 Touches: store, access, schedules, clearing, commands, app
 Depends on: S11

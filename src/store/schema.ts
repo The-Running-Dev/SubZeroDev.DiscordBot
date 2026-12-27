@@ -81,4 +81,29 @@ CREATE TABLE log_entry (
 CREATE INDEX log_by_age ON log_entry(created_at);
 CREATE INDEX log_unposted ON log_entry(guild_id, id) WHERE next_attempt_at IS NOT NULL;
 `,
+  // A schedule has a due time exactly while nothing holds it.
+  `CREATE TABLE schedule (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  max_age_ms INTEGER,
+  keep_pinned INTEGER NOT NULL,
+  repeat TEXT NOT NULL,
+  anchor_at INTEGER NOT NULL,
+  held_by_admin INTEGER NOT NULL DEFAULT 0 CHECK (held_by_admin IN (0,1)),
+  held_feature_off INTEGER NOT NULL DEFAULT 0 CHECK (held_feature_off IN (0,1)),
+  held_bot_removed INTEGER NOT NULL DEFAULT 0 CHECK (held_bot_removed IN (0,1)),
+  next_due_at INTEGER,
+  created_by TEXT,
+  CHECK ((held_by_admin + held_feature_off + held_bot_removed = 0) = (next_due_at IS NOT NULL))
+);
+CREATE INDEX schedule_by_guild ON schedule(guild_id, id);
+CREATE INDEX schedule_due ON schedule(next_due_at) WHERE next_due_at IS NOT NULL;
+CREATE TABLE schedule_target (
+  schedule_id TEXT NOT NULL REFERENCES schedule(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL,
+  PRIMARY KEY (schedule_id, channel_id)
+);
+ALTER TABLE clear ADD COLUMN schedule_id TEXT REFERENCES schedule(id) ON DELETE SET NULL;
+CREATE INDEX clear_by_schedule ON clear(schedule_id, id) WHERE schedule_id IS NOT NULL;
+`,
 ];
