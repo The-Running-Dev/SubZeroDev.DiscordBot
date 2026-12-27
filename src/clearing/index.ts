@@ -10,8 +10,17 @@ import { countPosts, countRoughly, isWipe, pageSize, problemIn, type RoughCount 
 
 export { isWipe, type RoughCount } from './filter.ts';
 
+/** The most channels in one clear. */
+export const mostChannels = 100;
+/** The most clears of one server that have not ended. */
+export const mostUnfinished = 10;
+
 export type ClearingError = { module: 'clearing' } & (
   | { code: 'unsupportedChannel' }
+  /** Several channels were named, or a category, and none of them can be cleared. */
+  | { code: 'nothingToClear' }
+  /** `limit` is `mostChannels` or `mostUnfinished`. */
+  | { code: 'tooMany'; limit: number }
   | { code: 'invalidFilter'; field: keyof ClearFilter }
   | { code: 'channelBusy'; channelId: ChannelId; clearId: EntityId }
   /** Used already, too old, or made before the bot restarted. */
@@ -24,7 +33,8 @@ export type ClearingError = { module: 'clearing' } & (
 export type ClearFilter = StoredFilter;
 export type ClearFailure = StoredFailure;
 export type Confirmation = 'confirmed' | 'skipped';
-export interface ClearRequest { targets: [ChannelId]; method: 'inPlace'; filter: ClearFilter }
+/** A category stands for the channels in it at the time of the preview. */
+export interface ClearRequest { targets: ChannelId[]; method: 'inPlace'; filter: ClearFilter }
 export interface ClearPreview {
   id: EntityId; expiresAt: Millis; method: 'inPlace'; filter: ClearFilter;
   channels: {
@@ -34,6 +44,8 @@ export interface ClearPreview {
     /** In posts for a forum, otherwise in messages. Only to inform: what gets deleted never depends on it. Null when it was not asked for or nothing could be read in time. */
     count: RoughCount | null;
   }[];
+  /** Named, but not going to be cleared. The name is empty where the person lacks a right, because they may not even see that channel. */
+  excluded: { id: ChannelId; name: string; reason: AccessError | ClearingError }[];
 }
 export interface ClearView {
   id: EntityId; status: ClearStatus; clean: boolean | null; method: ClearRow['method']; filter: ClearFilter;
@@ -76,12 +88,19 @@ export interface Pace {
   pinsTrusted: number;
   /** How long `cancel` waits for the request on its way. */
   cancelling: number;
-  /** How long a preview waits for its count. */
+  /** How long a preview waits for all its counts together. */
   counting: number;
+  /** After confirming, a channel that was not started for this long is left alone. */
+  starting: number;
 }
-export const usualPace: Pace = { saving: 60_000, firstRetry: 1_000, longestRetry: 60_000, privateProgress: 5_000, publicProgress: 30_000, pinsTrusted: 5_000, cancelling: 5_000, counting: 5_000 };
+export const usualPace: Pace = { saving: 60_000, firstRetry: 1_000, longestRetry: 60_000, privateProgress: 5_000, publicProgress: 30_000, pinsTrusted: 5_000, cancelling: 5_000, counting: 5_000, starting: 3_600_000 };
 
 const previewLifetime = 15 * 60_000;
+/** Channels counted at the same time, so that one preview does not use up all requests the bot may send. */
+const countedAtOnce = 5;
+
+/** Not ended yet. */
+export const isLeft = (target: TargetRow): boolean => target.state === 'pending' || target.state === 'running';
 
 export function viewOf(clear: ClearRow, targets: TargetRow[]): ClearView {
   const ended = clear.finishedAt !== null;
@@ -91,11 +110,13 @@ export function viewOf(clear: ClearRow, targets: TargetRow[]): ClearView {
     method: clear.method, filter: clear.filter, requestedBy: clear.requestedBy, source: clear.source, confirmation: clear.confirmation,
     createdAt: clear.createdAt, finishedAt: clear.finishedAt,
     targets: targets.map((t) => ({
-      channelId: t.channelId, name: t.channelName, kind: t.kind, includeThreads: t.includeThreads, threadsDeleted: t.threadsDeleted, threadsKept: t.threadsKept, state: cancelling ? 'cancelled' : t.state, deleted: t.deleted, countIsMinimum: t.countIsMinimum,
+      channelId: t.channelId, name: t.channelName, kind: t.kind, includeThreads: t.includeThreads, threadsDeleted: t.threadsDeleted, threadsKept: t.threadsKept, state: cancelling && isLeft(t) ? 'cancelled' : t.state, deleted: t.deleted, countIsMinimum: t.countIsMinimum,
       undeletable: t.undeletable, failure: t.failure,
     })),
   };
 }
+
+type Clearable = Omit<ClearPreview['channels'][number], 'count'>;
 
 export function createClearing(parts: ClearingParts): Clearing {
   const { discord, access, store, log, pace } = parts;
@@ -114,14 +135,10 @@ export function createClearing(parts: ClearingParts): Clearing {
   async function mayManage(actor: Actor, channels: ChannelId[]): Promise<Result<boolean, AccessError>> {
     const caps = [['manageSettings', [undefined]], ['clearInPlace', channels]] as const;
     for (const [cap, places] of caps) {
-      let allowed = places.length > 0;
-      for (const place of places) {
-        const checked = await access.check(actor, cap, place);
-        if (!checked.ok && checked.error.code !== 'actorMissing') return checked;
-        allowed &&= checked.ok;
-        if (!allowed) break;
-      }
-      if (allowed) return ok(true);
+      const checked = await Promise.all(places.map((place) => access.check(actor, cap, place)));
+      const unknown = checked.find((c) => !c.ok && c.error.code !== 'actorMissing');
+      if (unknown && !unknown.ok) return unknown;
+      if (checked.length > 0 && checked.every((c) => c.ok)) return ok(true);
     }
     return ok(false);
   }
@@ -140,7 +157,7 @@ export function createClearing(parts: ClearingParts): Clearing {
   }
 
   /** Asks again each time, because rights and channels change between a preview and its confirmation. */
-  async function clearable(actor: Actor, channelId: ChannelId, withThreads: boolean): Promise<Result<Omit<ClearPreview['channels'][number], 'count'>, AccessError | ClearingError>> {
+  async function clearable(actor: Actor, channelId: ChannelId, withThreads: boolean): Promise<Result<Clearable, AccessError | ClearingError>> {
     const known = discord.guild(actor.guildId);
     if (known?.available && !known.channels.has(channelId)) return fail({ module: 'clearing', code: 'unsupportedChannel' });
     const allowed = await access.check(actor, 'clearInPlace', channelId);
@@ -163,13 +180,37 @@ export function createClearing(parts: ClearingParts): Clearing {
     return ok({ id: channelId, name: channel.name, kind: channel.kind, threadsKept });
   }
 
-  async function count(guild: GuildId, { id, kind }: Pick<ClearPreview['channels'][number], 'id' | 'kind'>, filter: ClearFilter): Promise<RoughCount | null> {
+  /** Puts the channels of a category in its place, in the order Discord shows them. */
+  function expand(guildId: GuildId, targets: ChannelId[]): ChannelId[] {
+    const channels = discord.guild(guildId)?.channels;
+    return [...new Set(targets.flatMap((id) => (channels?.get(id)?.kind !== 'category' ? id : [...channels.values()]
+      .filter((c) => c.parentId === id)
+      .sort((a, b) => Number(a.kind === 'voice') - Number(b.kind === 'voice') || a.position - b.position)
+      .map((c) => c.id))))];
+  }
+
+  const fullServer = (tx: Tx, guild: GuildId): boolean => tx.clears.list(guild, false, null, mostUnfinished).length >= mostUnfinished;
+  const tooMany = (limit: number) => fail({ module: 'clearing', code: 'tooMany', limit } as const);
+  /** These say nothing about the channel, so leaving it out would be wrong. */
+  const isAboutAll = (error: AccessError | ClearingError): boolean => error.code === 'cannotCheck' || error.code === 'notInServer' || error.code === 'notWritable';
+
+  async function countAll(guild: GuildId, channels: Clearable[], filter: ClearFilter): Promise<Map<ChannelId, RoughCount | null>> {
     const late = new AbortController();
     const timer = setTimeout(() => late.abort(), pace.counting);
     const requests = discord.requests(guild, 'background', 'clearing');
+    const counts = new Map<ChannelId, RoughCount | null>();
+    const left = channels.values();
+    const countNext = async (): Promise<void> => {
+      for (const { id, kind } of left) {
+        if (late.signal.aborted) return;
+        counts.set(id, kind === 'forum'
+          ? await countPosts(requests, id, filter, late.signal)
+          : await countRoughly((before) => requests.listMessages(id, before, pageSize), filter, snowflakeAt(discord.serverTime()), late.signal));
+      }
+    };
     try {
-      if (kind === 'forum') return await countPosts(requests, id, filter, late.signal);
-      return await countRoughly((before) => requests.listMessages(id, before, pageSize), filter, snowflakeAt(discord.serverTime()), late.signal);
+      await Promise.all(Array.from({ length: countedAtOnce }, countNext));
+      return counts;
     } finally {
       clearTimeout(timer);
     }
@@ -179,14 +220,28 @@ export function createClearing(parts: ClearingParts): Clearing {
     async preview(actor, request, withCount) {
       const field = problemIn(request.filter);
       if (field !== null) return fail({ module: 'clearing', code: 'invalidFilter', field });
-      const channel = await clearable(actor, request.targets[0], isWipe(request.filter));
-      if (!channel.ok) return channel;
-      const counted = withCount ? await count(actor.guildId, channel.value, request.filter) : null;
+      const ids = expand(actor.guildId, request.targets);
+      if (ids.length > mostChannels) return tooMany(mostChannels);
+      const full = saving((tx) => fullServer(tx, actor.guildId));
+      if (!full.ok) return full;
+      if (full.value) return tooMany(mostUnfinished);
+      const channels: Clearable[] = [];
+      const excluded: ClearPreview['excluded'] = [];
+      const checked = await Promise.all(ids.map(async (id) => ({ id, found: await clearable(actor, id, isWipe(request.filter)) })));
+      for (const { id, found } of checked) {
+        if (found.ok) channels.push(found.value);
+        // One channel that was named itself gets its own answer.
+        else if (isAboutAll(found.error) || (ids.length === 1 && ids[0] === request.targets[0])) return found;
+        else excluded.push({ id, name: found.error.code === 'actorMissing' ? '' : (discord.guild(actor.guildId)?.channels.get(id)?.name ?? ''), reason: found.error });
+      }
+      if (channels.length === 0) return fail({ module: 'clearing', code: 'nothingToClear' });
+      const counts = withCount ? await countAll(actor.guildId, channels, request.filter) : null;
       if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
       const now = discord.serverTime();
       for (const [id, made] of previews) if (made.preview.expiresAt <= now) previews.delete(id);
       const preview: ClearPreview = {
-        id: newEntityId(now), expiresAt: (now + previewLifetime) as Millis, method: request.method, filter: request.filter, channels: [{ ...channel.value, count: counted }],
+        id: newEntityId(now), expiresAt: (now + previewLifetime) as Millis, method: request.method, filter: request.filter, excluded,
+        channels: channels.map((c) => ({ ...c, count: counts?.get(c.id) ?? null })),
       };
       previews.set(preview.id, { preview, guildId: actor.guildId, userId: actor.userId });
       return ok(preview);
@@ -198,13 +253,14 @@ export function createClearing(parts: ClearingParts): Clearing {
       const made = previews.get(previewId);
       if (made && (made.guildId !== actor.guildId || made.userId !== actor.userId)) return fail({ module: 'clearing', code: 'notFound' });
       previews.delete(previewId);
-      const target = made?.preview.channels[0];
-      if (!made || !target || made.preview.expiresAt <= now) return fail({ module: 'clearing', code: 'previewExpired' });
+      if (!made || made.preview.expiresAt <= now) return fail({ module: 'clearing', code: 'previewExpired' });
 
       // Threads that the preview promised to leave alone stay, even if the person may delete them by now.
-      const channel = await clearable(actor, target.id, !target.threadsKept);
-      if (!channel.ok) return channel;
-      const includeThreads = channel.value.kind !== 'voice' && !channel.value.threadsKept;
+      const checked = await Promise.all(made.preview.channels.map((c) => clearable(actor, c.id, !c.threadsKept)));
+      const refusals = checked.flatMap((c) => (c.ok ? [] : [c]));
+      const refusal = refusals.find((r) => isAboutAll(r.error)) ?? (checked.length === 1 ? refusals[0] : undefined);
+      if (refusal) return refusal;
+      if (refusals.length === checked.length) return fail({ module: 'clearing', code: 'nothingToClear' });
       // A message posted in a thread would be newer than the clear, and so keep a thread that is meant to go.
       const progressChannelId = progress && discord.guild(actor.guildId)?.channels.has(progress.channelId) ? progress.channelId : null;
       const clear: ClearRow = {
@@ -212,20 +268,37 @@ export function createClearing(parts: ClearingParts): Clearing {
         filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
         finishedAt: null, progressChannelId, progressMessageId: null,
       };
-      const row: TargetRow = {
-        clearId: clear.id, position: 0, channelId: target.id, channelName: channel.value.name, kind: channel.value.kind, state: 'pending',
-        phase: clear.filter.lastN !== undefined ? 'floor' : includeThreads ? 'threads' : 'messages', includeThreads, floorId: null, cursorId: null, threadId: null, threadReopened: false, deleted: 0, threadsDeleted: 0, threadsKept: 0, undeletable: 0, countIsMinimum: false, failure: null,
-      };
-      // No wait since `clearable` looked for a running clear, so none can have started.
-      const inserted = saving((tx) => {
+      const inserted = saving((tx): Result<TargetRow[], ClearingError> => {
+        if (fullServer(tx, clear.guildId)) return tooMany(mostUnfinished);
+        const rows: TargetRow[] = [];
+        let busy: Result<never, ClearingError> | null = null;
+        for (const channel of checked) {
+          if (!channel.ok) continue;
+          const { id, name, kind, threadsKept } = channel.value;
+          // Another clear can have taken it while the other channels were being checked.
+          const clearId = tx.clears.holding(id);
+          if (clearId !== null) {
+            busy = fail({ module: 'clearing', code: 'channelBusy', channelId: id, clearId });
+            continue;
+          }
+          const includeThreads = kind !== 'voice' && !threadsKept;
+          rows.push({
+            clearId: clear.id, position: rows.length, channelId: id, channelName: name, kind, state: 'pending',
+            phase: clear.filter.lastN !== undefined ? 'floor' : includeThreads ? 'threads' : 'messages', includeThreads, floorId: null, cursorId: null, threadId: null, threadReopened: false, deleted: 0, threadsDeleted: 0, threadsKept: 0, undeletable: 0, countIsMinimum: false, failure: null,
+          });
+        }
+        if (rows.length === 0 && busy) return busy;
         // It is missing if the database could not be written when the bot joined.
         tx.guilds.ensure(clear.guildId, now);
-        tx.clears.insert(clear, [row]);
+        tx.clears.insert(clear, rows);
+        return ok(rows);
       });
       if (!inserted.ok) return inserted;
-      log('info', 'clear.started', { clearId: clear.id, guildId: clear.guildId, channelId: target.id });
+      if (!inserted.value.ok) return inserted.value;
+      const rows = inserted.value.value;
+      log('info', 'clear.started', { clearId: clear.id, guildId: clear.guildId, channels: rows.length, dropped: checked.length - rows.length, confirmation });
       engine.add(clear.id, progress);
-      return ok(viewOf(clear, [row]));
+      return ok(viewOf(clear, rows));
     },
 
     async get(actor, id) {

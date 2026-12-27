@@ -41,5 +41,8 @@ export type DiscordError = { module: 'discord' } & (
   /** An access that has to be switched on for the application is off. */
   | { code: 'accessNotEnabled'; which: 'serverMembers' });
 
-/** At most 25 choices. */
-export interface OutgoingMessage { text: string; choices?: { id: string; label: string; danger?: boolean }[] }
+/**
+ * At most 25 choices. The file is a text file. `needsFile` is on a choice that nobody can make without having seen the file:
+ * where Discord refuses the file, the choice is left out and this text says why.
+ */
+export interface OutgoingMessage { text: string; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean; needsFile?: string }[] }

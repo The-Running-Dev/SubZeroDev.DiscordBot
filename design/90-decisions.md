@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S7: Several channels are named by mentioning them in one text option
+Context: The slices ask for a list of channels or a category in one command, not how they are named. A Discord channel option takes exactly one channel.
+Chosen: `channel` also takes a category, and a second option, `channels`, takes text with any number of mentioned channels and categories. Given together, both count. Text that is not a mention or an ID is refused, never guessed.
+Rejected: **Ten options, `channel-1` to `channel-10`** — a long list to fill in, and a lower limit than the 100 agreed. **Replace `channel` by the text option** — loses Discord's own picker for the usual case of one channel. **Accept channel names** — two channels can have the same name, and a wrong match deletes the wrong one.
+
 ### 2026-12-27 — S6: A forum is cleared by naming it with a `channel` option
 Context: The slices say what clearing a forum does, not how to ask for it. A forum has no message box of its own, so `/clear` can only be given inside one of its posts or in another channel.
 Chosen: `/clear` gets an optional `channel`, which takes any channel that can be cleared. Without it, the channel the command is given in is meant. Inside a post or thread, the refusal says to name the forum or channel.

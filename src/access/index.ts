@@ -1,5 +1,5 @@
 import { type Actor, type ChannelId, fail, type GuildId, ok, type Result } from '../core/index.ts';
-import type { ChannelView, DiscordClient, GuildView, MemberView } from '../discord/index.ts';
+import type { ChannelView, DiscordClient, DiscordError, GuildView, MemberView } from '../discord/index.ts';
 
 export type Capability = 'clearInPlace' | 'deleteThreads' | 'manageSettings';
 export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'connect' | 'manageServer';
@@ -70,9 +70,21 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
     if (channel === undefined) return needed(cap);
     return missing(cap, channel, permissionsOf(guild, member, channel, discord.serverTime()));
   }
+  const asked = new Map<string, Promise<Result<MemberView, DiscordError>>>();
+  /** Checks made at the same moment, as for a list of channels, share one question to Discord. */
+  function memberNow({ guildId, userId }: Actor): Promise<Result<MemberView, DiscordError>> {
+    const key = `${guildId}:${userId}`;
+    const known = asked.get(key);
+    if (known) return known;
+    const answer = discord.fetchMember(guildId, userId);
+    asked.set(key, answer);
+    setImmediate(() => asked.delete(key));
+    return answer;
+  }
+
   const access: Access = {
     async check(actor, cap, channelId) {
-      const member = await discord.fetchMember(actor.guildId, actor.userId);
+      const member = await memberNow(actor);
       if (!member.ok) return fail({ module: 'access', code: member.error.code === 'notFound' ? 'notInServer' : 'cannotCheck' });
       // Read after the wait, so a role changed meanwhile is seen.
       const guild = discord.guild(actor.guildId);

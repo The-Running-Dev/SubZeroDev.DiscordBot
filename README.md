@@ -38,6 +38,13 @@ some of them, which leaves all threads alone:
 
 With `keep-pinned`, pinned messages stay.
 
+To clear several channels at once, name a category with `channel`, or mention channels and categories in `channels`. The
+confirmation lists what will be cleared, and what will not with the reason; a channel added to a category later is left alone. One
+clear takes up to 100 channels, a server can have 10 unfinished clears, and 3 channels of a server are cleared at a time. A channel
+that has not been started an hour after you confirmed is left alone, and the report says so.
+
+With `skip-confirmation`, the clear starts at once: nothing is counted, and nobody is asked.
+
 To clear a forum, name it with `channel`, from anywhere in the server; it needs Manage Threads. A forum is cleared by whole posts:
 the options above are then about who started a post and when, and its replies go with it. A post with a reply newer than the
 clear stays, with only what is newer.

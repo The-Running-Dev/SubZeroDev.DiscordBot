@@ -1,12 +1,13 @@
 import { type SessionInfo, WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
   type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, type APIThreadChannel,
-  ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ChannelFlags, ChannelType, ComponentType, GatewayCloseCodes,
+  ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ChannelFlags, ChannelType, GatewayCloseCodes,
   GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
   MessageFlags, MessageType, type RESTGetAPIChannelMessagesPinsResult, type RESTGetAPIChannelThreadsArchivedPublicResult,
-  type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
+  type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
+import { requestFor, withoutFile } from './message.ts';
 import { channelView, memberView, Picture, rolesView } from './picture.ts';
 import { createRest } from './rest.ts';
 import type { DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
@@ -90,7 +91,7 @@ const optionTypes = {
   channel: ApplicationCommandOptionType.Channel,
 } as const;
 /** The channels Discord offers for an option of the kind `channel`: those that can be cleared. */
-const offered = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildForum];
+const offered = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildForum, ChannelType.GuildCategory];
 const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
   MessageType.ThreadStarterMessage,
@@ -113,20 +114,11 @@ function threadView(c: APIThreadChannel): ThreadView {
   };
 }
 
-const buttonsInRow = 5;
-
-function messageBody(m: OutgoingMessage): RESTPostAPIWebhookWithTokenJSONBody {
-  const choices = m.choices ?? [];
-  return {
-    content: m.text,
-    allowed_mentions: { parse: [] },
-    components: Array.from({ length: Math.ceil(choices.length / buttonsInRow) }, (_, row) => ({
-      type: ComponentType.ActionRow,
-      components: choices.slice(row * buttonsInRow, (row + 1) * buttonsInRow).map((c) => ({
-        type: ComponentType.Button, custom_id: c.id, label: c.label, style: c.danger ? ButtonStyle.Danger : ButtonStyle.Secondary,
-      })),
-    })),
-  };
+/** Where the bot may not attach files, a text that says so is better than nothing. */
+async function withoutFileIfRefused(message: OutgoingMessage, show: (message: OutgoingMessage) => Promise<Result<void, DiscordError>>): Promise<Result<void, DiscordError>> {
+  const shown = await show(message);
+  if (shown.ok || !message.file || (shown.error.code !== 'forbidden' && shown.error.code !== 'rejected')) return shown;
+  return show(withoutFile(message));
 }
 
 const repeatWindow = 10 * 60_000;
@@ -216,12 +208,15 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       async update(message) {
         const first = await acknowledged;
         if (!first.ok) return first;
-        return nothing(await send('patch', Routes.webhookMessage(applicationId, data.token, '@original'), { auth: false, body: messageBody(message), repeatable: true }));
+        return withoutFileIfRefused(message, async (m) => nothing(await send('patch', Routes.webhookMessage(applicationId, data.token, '@original'), { auth: false, ...requestFor(m, true), repeatable: true })));
       },
       async tell(message) {
         const first = await acknowledged;
         if (!first.ok) return first;
-        return nothing(await send('post', Routes.webhook(applicationId, data.token), { auth: false, body: { ...messageBody(message), flags: MessageFlags.Ephemeral } }));
+        return withoutFileIfRefused(message, async (m) => {
+          const { body, ...rest } = requestFor(m, false);
+          return nothing(await send('post', Routes.webhook(applicationId, data.token), { auth: false, ...rest, body: { ...body, flags: MessageFlags.Ephemeral } }));
+        });
       },
     };
   }
@@ -304,11 +299,11 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       return nothing(await send('delete', Routes.channel(id), { reason, once: true }));
     },
     async post(c, message) {
-      const posted = await send<APIMessage>('post', Routes.channelMessages(c), { body: messageBody(message) });
+      const posted = await send<APIMessage>('post', Routes.channelMessages(c), requestFor(message, false));
       return posted.ok ? ok(posted.value.id as MessageId) : posted;
     },
     async edit(c, id, message) {
-      return nothing(await send('patch', Routes.channelMessage(c, id), { body: messageBody(message), repeatable: true }));
+      return nothing(await send('patch', Routes.channelMessage(c, id), { ...requestFor(message, true), repeatable: true }));
     },
   });
 

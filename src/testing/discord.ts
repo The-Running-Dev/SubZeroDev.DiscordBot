@@ -7,12 +7,15 @@ const day = 24 * 3_600_000;
 const bits = { view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
-export interface Seen { method: string; path: string; body: unknown; at: number }
+export interface Seen { method: string; path: string; body: unknown; at: number; file: { name: string; text: string } | null }
 interface Answer { status: number; body?: unknown; headers?: Record<string, string> }
 interface Event { op: 0; s: number; t: string; d: unknown }
-interface Reply { text: string; buttons: { id: string; label: string }[]; private: boolean }
+interface Reply { text: string; file: { name: string; text: string } | null; buttons: { id: string; label: string }[]; private: boolean }
 interface FakeAuthor { id: Snowflake; bot?: true; webhook?: true }
 interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor }
+interface FakeOverwrite { id: Snowflake; type: 0 | 1; allow: string; deny: string }
+/** `type` is Discord's number: 0 text, 2 voice, 4 category, 5 announcement, 13 stage, 15 forum. */
+export interface FakeChannel { id: Snowflake; name: string; type: number; parentId: Snowflake | null; position: number; overwrites: FakeOverwrite[]; messages: FakeMessage[] }
 export type GivenOptions = Record<string, boolean | number | string>;
 export interface FakeThread {
   id: Snowflake; parentId: Snowflake; private: boolean; locked: boolean; archived: boolean; createdAt: number; archivedAt: number;
@@ -29,6 +32,8 @@ export class FakeDiscord {
   readonly channelId = '200' as Snowflake;
   /** A second channel, which is always an ordinary one. */
   readonly office = { id: '250' as Snowflake, messages: [] as FakeMessage[] };
+  /** Those added by `addChannel`. */
+  others: FakeChannel[] = [];
   readonly botId = '300' as Snowflake;
   readonly moderator = '400' as Snowflake;
   readonly member = '500' as Snowflake;
@@ -60,7 +65,7 @@ export class FakeDiscord {
   /** Where commands are given: a channel or a thread. */
   commandsIn = this.channelId;
   /** The channel's own rules. Changing them tells the bot nothing until an event is dispatched. */
-  overwrites: { id: Snowflake; type: 0 | 1; allow: string; deny: string }[] = [];
+  overwrites: FakeOverwrite[] = [];
   /** Looked at before the ordinary answer; null means "answer as usual". */
   intercept: (request: Seen) => Answer | null | Promise<Answer | null> = () => null;
   /** What Discord repeats, of the events the bot already has, when a connection resumes. */
@@ -185,13 +190,29 @@ export class FakeDiscord {
       private: false, locked: false, archived: false, pinned: false, ...rest, owner: by.id, id: from ?? this.#id(at), parentId, createdAt: at, archivedAt: at + this.threads.length, messages: [], newest: null,
     };
     this.threads.push(made);
-    if (this.channelType === 15 && parentId === this.channelId) {
+    if (this.#typeOf(parentId) === 15) {
       made.messages.push({ id: made.id, type: 0, content: 'first', pinned: false, author: by });
       made.newest = made.id;
     }
     if (from !== undefined) this.post(1, { daysOld, type: 21, to: made });
     if (replies > 0) this.post(replies, { daysOld, to: made });
     return made;
+  }
+
+  /** The bot hears of it at once when it is connected. */
+  addChannel(name: string, { type = 0, parentId = null, position = this.others.length + 2, overwrites = [] }: Partial<FakeChannel> = {}): FakeChannel {
+    const made: FakeChannel = { id: this.#id(this.now()), name, type, parentId, position, overwrites, messages: [] };
+    this.others.push(made);
+    this.dispatch('CHANNEL_CREATE', this.otherChannel(made));
+    return made;
+  }
+
+  otherChannel({ messages: _, parentId, overwrites, ...made }: FakeChannel): object {
+    return { ...made, guild_id: this.guildId, parent_id: parentId, permission_overwrites: overwrites };
+  }
+
+  #typeOf(id: Snowflake): number | undefined {
+    return id === this.channelId ? this.channelType : id === this.office.id ? 0 : this.others.find((one) => one.id === id)?.type;
   }
 
   dispatch(t: string, d: unknown): void {
@@ -238,7 +259,7 @@ export class FakeDiscord {
     this.replies.set(token, []);
     this.dispatch('INTERACTION_CREATE', {
       id, application_id: '900', token, version: 1, guild_id: this.guildId, channel_id: this.commandsIn,
-      channel: { id: this.commandsIn, type: this.commandsIn === this.channelId ? this.channelType : this.commandsIn === this.office.id ? 0 : 11 }, member: { user: { id: user, username: 'Secret Name' }, roles: [] }, ...what,
+      channel: { id: this.commandsIn, type: this.#typeOf(this.commandsIn) ?? 11 }, member: { user: { id: user, username: 'Secret Name' }, roles: [] }, ...what,
     });
     return token;
   }
@@ -251,7 +272,7 @@ export class FakeDiscord {
     return {
       id: this.guildId, name: 'Server', owner_id: '700', member_count: 3,
       roles: this.#roles(),
-      channels: [this.channel(), this.#officeItself()], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
+      channels: [this.channel(), this.#officeItself(), ...this.others.map((one) => this.otherChannel(one))], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
   }
 
@@ -281,16 +302,25 @@ export class FakeDiscord {
   }
 
   async #read(request: IncomingMessage): Promise<Seen> {
-    let text = '';
-    for await (const chunk of request) text += String(chunk);
-    return { method: request.method ?? '', path: (request.url ?? '').replace('/api/v10', ''), body: text === '' ? null : JSON.parse(text), at: performance.now() };
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk as Buffer);
+    let text = Buffer.concat(chunks).toString();
+    let file: Seen['file'] = null;
+    const type = request.headers['content-type'] ?? '';
+    if (type.startsWith('multipart/form-data')) {
+      const form = await new Response(Buffer.concat(chunks), { headers: { 'content-type': type } }).formData();
+      text = String(form.get('payload_json'));
+      const attached = form.get('files[0]');
+      if (attached instanceof File) file = { name: attached.name, text: await attached.text() };
+    }
+    return { method: request.method ?? '', path: (request.url ?? '').replace('/api/v10', ''), body: text === '' ? null : JSON.parse(text), at: performance.now(), file };
   }
 
   #refuse(status: number, code: number): Answer {
     return { status, body: { code, message: 'refused' } };
   }
 
-  #answer({ method, path, body }: Seen): Answer {
+  #answer({ method, path, body, file }: Seen): Answer {
     const url = new URL(path, 'http://discord');
     const parts = url.pathname.split('/').slice(1);
     const [kind, id, what, last] = parts;
@@ -303,8 +333,11 @@ export class FakeDiscord {
       const replies = this.replies.get(what ?? '');
       if (!replies) return this.#refuse(404, 10015);
       if (this.expired.has(what ?? '')) return this.#refuse(401, 50027);
-      const sent = body as { content: string; flags?: number; components: { components: { custom_id: string; label: string }[] }[] };
+      const sent = body as { content: string; attachments?: unknown[]; flags?: number; components: { components: { custom_id: string; label: string }[] }[] };
+      if (sent.content.length > 2000) return this.#refuse(400, 50035);
       const reply: Reply = {
+        // An edit that names no attachments leaves the earlier file where it is.
+        file: file ?? (method === 'PATCH' && sent.attachments === undefined ? (replies[0]?.file ?? null) : null),
         text: sent.content, private: method === 'PATCH' || sent.flags === 64,
         buttons: sent.components.flatMap((row) => row.components.map((b) => ({ id: b.custom_id, label: b.label }))),
       };
@@ -321,12 +354,13 @@ export class FakeDiscord {
     const thread = kind === 'channels' ? this.threads.find((one) => one.id === id) : undefined;
     // A thread has the ID of the message it was started from, never that of its channel.
     const inOffice = id === this.office.id;
-    const place = thread ?? (inOffice ? this.office : this);
-    if (kind === 'channels' && !thread && !inOffice && id !== this.channelId) return this.#refuse(404, 10003);
+    const other = this.others.find((one) => one.id === id);
+    const place = thread ?? other ?? (inOffice ? this.office : this);
+    if (kind === 'channels' && place === this && id !== this.channelId) return this.#refuse(404, 10003);
     if (thread && what === undefined) return this.#threadItself(method, thread, body);
-    if (kind === 'channels' && what === undefined) return { status: 200, body: inOffice ? this.#officeItself() : this.channel() };
-    if (this.channelType === 15 && place === this && what === 'messages') return this.#refuse(400, 50024);
-    if (kind === 'channels' && what === 'threads') return this.#archivedThreads(parts.at(-1) === 'private', url.searchParams);
+    if (kind === 'channels' && what === undefined) return { status: 200, body: other ? this.otherChannel(other) : inOffice ? this.#officeItself() : this.channel() };
+    if (!thread && [4, 15].includes(this.#typeOf(id as Snowflake) ?? 0) && what === 'messages') return this.#refuse(400, 50024);
+    if (kind === 'channels' && what === 'threads') return this.#archivedThreads(id as Snowflake, parts.at(-1) === 'private', url.searchParams);
     // Discord lets messages in an archived thread be deleted, unless it is locked too.
     const closed = thread?.archived && thread.locked;
     if (closed && (method === 'DELETE' || last === 'bulk-delete')) return this.#refuse(400, 50083);
@@ -342,7 +376,7 @@ export class FakeDiscord {
     }
     if (kind === 'channels' && method === 'GET') {
       // Discord shows an empty channel, not an error, to whoever may not read its history.
-      const hidden = this.overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n);
+      const hidden = (other ?? this).overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n);
       if (last === 'pins') return { status: 200, body: { items: hidden ? [] : place.messages.filter((m) => m.pinned).map((message) => ({ pinned_at: '', message })), has_more: false } };
       if (hidden) return last === undefined ? { status: 200, body: [] } : this.#refuse(403, 50001);
       const shown = ({ author: { webhook, ...author }, ...m }: FakeMessage): object => ({
@@ -387,11 +421,11 @@ export class FakeDiscord {
   }
 
   /** Those archived last come first. */
-  #archivedThreads(hidden: boolean, query: URLSearchParams): Answer {
+  #archivedThreads(parentId: Snowflake, hidden: boolean, query: URLSearchParams): Answer {
     if (hidden && !this.#botMay(bits.threads)) return this.#refuse(403, 50013);
     const before = Date.parse(query.get('before') ?? '9999-01-01T00:00:00Z');
     const limit = Math.min(Number(query.get('limit') ?? 50), this.threadsPerPage);
-    const found = this.threads.filter((one) => one.archived && one.private === hidden && one.parentId === this.channelId && one.archivedAt < before)
+    const found = this.threads.filter((one) => one.archived && one.private === hidden && one.parentId === parentId && one.archivedAt < before)
       .sort((a, b) => b.archivedAt - a.archivedAt);
     return { status: 200, body: { threads: found.slice(0, limit).map((one) => this.#thread(one)), members: [], has_more: found.length > limit } };
   }
