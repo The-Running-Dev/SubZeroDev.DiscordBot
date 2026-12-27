@@ -65,7 +65,11 @@ export interface InteractionView {
 /** Discord refuses a number below `minimum` and a text that is not one of the `choices`. */
 export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text' | 'channel'; minimum?: number; choices?: { name: string; value: string }[] }
 /** Without `neededPermissions`, Discord shows the command to everyone. */
-export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[] }
+export interface CommandDefinition {
+  name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[];
+  /** A command with these is given as "name sub", as in "schedule add", and takes the options of the one chosen. */
+  subcommands?: { name: string; description: string; options?: CommandOption[] }[];
+}
 
 export interface DiscordEvents {
   /** Discord will not let the bot in, and trying again would not help. Comes once; the bot makes no further attempt. */
@@ -117,6 +121,11 @@ const optionTypes = {
 } as const;
 /** The channels Discord offers for an option of the kind `channel`: those that can be cleared. */
 const offered = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildForum, ChannelType.GuildCategory];
+const optionBody = (o: CommandOption) => ({
+  type: optionTypes[o.kind], name: o.name, description: o.description,
+  ...(o.minimum === undefined ? {} : { min_value: o.minimum }), ...(o.choices ? { choices: o.choices } : {}),
+  ...(o.kind === 'channel' ? { channel_types: offered } : {}),
+});
 const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
   MessageType.ThreadStarterMessage,
@@ -222,8 +231,10 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     if (data.guild_id === undefined || data.member === undefined || data.channel === undefined) return null;
     let what: InteractionView['what'];
     if (data.type === InteractionType.ApplicationCommand && data.data.type === ApplicationCommandType.ChatInput) {
-      const given = (data.data.options ?? []).flatMap((o) => ('value' in o ? [[o.name, o.value] as const] : []));
-      what = { kind: 'command', name: data.data.name, options: new Map(given) };
+      const top = data.data.options ?? [];
+      const sub = top.find((o) => o.type === ApplicationCommandOptionType.Subcommand);
+      const given = (sub ? (sub.options ?? []) : top).flatMap((o) => ('value' in o ? [[o.name, o.value] as const] : []));
+      what = { kind: 'command', name: sub ? `${data.data.name} ${sub.name}` : data.data.name, options: new Map(given) };
     }
     else if (data.type === InteractionType.MessageComponent) what = { kind: 'choice', id: data.data.custom_id };
     else return null;
@@ -433,11 +444,9 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
         body: commands.map((c) => ({
           type: ApplicationCommandType.ChatInput, name: c.name, description: c.description,
           default_member_permissions: c.neededPermissions?.toString() ?? null,
-          options: (c.options ?? []).map((o) => ({
-            type: optionTypes[o.kind], name: o.name, description: o.description,
-            ...(o.minimum === undefined ? {} : { min_value: o.minimum }), ...(o.choices ? { choices: o.choices } : {}),
-            ...(o.kind === 'channel' ? { channel_types: offered } : {}),
-          })),
+          options: c.subcommands
+            ? c.subcommands.map((sub) => ({ type: ApplicationCommandOptionType.Subcommand, name: sub.name, description: sub.description, options: (sub.options ?? []).map(optionBody) }))
+            : (c.options ?? []).map(optionBody),
           contexts: [InteractionContextType.Guild], integration_types: [ApplicationIntegrationType.GuildInstall],
         })),
       }));

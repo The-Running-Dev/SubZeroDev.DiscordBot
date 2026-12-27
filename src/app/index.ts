@@ -5,6 +5,7 @@ import { fail, type Log, type Millis, ok, type Result } from '../core/index.ts';
 import { createDiscord, type DiscordClient, type Limits } from '../discord/index.ts';
 import { createIdentity } from '../identity/index.ts';
 import { createJournal } from '../journal/index.ts';
+import { createSchedules, type Schedules } from '../schedules/index.ts';
 import { createServers } from '../servers/index.ts';
 import { createSettings } from '../settings/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
@@ -14,7 +15,7 @@ import { type Health, type HealthServer, serveHealth } from './health.ts';
 import { type Settings, version } from './settings.ts';
 
 /** Only tests change where Discord is and wait less. */
-export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits>; now?: () => Millis; postingEvery?: number }
+export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits>; now?: () => Millis; postingEvery?: number; tickEvery?: number }
 export interface Bot { port: number; stop(): Promise<void> }
 
 /** With these the program stays up, so that its health address keeps naming the problem and nothing starts it over and over. */
@@ -23,6 +24,8 @@ const hour = 60 * 60 * 1000;
 const day = 24 * hour;
 /** How often waiting log entries are looked at. */
 const postingEvery = 2000;
+/** How often schedules that are due are looked for. */
+const tickEvery = 60_000;
 /** Anyone may ask for the health, and each look is a real save, so an answer holds for a while. */
 const lookAgain = 5000;
 
@@ -51,15 +54,27 @@ export async function startBot(settings: Settings, log: Log, special: Special = 
   return served.ok ? ok({ port: served.value.port, stop: () => served.value.close() }) : served;
 }
 
-async function runBot(settings: Settings, log: Log, { api, pace: changed, limits, now = () => Date.now() as Millis, postingEvery: posting = postingEvery }: Special, store: Store): Promise<Result<Bot, StartError>> {
+async function runBot(settings: Settings, log: Log, { api, pace: changed, limits, now = () => Date.now() as Millis, postingEvery: posting = postingEvery, tickEvery: ticking = tickEvery }: Special, store: Store): Promise<Result<Bot, StartError>> {
   const discord = createDiscord({ token: settings.token, log, ...(api === undefined ? {} : { api }), ...(limits === undefined ? {} : { limits }) });
   const access = createAccess(discord);
   const pace = { ...usualPace, ...changed };
   const featureSettings = createSettings({ access, discord, store, log });
   const journal = createJournal({ access, discord, settings: featureSettings, store, log });
-  const clearing = createClearing({ discord, access, settings: featureSettings, journal, store, log, pace, channelReplaced: featureSettings.channelReplaced });
-  featureSettings.onSwitched((tx, guild, feature, enabled) => {
-    if (feature === 'clearing' && !enabled) clearing.cancelAll(tx, guild, 'featureOff');
+  // Schedules need clearing, so they are reached through a function that is called only later.
+  let schedules: Schedules;
+  const clearing = createClearing({
+    discord, access, settings: featureSettings, journal, store, log, pace,
+    channelReplaced: (tx, guild, from, to) => {
+      featureSettings.channelReplaced(tx, guild, from, to);
+      schedules.channelReplaced(tx, guild, from, to);
+    },
+  });
+  schedules = createSchedules({ access, discord, settings: featureSettings, journal, clearing, store, log });
+  featureSettings.onSwitched((tx, guild, feature, enabled, now) => {
+    if (feature !== 'clearing') return;
+    if (enabled) return schedules.liftFeatureHold(tx, guild, now);
+    clearing.cancelAll(tx, guild, 'featureOff');
+    schedules.holdAll(tx, guild, 'featureOff');
   });
   const stopping = new AbortController();
   let wrong: string | null = null;
@@ -106,7 +121,17 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
-  registerCommands({ discord, access, clearing, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  /** Only while connected, as for old records: this computer's time may be wrong. */
+  function startDue(): void {
+    if (discord.status() !== 'ready') return;
+    try {
+      schedules.tick(discord.serverTime());
+    } catch (problem) {
+      log('warn', 'schedules.notStarted', { problem: problem instanceof Error ? problem.message : typeof problem });
+    }
+  }
+
+  registerCommands({ discord, access, clearing, schedules, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
   discord.on('ready', async ({ guildIds }) => {
     await servers.onReady(guildIds, discord.serverTime());
     forgetServers();
@@ -127,7 +152,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   });
 
   removeOldCopies();
-  const cleaning = [setInterval(removeOldCopies, day), setInterval(removeOld, day), setInterval(forgetServers, hour), setInterval(postLog, posting)];
+  const cleaning = [setInterval(removeOldCopies, day), setInterval(removeOld, day), setInterval(forgetServers, hour), setInterval(postLog, posting), setInterval(startDue, ticking)];
   const engine = clearing.run(stopping.signal);
   const bot = stoppable(served.value, async () => {
     for (const timer of cleaning) clearInterval(timer);

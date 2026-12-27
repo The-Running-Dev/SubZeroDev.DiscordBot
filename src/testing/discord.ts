@@ -293,7 +293,10 @@ export class FakeDiscord {
   command(user: Snowflake, name = 'clear', options: GivenOptions = {}): string {
     const typeOf = (name: string, value: GivenOptions[string]): number => (typeof value === 'boolean' ? 5 : typeof value === 'number' ? 4 : name === 'user' ? 6 : name === 'channel' ? 7 : 3);
     const given = Object.entries(options).map(([option, value]) => ({ name: option, type: typeOf(option, value), value }));
-    return this.#interact(user, { type: 2, data: { id: '1', name, type: 1, ...(given.length > 0 ? { options: given } : {}) } });
+    // "schedule add" is the subcommand `add` of `schedule`, whose options are then one level down.
+    const [command, sub] = name.split(' ');
+    const sent = sub === undefined ? given : [{ name: sub, type: 1, ...(given.length > 0 ? { options: given } : {}) }];
+    return this.#interact(user, { type: 2, data: { id: '1', name: command, type: 1, ...(sent.length > 0 ? { options: sent } : {}) } });
   }
   press(user: Snowflake, button: string, on: string): string {
     // An update edits the message the button is on, so both interactions share its replies.

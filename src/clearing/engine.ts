@@ -5,7 +5,7 @@ import { type DiscordError, type DiscordRequests, isPassing, type MessageView, t
 import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
 import { bulkAge, isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
 import { type ClearingParts, hasBegun, isLeft, type ProgressPlace } from './index.ts';
-import { clearEntry, createReporter, type Reporter, waitAfter } from './progress.ts';
+import { clearEntry, createReporter, ranForNothing, type Reporter, waitAfter } from './progress.ts';
 import { createRecreating } from './recreate.ts';
 
 const unknownChannel = 10003;
@@ -452,7 +452,7 @@ export function createEngine(parts: ClearingParts): Engine {
       for (const each of isLast ? targets : [target]) tx.clears.saveTarget(each);
       if (!isLast) return;
       tx.clears.setStatus(clear.id, clear.status, clear.finishedAt);
-      journal.add(tx, clear.guildId, clearEntry(clear, targets));
+      if (!(clear.source === 'schedule' && ranForNothing(targets))) journal.add(tx, clear.guildId, clearEntry(clear, targets));
     }, signal);
     if (!saved) return false;
     log('info', 'clear.ended', {

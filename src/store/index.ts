@@ -4,6 +4,7 @@ import { fail, type GuildId, type Millis, ok, type Result } from '../core/index.
 import { type ClearQueries, clearQueries } from './clears.ts';
 import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
 import { type LogQueries, logQueries } from './log.ts';
+import { type ScheduleQueries, scheduleQueries } from './schedules.ts';
 import { upgrades } from './schema.ts';
 import { type SessionQueries, sessionQueries } from './sessions.ts';
 import { type SettingQueries, settingQueries } from './settings.ts';
@@ -12,6 +13,7 @@ export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
 export type { LogRow } from './log.ts';
+export type { ScheduleRow, StoredRepeat } from './schedules.ts';
 export type { SessionRow } from './sessions.ts';
 export type { SettingRow } from './settings.ts';
 
@@ -36,6 +38,7 @@ export interface Tx {
   sessions: SessionQueries;
   settings: SettingQueries;
   log: LogQueries;
+  schedules: ScheduleQueries;
 }
 
 export interface Store {
@@ -125,6 +128,7 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
     sessions: sessionQueries(database),
     settings: settingQueries(database),
     log: logQueries(database),
+    schedules: scheduleQueries(database),
   };
   const transaction = <T>(work: () => T, begin = 'BEGIN IMMEDIATE'): T => {
     database.exec(begin);
@@ -139,7 +143,8 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
   };
   return ok({
     transaction: (work) => transaction(() => work(tx)),
-    read: (work) => transaction(() => work(tx), 'BEGIN'),
+    // Inside a change that is being made, it reads what that change has so far.
+    read: (work) => (database.isTransaction ? work(tx) : transaction(() => work(tx), 'BEGIN')),
     writable() {
       try {
         transaction(() => database.exec(`PRAGMA user_version = ${released.length}`));

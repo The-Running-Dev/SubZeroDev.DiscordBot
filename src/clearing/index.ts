@@ -89,6 +89,11 @@ export interface Clearing {
   start(actor: Actor, previewId: EntityId, confirmation: Confirmation, progress?: ProgressPlace): Promise<Result<ClearView, AccessError | ClearingError>>;
   /** A clear can be seen or cancelled by someone who could start it now, or who has Manage Server. For others it is `notFound`. */
   get(actor: Actor, id: EntityId): Promise<Result<ClearView, AccessError | ClearingError>>;
+  /**
+   * A schedule's clear, made as part of the same change to the database. It has no requester and no hour limit, and it asks nobody's rights.
+   * Channels that another clear holds, or that are gone, are left out. Null when none is left, the server has its ten unfinished clears, or clearing is off.
+   */
+  startScheduled(tx: Tx, guild: GuildId, schedule: EntityId, channels: ChannelId[], filter: ClearFilter): EntityId | null;
   /** At most one more delete request is sent. A view that is cancelled without `finishedAt` is still waiting for that one. */
   cancel(actor: Actor, id: EntityId): Promise<Result<ClearView, AccessError | ClearingError>>;
   /** Unfinished clears first, then the newest. A page can hold fewer than `limit`: what the person may not see is left out. */
@@ -143,6 +148,16 @@ export const isLeft = (target: TargetRow): boolean => target.state === 'pending'
 /** The old channel is being deleted or is gone, so it is too late to leave everything as it was. */
 export const hasBegun = (target: TargetRow): boolean => target.phase === 'deleteOld' || target.phase === 'finish';
 const isReplaced = (target: TargetRow): boolean => target.phase === 'finish';
+
+/** A channel of a clear, before anything has been done to it. */
+function targetOf(clear: ClearRow, position: number, channelId: ChannelId, channelName: string, kind: TargetRow['kind'], includeThreads: boolean): TargetRow {
+  return {
+    clearId: clear.id, position, channelId, channelName, kind, state: 'pending',
+    phase: clear.method === 'recreate' ? 'create' : clear.filter.lastN !== undefined ? 'floor' : includeThreads ? 'threads' : 'messages',
+    includeThreads, floorId: null, cursorId: null, threadId: null, threadReopened: false, deleted: 0, threadsDeleted: 0, threadsKept: 0, undeletable: 0,
+    countIsMinimum: false, failure: null, snapshot: null, temporaryTag: null, createAfter: null, replacementId: null,
+  };
+}
 
 export function viewOf(clear: ClearRow, targets: TargetRow[]): ClearView {
   const ended = clear.finishedAt !== null;
@@ -342,7 +357,7 @@ export function createClearing(parts: ClearingParts): Clearing {
       const clear: ClearRow = {
         id: newEntityId(now), guildId: actor.guildId, requestedBy: actor.userId, source: actor.via, method: made.preview.method,
         filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
-        finishedAt: null, progressChannelId, progressMessageId: null,
+        finishedAt: null, progressChannelId, progressMessageId: null, scheduleId: null,
       };
       // Nothing may wait between this and the saving, or a clear could slip past a switch-off that has just cancelled the others.
       if (switchedOff(actor.guildId)) return off;
@@ -360,11 +375,7 @@ export function createClearing(parts: ClearingParts): Clearing {
             continue;
           }
           const includeThreads = kind !== 'voice' && !threadsKept;
-          rows.push({
-            clearId: clear.id, position: rows.length, channelId: id, channelName: name, kind, state: 'pending',
-            phase: clear.method === 'recreate' ? 'create' : clear.filter.lastN !== undefined ? 'floor' : includeThreads ? 'threads' : 'messages', includeThreads, floorId: null, cursorId: null, threadId: null, threadReopened: false, deleted: 0, threadsDeleted: 0, threadsKept: 0, undeletable: 0, countIsMinimum: false, failure: null,
-            snapshot: null, temporaryTag: null, createAfter: null, replacementId: null,
-          });
+          rows.push(targetOf(clear, rows.length, id, name, kind, includeThreads));
         }
         if (rows.length === 0 && busy) return busy;
         // It is missing if the database could not be written when the bot joined.
@@ -378,6 +389,35 @@ export function createClearing(parts: ClearingParts): Clearing {
       log('info', 'clear.started', { clearId: clear.id, guildId: clear.guildId, channels: rows.length, dropped: checked.length - rows.length, confirmation });
       engine.add(clear.id, progress);
       return ok(viewOf(clear, rows));
+    },
+
+    startScheduled(tx, guild, schedule, channels, filter) {
+      if (switchedOff(guild) || fullServer(tx, guild)) return null;
+      const now = discord.serverTime();
+      const known = discord.guild(guild)?.channels;
+      const clear: ClearRow = {
+        id: newEntityId(now), guildId: guild, requestedBy: null, source: 'schedule', method: 'inPlace', filter, cutoffId: snowflakeAt(now), confirmation: null,
+        status: 'queued', createdAt: now, cancelRequestedAt: null, finishedAt: null, progressChannelId: null, progressMessageId: null, scheduleId: schedule,
+      };
+      const rows: TargetRow[] = [];
+      for (const id of channels) {
+        const channel = known?.get(id);
+        if (channel?.kind !== 'text' && channel?.kind !== 'announcement' && channel?.kind !== 'forum' && channel?.kind !== 'voice') continue;
+        if (tx.clears.holding(id) !== null) continue;
+        // Threads of a channel go only when everything goes. A forum's posts are what there is to clear.
+        const includeThreads = channel.kind === 'forum' || (channel.kind !== 'voice' && isWipe(filter));
+        rows.push(targetOf(clear, rows.length, id, channel.name, channel.kind, includeThreads));
+      }
+      if (rows.length === 0) return null;
+      tx.guilds.ensure(guild, now);
+      tx.clears.insert(clear, rows);
+      // The engine reads the clear from the database, so it hears of it once the change is saved.
+      queueMicrotask(() => {
+        if (store.read((after) => after.clears.get(clear.id)) === null) return;
+        log('info', 'clear.started', { clearId: clear.id, guildId: guild, channels: rows.length, dropped: channels.length - rows.length, confirmation: null });
+        engine.add(clear.id);
+      });
+      return clear.id;
     },
 
     async get(actor, id) {

@@ -4,6 +4,26 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S13: A new time zone takes effect after the next weekly run
+Context: A weekly schedule keeps the moment of its next run. Changing the server's time zone does not say anything about that moment, and neither the brief nor the design asks what happens to it.
+Chosen: The run already set happens at its old moment, and every later one is at the named time in the new zone.
+Rejected: **Recomputing all weekly schedules at the change** — it needs a new tie from the settings to the schedules for one run.
+
+### 2026-12-27 — S13: `/schedule` is one command with subcommands, and schedules are picked with buttons
+Context: Setting up, showing, pausing, resuming and removing need different options. The Discord module knew only commands without subcommands, and the slice does not list it among what it touches.
+Chosen: The Discord module learns subcommands, and gives one as "schedule add". Pause, resume and remove show the numbered list with one button for each schedule, so nobody types an ID.
+Rejected: **Five separate commands** — they crowd Discord's command list. **An option that takes the ID** — IDs are long and mean nothing to the person.
+
+### 2026-12-27 — S13: Turning clearing off already holds the schedules
+Context: S14 has the criterion that switching clearing off holds every schedule. From S13 on, a schedule exists, and one that stays due while clearing is off would be run at once when it is turned on again.
+Chosen: S13 holds and lifts them with the switch. Holding after the bot is removed, categories and changing a schedule stay in S14.
+Rejected: **Leaving it to S14** — between the two, the switch would not do what it says.
+
+### 2026-12-27 — S13: Reading inside a change is part of that change
+Context: Confirming a schedule and starting a due one ask whether clearing is on while they save. SQLite refuses a transaction inside a transaction.
+Chosen: `Store.read` called while a change is being made reads within that change.
+Rejected: **Asking before the change begins** — a switch could come between the question and the saving.
+
 ### 2026-12-27 — S11: The store has a second way in, for reading
 Context: The contract gives the store `transaction`, which takes the write lock at once. Settings are read by every `/clear` and every dashboard page, and the log poster looks every few seconds, also while nothing can be saved.
 Chosen: `Store.read` runs work in a transaction that takes no write lock. Settings are still read and `/clear` still answers when the database cannot be written.

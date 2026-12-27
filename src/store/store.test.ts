@@ -22,7 +22,7 @@ function openTemporary(t: TestContext): Store {
   return store;
 }
 const clear = (id: string): ClearRow => ({
-  id: id as EntityId, guildId: large, requestedBy: large, source: 'command', method: 'inPlace', filter: { keepPinned: false },
+  id: id as EntityId, guildId: large, requestedBy: large, source: 'command', method: 'inPlace', filter: { keepPinned: false }, scheduleId: null,
   cutoffId: large, confirmation: 'confirmed', status: 'queued', createdAt: at, cancelRequestedAt: null, finishedAt: null, progressChannelId: null, progressMessageId: null,
 });
 const target = (id: string): TargetRow => ({
@@ -56,7 +56,7 @@ test('a clear begun by the first version, which left threads alone, still does a
   });
   store.close();
   const old = new DatabaseSync(join(folder.path, 'bot.sqlite'));
-  old.exec('DROP TABLE log_entry; DROP TABLE feature_setting; DROP TABLE dashboard_session; ALTER TABLE clear_target DROP COLUMN thread_reopened; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
+  old.exec('DROP TABLE log_entry; DROP TABLE feature_setting; DROP TABLE dashboard_session; ALTER TABLE clear_target DROP COLUMN thread_reopened; DROP INDEX clear_by_schedule; ALTER TABLE clear DROP COLUMN schedule_id; DROP TABLE schedule_target; DROP TABLE schedule; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
   old.close();
   store = open(folder.path);
   folder.closeFirst(() => store.close());

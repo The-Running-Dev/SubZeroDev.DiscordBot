@@ -129,6 +129,9 @@ export function createReporter({ clear, targets, place, requests, pace, log, sig
   };
 }
 
+/** Nothing went and nothing was in the way. A schedule that finds its channels empty says nothing about it. */
+export const ranForNothing = (targets: TargetRow[]): boolean => targets.every((t) => t.state === 'done' && t.deleted === 0 && t.threadsDeleted === 0 && t.undeletable === 0);
+
 /** What the log keeps about a clear that has ended. The summary names no one and no channel. */
 export function clearEntry(clear: ClearRow, targets: TargetRow[]): { kind: 'clear'; summary: string; details: Record<string, string | number | null> } {
   const sum = (count: (target: TargetRow) => number): number => targets.reduce((total, target) => total + count(target), 0);

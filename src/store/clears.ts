@@ -44,6 +44,8 @@ export type TargetState = 'pending' | 'running' | 'done' | 'failed' | 'cancelled
 export interface ClearRow {
   id: EntityId; guildId: GuildId; requestedBy: UserId | null; source: 'command' | 'dashboard' | 'schedule';
   method: 'inPlace' | 'recreate'; filter: StoredFilter; cutoffId: Snowflake; confirmation: 'confirmed' | 'skipped' | null;
+  /** The schedule that started it, while that one is there. */
+  scheduleId: EntityId | null;
   status: ClearStatus; createdAt: Millis; cancelRequestedAt: Millis | null; finishedAt: Millis | null;
   /** The ordinary message that shows progress once the private reply cannot. */
   progressChannelId: ChannelId | null; progressMessageId: MessageId | null;
@@ -162,7 +164,7 @@ function write<T>(value: T, read: (text: string) => T): string {
 export function clearQueries(db: DatabaseSync): ClearQueries {
   const prune = db.prepare('DELETE FROM clear WHERE finished_at IS NOT NULL AND finished_at < ?');
   const insertClear = db.prepare(`INSERT INTO clear (id, guild_id, requested_by, source, method, filter, cutoff_id, confirmation, status, created_at, cancel_requested_at, finished_at,
-    progress_channel_id, progress_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    progress_channel_id, progress_message_id, schedule_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertTarget = db.prepare(`INSERT INTO clear_target (clear_id, position, channel_id, channel_name, kind, include_threads, state) VALUES (?, ?, ?, ?, ?, ?, 'pending')`);
   const selectClear = db.prepare('SELECT * FROM clear WHERE id = ?');
   const selectTargets = db.prepare('SELECT * FROM clear_target WHERE clear_id = ? ORDER BY position');
@@ -192,7 +194,7 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
     insert(clear, targets) {
       insertClear.run(clear.id, clear.guildId, clear.requestedBy, clear.source, clear.method, write(clear.filter, readFilter), clear.cutoffId,
         clear.confirmation, clear.status, clear.createdAt, clear.cancelRequestedAt, clear.finishedAt,
-        clear.progressChannelId, clear.progressMessageId);
+        clear.progressChannelId, clear.progressMessageId, clear.scheduleId);
       for (const t of targets) {
         insertTarget.run(t.clearId, t.position, t.channelId, t.channelName, t.kind, t.includeThreads ? 1 : 0);
         saveTarget(t);
@@ -208,6 +210,7 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
         createdAt: row.created_at as Millis, cancelRequestedAt: row.cancel_requested_at as Millis | null, finishedAt: row.finished_at as Millis | null,
         progressChannelId: row.progress_channel_id === null ? null : readId(row.progress_channel_id),
         progressMessageId: row.progress_message_id === null ? null : readId(row.progress_message_id),
+        scheduleId: row.schedule_id as EntityId | null,
       };
       const targets = selectTargets.all(id).map((t): TargetRow => ({
         clearId: id, position: t.position as number, channelId: readId(t.channel_id), channelName: t.channel_name as string, kind: t.kind as TargetRow['kind'],

@@ -4,7 +4,9 @@ import type { Actor, ChannelId, EntityId, Log, Millis } from '../core/index.ts';
 import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, isPassing, type OutgoingMessage } from '../discord/index.ts';
 import type { Settings, SettingsError } from '../settings/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
+import type { Schedules } from '../schedules/index.ts';
 import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated } from './recreate.ts';
+import { scheduleCommands, scheduleDefinition } from './schedule.ts';
 import { readTargets, targetOptions } from './targets.ts';
 
 const skipOption = 'skip-confirmation';
@@ -13,6 +15,7 @@ export const definitions: CommandDefinition[] = [
     name: 'clear', description: 'Delete all messages in one or more channels, or only some. Shows what will happen first.', neededPermissions: manageMessages,
     options: [...targetOptions, ...filterOptions, ...methodOptions, { name: skipOption, kind: 'switch', description: 'Start at once, without asking. Deleted messages cannot be brought back.' }],
   },
+  scheduleDefinition(manageServer),
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
   {
     name: 'feature', description: 'Turn a feature of the bot on or off in this server.', neededPermissions: manageServer,
@@ -216,9 +219,9 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; settings: Settings; publicUrl: string; log: Log; about: About }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; settings: Settings; publicUrl: string; log: Log; about: About }
 
-export function registerCommands({ discord, access, clearing, settings, publicUrl, log, about }: CommandsNeed): void {
+export function registerCommands({ discord, access, clearing, schedules, settings, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
@@ -382,6 +385,10 @@ export function registerCommands({ discord, access, clearing, settings, publicUr
     if (!shown.ok) log('warn', 'reply.notShown', { reason: shown.error.code });
   }
 
+  const schedule = scheduleCommands({
+    discord, access, schedules, show, unchecked, permissionList: list, timeZone: (guild) => settings.read(guild, 'general').config.timeZone,
+  });
+
   discord.on('interaction', async (interaction) => {
     const actor: Actor = { guildId: interaction.guildId, userId: interaction.userId, via: 'command' };
     const { what } = interaction;
@@ -393,6 +400,7 @@ export function registerCommands({ discord, access, clearing, settings, publicUr
     const clearId = after('clears:cancel:') as EntityId | null;
     const older = after('clears:after:');
     try {
+      if (await schedule(interaction, actor)) return;
       if (previewId !== undefined) await begin(interaction, actor, previewId as EntityId, Number(expected), 'confirmed');
       else if (clearId !== null) await cancel(interaction, actor, clearId);
       else if (older !== null) await clears(interaction, actor, older);
