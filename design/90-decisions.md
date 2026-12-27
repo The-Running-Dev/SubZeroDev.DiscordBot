@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S4: With `keep-pinned`, what is pinned is looked up again every five seconds
+Context: Invariant 5 says no pinned message is deleted. The bot sees what is pinned when it reads a page of up to 100 messages. Those over 14 days old go one at a time, so a page can take minutes, and a message on it may be pinned meanwhile.
+Chosen: A page older than five seconds is read again before the next single deletion. A message pinned in the last seconds before its deletion can still be lost.
+Rejected: **Reading each message right before deleting it** — it doubles the requests and still leaves a moment. **Only documenting it** — someone who pins a message to save it from a running clear would lose it.
+
 ### 2026-12-27 — S4: Only a thread that is archived and locked is opened to be cleared
 Context: The design asks whether messages in an archived or locked thread can be deleted without opening it. Discord's documentation says that messages in an archived thread can still be deleted, and that a locked one allows it only while it is active.
 Chosen: A thread that stays is opened only when it is both. The bot saves that before it opens the thread, and archives it again when it is done, cancelled or failed, and after a restart. If Discord refuses for a missing permission, invariant 54 stops all requests, so the thread stays open and the log says so. Any other thread that Discord reports as archived while its messages are being deleted is opened the same way.

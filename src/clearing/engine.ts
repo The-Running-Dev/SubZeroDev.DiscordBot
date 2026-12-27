@@ -15,10 +15,14 @@ const bulkAge = 14 * 24 * 3_600_000 - 3_600_000;
 
 /** Active threads are asked for again at the end, for those opened while the archived ones were being read. */
 const threadSets: ThreadSet[] = ['active', 'archivedPublic', 'archivedPrivate', 'active'];
+/** Announcement channels have no private threads. */
+const setsIn = (kind: TargetRow['kind']): ThreadSet[] => threadSets.filter((set) => kind !== 'announcement' || set !== 'archivedPrivate');
 
 type ClearCapability = Extract<Capability, 'clearInPlace' | 'deleteThreads'>;
 type Step = { kind: 'next' } | { kind: 'later'; mayHaveHappened: boolean } | { kind: 'failed'; failure: StoredFailure } | { kind: 'stopped' };
 const next: Step = { kind: 'next' };
+/** The page is too old to go by; what is left of it is read again. */
+const readAgain = 'readAgain';
 
 interface Work {
   clear: ClearRow; target: TargetRow; requests: DiscordRequests; reason: string; halt: AbortSignal;
@@ -78,9 +82,11 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return checked.error.code === 'botMissing' ? { kind: 'failed', failure: { code: 'forbidden', capability } } : { kind: 'later', mayHaveHappened: false };
   }
 
-  async function deleteSingly({ target, requests, reason, halt, refused, saved }: Work, place: ChannelId, ids: MessageId[]): Promise<Step> {
-    for (const id of ids) {
+  /** `outdated` is asked only after at least one message was dealt with, so reading again always gets further. */
+  async function deleteSingly({ target, requests, reason, halt, refused, saved }: Work, place: ChannelId, ids: MessageId[], outdated: () => boolean): Promise<Step | typeof readAgain> {
+    for (const [index, id] of ids.entries()) {
       if (halt.aborted) return { kind: 'stopped' };
+      if (index > 0 && outdated()) return readAgain;
       const done = await requests.deleteMessage(place, id, reason, halt);
       const problem = done.ok ? null : placeProblem(done.error);
       if (problem) return problem;
@@ -94,7 +100,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return next;
   }
 
-  async function deletePage(work: Work, place: ChannelId, page: MessageView[]): Promise<Step> {
+  async function deletePage(work: Work, place: ChannelId, page: MessageView[], readAt: number): Promise<Step | typeof readAgain> {
     const { clear, target, requests, reason, halt, refused, saved } = work;
     // The first line of a thread belongs to the thread, and what is pinned stays when asked: neither counts as a failure.
     const meant = page.filter((m) => !m.starter && !(clear.filter.keepPinned && m.pinned));
@@ -116,18 +122,21 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         // Refused as a batch, over age or anything else: each message still gets its own try.
       }
     }
-    return deleteSingly(work, place, singly);
+    // Old messages go slowly, and one further down the page may be pinned meanwhile.
+    return deleteSingly(work, place, singly, () => clear.filter.keepPinned && performance.now() - readAt >= pace.pinsTrusted);
   }
 
   /** Works back from the cutoff, one page at a time, until nothing older is left. `place` is the channel or a thread in it. */
   async function clearPage(work: Work, place: ChannelId): Promise<Step | 'done'> {
     const { clear, target, requests, refused, saved } = work;
+    const readAt = performance.now();
     const page = await requests.listMessages(place, target.cursorId ?? clear.cutoffId, pageSize);
     if (!page.ok) return problemOf(page.error);
     const oldest = page.value.at(-1);
     // Without Read Message History, Discord shows an empty channel instead of an error.
     if (oldest === undefined) return accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId)) ?? 'done';
-    const result = await deletePage(work, place, page.value);
+    const result = await deletePage(work, place, page.value, readAt);
+    if (result === readAgain) return next;
     if (result.kind !== 'next') return result;
     target.cursorId = oldest.id;
     target.undeletable += refused.size;
@@ -144,7 +153,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
 
     async function list(): Promise<Step | ChannelId[]> {
       const found = new Set<ChannelId>();
-      for (const set of threadSets) {
+      for (const set of setsIn(target.kind)) {
         for (let before: string | null = null; ;) {
           if (halt.aborted) return { kind: 'stopped' };
           const page: Awaited<ReturnType<DiscordRequests['listThreads']>> = await requests.listThreads(target.channelId, set, before);
@@ -297,12 +306,27 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return true;
   }
 
-  /** Archives a thread again that the clear opened and could not finish. After a "forbidden" it stays open, because no more is asked of Discord then. */
-  async function closeThread({ clear, target, requests, reason }: Work, forbidden: boolean): Promise<void> {
-    if (target.threadId === null || !target.threadReopened) return;
-    const closed = forbidden ? null : await requests.setThreadArchived(target.threadId, true, reason);
-    if (closed?.ok) target.threadReopened = false;
-    else log('warn', 'clear.threadLeftOpen', { clearId: clear.id, threadId: target.threadId, code: closed?.error.code ?? 'forbidden' });
+  /**
+   * Archives a thread again that the clear opened and could not finish, however long Discord is out of reach.
+   * After a "forbidden" it stays open, because no more is asked of Discord then.
+   * Answers false when the program is stopping first: the clear must stay unfinished, so that the next start does this.
+   */
+  async function closeThread({ clear, target, requests, reason }: Work, forbidden: boolean, signal: AbortSignal): Promise<boolean> {
+    if (target.threadId === null || !target.threadReopened) return true;
+    let code: DiscordError['code'] = 'forbidden';
+    for (let failures = 1; !forbidden && !signal.aborted; failures += 1) {
+      const closed = await requests.setThreadArchived(target.threadId, true, reason);
+      if (closed.ok) {
+        target.threadReopened = false;
+        return true;
+      }
+      code = closed.error.code;
+      if (placeProblem(closed.error)?.kind !== 'later') break;
+      await waitAfter(failures, pace, signal);
+    }
+    if (signal.aborted) return false;
+    log('warn', 'clear.threadLeftOpen', { clearId: clear.id, threadId: target.threadId, code });
+    return true;
   }
 
   async function load(id: EntityId, signal: AbortSignal): Promise<{ clear: ClearRow; target: TargetRow } | null> {
@@ -348,16 +372,15 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         tx.clears.setStatus(id, clear.status, null);
       }, halt);
       const result = await clearChannel(work);
-      if (!signal.aborted) await closeThread(work, typeof result === 'object' && result.code === 'forbidden');
-      if (result === 'stopped' && signal.aborted) ended = false;
+      const closed = await closeThread(work, typeof result === 'object' && result.code === 'forbidden', signal);
+      if (!closed || (result === 'stopped' && signal.aborted)) ended = false;
       else if (result === 'stopped') ended = await end(clear, target, 'cancelled', null, signal);
       else if (result === 'done') ended = await end(clear, target, 'done', null, signal);
       else ended = await end(clear, target, 'failed', result, signal);
     } catch (problem) {
       log('error', 'clear.broke', { clearId: id, problem: describe(problem) });
       target.countIsMinimum = true;
-      if (!signal.aborted) await closeThread(work, false);
-      ended = await end(clear, target, 'failed', null, signal);
+      ended = (await closeThread(work, false, signal)) && (await end(clear, target, 'failed', null, signal));
     }
     job.ended.resolve();
     await (ended ? reporter.finish() : reporter.settled());

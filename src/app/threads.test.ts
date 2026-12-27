@@ -28,6 +28,34 @@ test('S4.1: a full clear deletes active, archived and private archived threads',
   assert.ok(!logged.join().includes('Secret Thread'));
 });
 
+test('S4.1: a thread that is opened while the threads are being listed is deleted too', async (t) => {
+  const { discord, clear } = await begin(t, quick);
+  const thread = discord.thread({ daysOld: 20, replies: 2, archived: true });
+  discord.intercept = (r) => {
+    if (r.path.includes('/archived/public')) thread.archived = false;
+    return null;
+  };
+  await clear();
+  assert.deepEqual(discord.threads, []);
+});
+
+test('S4.2: a thread started after Confirm from an older message stays', async (t) => {
+  const { discord, clear } = await begin(t, quick);
+  const [first] = discord.post(3, { daysOld: 1 });
+  let made: FakeThread | undefined;
+  discord.intercept = (r) => {
+    if (!made && r.path.includes('/threads/')) {
+      made = discord.thread({ from: first });
+      // Nothing about its messages gives away that it is new.
+      made.newest = null;
+    }
+    return null;
+  };
+  await clear();
+  assert.ok(made);
+  assert.deepEqual(discord.threads, [made]);
+});
+
 test('S4.2: a thread with a newer reply stays with only that reply, and counts as kept', async (t) => {
   const { discord, ask, report } = await begin(t, quick);
   const [first] = discord.post(3, { daysOld: 1 });
@@ -83,6 +111,20 @@ test('S4.3: with keep-pinned, pinned messages stay, and a thread with a pin stay
   assert.deepEqual(ids(held), pin);
 });
 
+test('S4.3: a message that is pinned while older ones are being deleted stays', async (t) => {
+  const { discord, ask, report } = await begin(t, { ...quick, pinsTrusted: 0 });
+  discord.post(5, { daysOld: 20 });
+  const [oldest] = discord.messages;
+  assert.ok(oldest);
+  discord.intercept = (r) => {
+    if (r.method === 'DELETE') oldest.pinned = true;
+    return null;
+  };
+  const { token, confirm } = await ask(discord.moderator, 'clear', keep);
+  assert.match(await report(discord.press(discord.moderator, confirm, token)), /^Deleted 4 messages /);
+  assert.deepEqual(discord.messages, [oldest]);
+});
+
 test('S4.3: without keep-pinned, pinned messages and threads with a pin are deleted', async (t) => {
   const { discord, clear } = await begin(t, quick);
   discord.post(2, { pinned: true });
@@ -134,6 +176,67 @@ test('S4.4: a locked thread is archived again when the clear is cancelled inside
   assert.match(await report(running), /Cancelled before the end\./);
   assert.ok(thread.archived);
   assert.ok(thread.messages.length > 1);
+});
+
+test('S4.4: a cancelled clear archives its locked thread again once Discord answers', async (t) => {
+  const { discord, ask, report } = await begin(t, quick);
+  const thread = discord.thread({ daysOld: 20, replies: 60, archived: true, locked: true });
+  discord.post(1, { daysOld: 20, pinned: true, to: thread });
+  let refusals = 0;
+  discord.intercept = (r) => {
+    if (r.method !== 'PATCH' || !(r.body as { archived?: boolean }).archived || refusals === 4) return null;
+    refusals += 1;
+    return { status: 500, body: {} };
+  };
+  const { token, confirm } = await ask(discord.moderator, 'clear', keep);
+  const running = discord.press(discord.moderator, confirm, token);
+  await until('some deletions', () => discord.deletes().length > 3);
+  const listed = await ask(discord.moderator, 'clears');
+  discord.press(discord.moderator, listed.reply.buttons.find((b) => b.label === 'Cancel 1')?.id ?? '', listed.token);
+  assert.match(await report(running), /Cancelled before the end\./);
+  // More than the three tries that every request gets.
+  assert.equal(refusals, 4);
+  assert.ok(thread.archived);
+});
+
+test('S4.4: stopped before a failed clear could archive its locked thread again, the bot does so after the next start', async (t) => {
+  const { discord, ask, stop, start } = await begin(t, quick);
+  const thread = discord.thread({ daysOld: 20, replies: 5, archived: true, locked: true });
+  const pin = discord.post(1, { daysOld: 20, pinned: true, to: thread });
+  let refusals = 0;
+  discord.intercept = (r) => {
+    if (r.method === 'GET' && r.path.startsWith(`/channels/${thread.id}/messages?`)) return { status: 400, body: { code: 50024, message: 'refused' } };
+    if (r.method !== 'PATCH' || !(r.body as { archived?: boolean }).archived) return null;
+    refusals += 1;
+    return { status: 500, body: {} };
+  };
+  const { token, confirm } = await ask(discord.moderator, 'clear', keep);
+  discord.press(discord.moderator, confirm, token);
+  await until('a refusal', () => refusals > 0);
+  await stop();
+  assert.equal(thread.archived, false);
+  discord.intercept = () => null;
+  await start();
+  await until('the thread to be archived', () => thread.archived);
+  assert.deepEqual(ids(thread), pin);
+});
+
+test('S4.4: a locked thread that Discord archives during the clear is opened, finished and archived again', async (t) => {
+  const { discord, ask, report } = await begin(t, quick);
+  const thread = discord.thread({ daysOld: 20, replies: 5, locked: true });
+  const pin = discord.post(1, { daysOld: 20, pinned: true, to: thread });
+  let archived = false;
+  discord.intercept = (r) => {
+    if (r.method === 'DELETE' && !archived) {
+      archived = true;
+      thread.archived = true;
+    }
+    return null;
+  };
+  const { token, confirm } = await ask(discord.moderator, 'clear', keep);
+  assert.match(await report(discord.press(discord.moderator, confirm, token)), /^Deleted 5 messages /);
+  assert.deepEqual(ids(thread), pin);
+  assert.ok(thread.archived);
 });
 
 test('S4.4: nothing more is asked of Discord once it refuses inside a locked thread', async (t) => {
@@ -188,6 +291,8 @@ for (const [type, name] of [[5, 'an announcement channel'], [2, 'the chat of a v
     discord.post(120);
     discord.post(3, { daysOld: 20 });
     if (type === 5) discord.thread({ daysOld: 1, replies: 1 });
+    // Announcement channels have no private threads, so what Discord answers here is not to be relied on.
+    discord.intercept = (r) => (r.path.includes('/archived/private') ? { status: 400, body: { code: 50024, message: 'refused' } } : null);
     const { reply, token, confirm } = await ask();
     assert.equal(reply.text.includes('hreads'), type === 5);
     const said = await report(discord.press(discord.moderator, confirm, token));

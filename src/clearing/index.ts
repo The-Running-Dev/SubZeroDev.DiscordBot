@@ -63,10 +63,12 @@ export interface Pace {
   longestRetry: number;
   privateProgress: number;
   publicProgress: number;
+  /** How long a page is trusted to show what is pinned. */
+  pinsTrusted: number;
   /** How long `cancel` waits for the request on its way. */
   cancelling: number;
 }
-export const usualPace: Pace = { saving: 60_000, firstRetry: 1_000, longestRetry: 60_000, privateProgress: 5_000, publicProgress: 30_000, cancelling: 5_000 };
+export const usualPace: Pace = { saving: 60_000, firstRetry: 1_000, longestRetry: 60_000, privateProgress: 5_000, publicProgress: 30_000, pinsTrusted: 5_000, cancelling: 5_000 };
 
 const previewLifetime = 15 * 60_000;
 
