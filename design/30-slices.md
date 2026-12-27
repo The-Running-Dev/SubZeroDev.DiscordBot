@@ -123,7 +123,7 @@ Acceptance:
 Out of scope: clearing a whole server with one choice
 
 ## S8 — Recreate a channel for a near-instant wipe
-Status: todo
+Status: done
 Delivers: Someone who may manage channels can replace a channel with an empty copy, after clear warnings, and a failure never loses the channel.
 Touches: store, discord, access, clearing, commands
 Depends on: S7

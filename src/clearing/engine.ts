@@ -3,37 +3,36 @@ import type { AccessError, Capability } from '../access/index.ts';
 import { type Actor, type ChannelId, compareSnowflakes, type EntityId, type GuildId, type MessageId, type Result, timeOf } from '../core/index.ts';
 import type { DiscordError, DiscordRequests, MessageView, ThreadSet, ThreadView } from '../discord/index.ts';
 import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
-import { isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
-import { type ClearingParts, isLeft, type ProgressPlace } from './index.ts';
+import { bulkAge, isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
+import { type ClearingParts, hasBegun, isLeft, type ProgressPlace } from './index.ts';
 import { createReporter, type Reporter, waitAfter } from './progress.ts';
+import { createRecreating } from './recreate.ts';
 
 const unknownChannel = 10003;
 const unknownMessage = 10008;
 const archivedThread = 50083;
-/** Discord refuses to delete older messages in bulk after 14 days; the hour covers clocks and waiting. */
-const bulkAge = 14 * 24 * 3_600_000 - 3_600_000;
 
 /** Active threads are asked for again at the end, for those opened while the archived ones were being read. */
 const threadSets: ThreadSet[] = ['active', 'archivedPublic', 'archivedPrivate', 'active'];
 /** Announcement channels and forums have no private threads. */
 const setsIn = (kind: TargetRow['kind']): ThreadSet[] => threadSets.filter((set) => (kind !== 'announcement' && kind !== 'forum') || set !== 'archivedPrivate');
 
-type ClearCapability = Extract<Capability, 'clearInPlace' | 'deleteThreads'>;
+type ClearCapability = Exclude<Capability, 'manageSettings'>;
 type Step = { kind: 'next' } | { kind: 'later'; mayHaveHappened: boolean } | { kind: 'failed'; failure: StoredFailure } | { kind: 'stopped' };
 const next: Step = { kind: 'next' };
 /** The page is too old to go by; what is left of it is read again. */
 const readAgain = 'readAgain';
 
-interface Work {
+export interface Work {
   clear: ClearRow; target: TargetRow; requests: DiscordRequests; reason: string; halt: AbortSignal;
   /** Messages on the current page that cannot be deleted. Kept while a page is read again, so none is counted twice. */
   refused: Set<MessageId>;
-  /** Answers false when the clear was told to stop before its count could be saved. */
-  saved(): Promise<boolean>;
+  /** Answers false when the clear was told to stop, or `until` aborted, before its row could be saved. */
+  saved(until?: AbortSignal): Promise<boolean>;
 }
 /** Where messages are being cleared, and which. */
 interface Room { place: ChannelId; filter: StoredFilter; floorId: MessageId | null }
-interface Ending { state: 'done' | 'failed' | 'cancelled'; failure: StoredFailure | null }
+export interface Ending { state: 'done' | 'failed' | 'cancelled'; failure: StoredFailure | null }
 interface Job { place: ProgressPlace | undefined; cancel: AbortController; ended: PromiseWithResolvers<void> }
 
 export interface Engine {
@@ -85,7 +84,8 @@ function createPlaces(most: number) {
 
 const describe = (problem: unknown): string => (problem instanceof Error ? (problem.stack ?? problem.message) : typeof problem);
 
-export function createEngine({ discord, access, store, log, pace }: ClearingParts): Engine {
+export function createEngine(parts: ClearingParts): Engine {
+  const { discord, access, store, log, pace } = parts;
   const jobs = new Map<EntityId, Job>();
   const places = createPlaces(mostWorking);
   let launch: ((id: EntityId, job: Job) => void) | null = null;
@@ -404,15 +404,17 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
   /** What comes first differs: the floor for "the newest N", the threads for a wipe. The messages of the channel itself come last. */
   async function clearChannel(work: Work): Promise<StoredFailure | 'done' | 'stopped'> {
     const { clear, target, halt, refused, saved } = work;
-    const steps = {
+    const steps: Partial<Record<TargetRow['phase'], () => Promise<Step | 'done'>>> = {
       floor: target.kind === 'forum' ? postFloorSteps(work) : floorSteps(work),
       threads: threadSteps(work),
       messages: () => clearPage(work, { place: target.channelId, filter: clear.filter, floorId: target.floorId }),
     };
     let failures = 0;
     while (!halt.aborted) {
+      const step = steps[target.phase];
+      if (!step) throw new Error('this phase is only for a channel that is replaced');
       const possible = accessProblem(access.checkBot(clear.guildId, 'clearInPlace', target.channelId));
-      const result = possible ?? await steps[target.phase]();
+      const result = possible ?? await step();
       if (result === 'done') return 'done';
       if (result.kind === 'later') {
         target.countIsMinimum ||= result.mayHaveHappened;
@@ -434,6 +436,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
   async function end({ clear, target }: Work, targets: TargetRow[], { state, failure }: Ending, signal: AbortSignal): Promise<boolean> {
     target.state = state;
     target.failure = failure;
+    target.snapshot = null;
     const isLast = !targets.some(isLeft);
     if (isLast) {
       clear.status = targets.some((t) => t.state === 'cancelled' && t.failure === null) ? 'cancelled' : 'finished';
@@ -447,7 +450,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     if (!saved) return false;
     log('info', 'clear.ended', {
       clearId: clear.id, guildId: clear.guildId, channelId: target.channelId, state, deleted: target.deleted, undeletable: target.undeletable,
-      threadsDeleted: target.threadsDeleted, threadsKept: target.threadsKept, failure: failure?.code ?? null,
+      threadsDeleted: target.threadsDeleted, threadsKept: target.threadsKept, replacementId: target.replacementId, failure: failure?.code ?? null,
     });
     return true;
   }
@@ -475,20 +478,23 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return true;
   }
 
-  /** What keeps a channel whose turn has come from being started, or null. While Discord cannot be asked, waits and asks again. */
-  async function problemBefore({ clear, target, halt }: Work, late: AbortSignal): Promise<Ending | 'stopped' | null> {
+  /**
+   * What keeps a channel whose turn has come from being started, or null. While Discord cannot be asked, waits and asks again.
+   * `late` is null when the hour no longer counts.
+   */
+  async function problemBefore({ clear, target, halt }: Work, late: AbortSignal | null): Promise<Ending | 'stopped' | null> {
     if (halt.aborted) return 'stopped';
     // A clear by schedule has nobody whose rights could change, and no hour.
     if (clear.requestedBy === null || clear.source === 'schedule') return null;
     const actor: Actor = { guildId: clear.guildId, userId: clear.requestedBy, via: clear.source };
     const over = (): Ending | 'stopped' | null => {
       if (halt.aborted) return 'stopped';
-      return late.aborted || discord.serverTime() - clear.createdAt >= pace.starting ? { state: 'cancelled', failure: { code: 'expired' } } : null;
+      return late !== null && (late.aborted || discord.serverTime() - clear.createdAt >= pace.starting) ? { state: 'cancelled', failure: { code: 'expired' } } : null;
     };
     for (let failures = 1; ; failures += 1) {
       const before = over();
       if (before) return before;
-      const caps: ClearCapability[] = target.includeThreads ? ['clearInPlace', 'deleteThreads'] : ['clearInPlace'];
+      const caps: ClearCapability[] = clear.method === 'recreate' ? ['recreateChannel'] : target.includeThreads ? ['clearInPlace', 'deleteThreads'] : ['clearInPlace'];
       const checked = await Promise.all(caps.map((cap) => access.check(actor, cap, target.channelId)));
       const after = over();
       if (after) return after;
@@ -499,9 +505,11 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         const isGone = discord.guild(clear.guildId)?.channels.has(target.channelId) === false;
         return isGone ? { state: 'failed', failure: { code: 'rejected', discordCode: unknownChannel } } : { state: 'cancelled', failure: { code: 'requesterNotAllowed' } };
       }
-      await waitAfter(failures, pace, AbortSignal.any([halt, late]));
+      await waitAfter(failures, pace, late ? AbortSignal.any([halt, late]) : halt);
     }
   }
+
+  const recreate = createRecreating(parts, access, { save, saveNow, problemBefore });
 
   /**
    * Marks a channel whose turn has come as started, or answers what keeps it from that. While nothing can be saved, waits and
@@ -527,17 +535,23 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
 
   /** Takes one channel from waiting for its turn to its end. Answers false when the next start has to take it up again. */
   async function clearTarget(work: Work, targets: TargetRow[], late: AbortSignal, signal: AbortSignal): Promise<boolean> {
-    const { clear, target, halt } = work;
-    // Taken up again after a stop, which may have fallen between a deletion and its count.
+    const { clear, target } = work;
+    const recreating = clear.method === 'recreate';
+    // Once the old channel is being deleted, only the end of the program holds the rest up.
+    const halt = hasBegun(target) ? signal : work.halt;
     const resumed = target.state === 'running';
     if (resumed) {
-      target.countIsMinimum = true;
+      // The stop may have fallen between a deletion and its count.
+      target.countIsMinimum = !recreating;
       log('info', 'clear.resumed', { clearId: clear.id, channelId: target.channelId, deleted: target.deleted });
     }
     const hasPlace = await places.take(clear.guildId, resumed, resumed ? halt : AbortSignal.any([halt, late]));
     try {
-      let ending = halt.aborted ? 'stopped' as const : resumed ? null : await begin(work, late);
-      if (ending === null) {
+      // A channel that was being replaced may have a new one already, which must not stay behind after a cancel.
+      let ending = resumed && recreating ? null : halt.aborted ? 'stopped' as const : resumed ? null : await begin(work, late);
+      if (ending === null && recreating) {
+        ending = await recreate(work, late, signal);
+      } else if (ending === null) {
         const result = await clearChannel(work);
         ending = result === 'stopped' ? result : result === 'done' ? { state: 'done', failure: null } : { state: 'failed', failure: result };
       }
@@ -546,7 +560,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       return await end(work, targets, ending === 'stopped' ? { state: 'cancelled', failure: null } : ending, signal);
     } catch (problem) {
       log('error', 'clear.broke', { clearId: clear.id, channelId: target.channelId, problem: describe(problem) });
-      target.countIsMinimum = true;
+      target.countIsMinimum = !recreating;
       return (await closeThread(work, false, signal)) && (await end(work, targets, { state: 'failed', failure: null }, signal));
     } finally {
       if (hasPlace) places.leave(clear.guildId);
@@ -580,8 +594,8 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     const left = targets.filter(isLeft).sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running'));
     const ended = await Promise.all(left.map((target) => clearTarget({
       clear, target, halt, requests, reason, refused: new Set(),
-      async saved() {
-        const done = await save((tx) => tx.clears.saveTarget(target), halt);
+      async saved(until = halt) {
+        const done = await save((tx) => tx.clears.saveTarget(target), until);
         if (done) reporter.update();
         return done !== null;
       },

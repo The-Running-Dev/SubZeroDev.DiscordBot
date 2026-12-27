@@ -3,6 +3,8 @@ import type { ChannelId, GuildId, MessageId, Millis, RoleId, Snowflake, UserId }
 export type ClearableKind = 'text' | 'announcement' | 'forum' | 'voice';
 export interface OverwriteView { id: Snowflake; subject: 'role' | 'member'; allow: bigint; deny: bigint }
 export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind | 'category' | 'other'; parentId: ChannelId | null; position: number; overwrites: OverwriteView[] }
+/** What a new channel needs to be like this one. `properties` are Discord's own fields for this kind of channel, such as the topic and the slow mode. */
+export interface ChannelSnapshot { name: string; kind: ClearableKind; parentId: ChannelId | null; position: number; overwrites: OverwriteView[]; properties: Record<string, unknown> }
 export interface RoleView { id: RoleId; name: string; position: number; permissions: bigint; managed: boolean }
 export interface MemberView { userId: UserId; roleIds: RoleId[]; timedOutUntil: Millis | null }
 /** `starter` is the line at the top of a thread that shows the message it began with. */
@@ -23,6 +25,10 @@ export interface ThreadView {
 export interface GuildView {
   id: GuildId; ownerId: UserId; available: boolean;
   channels: ReadonlyMap<ChannelId, ChannelView>; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView;
+  /** Where people who fall silent in a voice channel are moved, and where Discord posts its own messages. */
+  afkChannelId: ChannelId | null; systemChannelId: ChannelId | null;
+  /** Only a Community server has these, and it cannot do without them. */
+  rulesChannelId: ChannelId | null; updatesChannelId: ChannelId | null;
 }
 
 /** One channel and what decides the bot's rights there, as Discord has it now. */

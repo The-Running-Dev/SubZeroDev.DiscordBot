@@ -4,7 +4,7 @@ import { type WebSocket, WebSocketServer } from 'ws';
 import { type Millis, type Snowflake, snowflakeAt } from '../core/index.ts';
 
 const day = 24 * 3_600_000;
-const bits = { view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n };
+const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
 export interface Seen { method: string; path: string; body: unknown; at: number; file: { name: string; text: string } | null }
@@ -15,7 +15,11 @@ interface FakeAuthor { id: Snowflake; bot?: true; webhook?: true }
 interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor }
 interface FakeOverwrite { id: Snowflake; type: 0 | 1; allow: string; deny: string }
 /** `type` is Discord's number: 0 text, 2 voice, 4 category, 5 announcement, 13 stage, 15 forum. */
-export interface FakeChannel { id: Snowflake; name: string; type: number; parentId: Snowflake | null; position: number; overwrites: FakeOverwrite[]; messages: FakeMessage[] }
+export interface FakeChannel { id: Snowflake; name: string; type: number; parentId: Snowflake | null; position: number;
+  overwrites: FakeOverwrite[]; messages: FakeMessage[];
+  /** What else Discord keeps, under the names it uses: `topic`, `rate_limit_per_user` and so on. */
+  properties: Record<string, unknown>;
+}
 export type GivenOptions = Record<string, boolean | number | string>;
 export interface FakeThread {
   id: Snowflake; parentId: Snowflake; private: boolean; locked: boolean; archived: boolean; createdAt: number; archivedAt: number;
@@ -34,6 +38,12 @@ export class FakeDiscord {
   readonly office = { id: '250' as Snowflake, messages: [] as FakeMessage[] };
   /** Those added by `addChannel`. */
   others: FakeChannel[] = [];
+  /** The server's special channels, and whether it is a Community server. */
+  readonly server = {
+    features: [] as string[], afk_channel_id: null as Snowflake | null, system_channel_id: null as Snowflake | null,
+    rules_channel_id: null as Snowflake | null, public_updates_channel_id: null as Snowflake | null,
+  };
+  onboarding = { enabled: false, default_channel_ids: [] as Snowflake[], prompts: [] as { options: { channel_ids: Snowflake[] }[] }[] };
   readonly botId = '300' as Snowflake;
   readonly moderator = '400' as Snowflake;
   readonly member = '500' as Snowflake;
@@ -200,15 +210,22 @@ export class FakeDiscord {
   }
 
   /** The bot hears of it at once when it is connected. */
-  addChannel(name: string, { type = 0, parentId = null, position = this.others.length + 2, overwrites = [] }: Partial<FakeChannel> = {}): FakeChannel {
-    const made: FakeChannel = { id: this.#id(this.now()), name, type, parentId, position, overwrites, messages: [] };
+  addChannel(name: string, { type = 0, parentId = null, position = this.others.length + 2, overwrites = [], properties = {} }: Partial<FakeChannel> = {}): FakeChannel {
+    const made: FakeChannel = { id: this.#id(this.now()), name, type, parentId, position, overwrites, properties, messages: [] };
     this.others.push(made);
     this.dispatch('CHANNEL_CREATE', this.otherChannel(made));
     return made;
   }
 
-  otherChannel({ messages: _, parentId, overwrites, ...made }: FakeChannel): object {
-    return { ...made, guild_id: this.guildId, parent_id: parentId, permission_overwrites: overwrites };
+  /** As when a person does it. */
+  removeChannel(gone: FakeChannel): void {
+    this.others = this.others.filter((one) => one !== gone);
+    this.threads = this.threads.filter((one) => one.parentId !== gone.id);
+    this.dispatch('CHANNEL_DELETE', this.otherChannel(gone));
+  }
+
+  otherChannel({ messages: _, parentId, overwrites, properties, ...made }: FakeChannel): object {
+    return { ...properties, ...made, guild_id: this.guildId, parent_id: parentId, permission_overwrites: overwrites };
   }
 
   #typeOf(id: Snowflake): number | undefined {
@@ -270,7 +287,7 @@ export class FakeDiscord {
 
   #guild(): object {
     return {
-      id: this.guildId, name: 'Server', owner_id: '700', member_count: 3,
+      id: this.guildId, name: 'Server', owner_id: '700', member_count: 3, ...this.server,
       roles: this.#roles(),
       channels: [this.channel(), this.#officeItself(), ...this.others.map((one) => this.otherChannel(one))], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
@@ -351,6 +368,10 @@ export class FakeDiscord {
     }
     if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles() };
     if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived).map((one) => this.#thread(one)), members: [] } };
+    if (kind === 'guilds' && what === 'onboarding') return { status: 200, body: { guild_id: id, mode: 0, ...this.onboarding } };
+    if (kind === 'guilds' && what === 'channels') {
+      return method === 'POST' ? this.#create(body) : { status: 200, body: [this.channel(), this.#officeItself(), ...this.others.map((one) => this.otherChannel(one))] };
+    }
     const thread = kind === 'channels' ? this.threads.find((one) => one.id === id) : undefined;
     // A thread has the ID of the message it was started from, never that of its channel.
     const inOffice = id === this.office.id;
@@ -358,7 +379,8 @@ export class FakeDiscord {
     const place = thread ?? other ?? (inOffice ? this.office : this);
     if (kind === 'channels' && place === this && id !== this.channelId) return this.#refuse(404, 10003);
     if (thread && what === undefined) return this.#threadItself(method, thread, body);
-    if (kind === 'channels' && what === undefined) return { status: 200, body: other ? this.otherChannel(other) : inOffice ? this.#officeItself() : this.channel() };
+    if (other && what === undefined) return this.#channelItself(method, other, body);
+    if (kind === 'channels' && what === undefined) return { status: 200, body: inOffice ? this.#officeItself() : this.channel() };
     if (!thread && [4, 15].includes(this.#typeOf(id as Snowflake) ?? 0) && what === 'messages') return this.#refuse(400, 50024);
     if (kind === 'channels' && what === 'threads') return this.#archivedThreads(id as Snowflake, parts.at(-1) === 'private', url.searchParams);
     // Discord lets messages in an archived thread be deleted, unless it is locked too.
@@ -398,6 +420,24 @@ export class FakeDiscord {
       return { status: 204 };
     }
     return this.#refuse(404, 0);
+  }
+
+  #create(body: unknown): Answer {
+    if (!this.#botMay(bits.channels)) return this.#refuse(403, 50013);
+    const { name, type, parent_id: parentId, position, permission_overwrites: overwrites, ...properties } = body as {
+      name: string; type: number; parent_id: Snowflake | null; position: number; permission_overwrites: FakeOverwrite[]; [property: string]: unknown;
+    };
+    return { status: 201, body: this.otherChannel(this.addChannel(name, { type, parentId, position, overwrites, properties })) };
+  }
+
+  #channelItself(method: string, one: FakeChannel, body: unknown): Answer {
+    if (method !== 'GET' && !this.#botMay(bits.channels)) return this.#refuse(403, 50013);
+    if (method === 'DELETE') this.removeChannel(one);
+    if (method === 'PATCH') {
+      Object.assign(one, body);
+      this.dispatch('CHANNEL_UPDATE', this.otherChannel(one));
+    }
+    return { status: 200, body: this.otherChannel(one) };
   }
 
   #thread(one: FakeThread): object {

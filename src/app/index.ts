@@ -48,7 +48,11 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed }: Spec
   const discord = createDiscord({ token: settings.token, log, ...(api === undefined ? {} : { api }) });
   const access = createAccess(discord);
   const pace = { ...usualPace, ...changed };
-  const clearing = createClearing({ discord, access, store, log, pace });
+  const clearing = createClearing({
+    discord, access, store, log, pace,
+    // Nothing that refers to a channel is stored yet.
+    channelReplaced: () => undefined,
+  });
   const stopping = new AbortController();
   let wrong: string | null = null;
 

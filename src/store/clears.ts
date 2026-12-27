@@ -8,12 +8,32 @@ export interface StoredFilter {
   authorId?: UserId; authorKind?: 'bots' | 'people'; before?: Millis; after?: Millis; keepPinned: boolean;
 }
 export type StoredFailure =
-  | { code: 'forbidden'; capability: 'clearInPlace' | 'deleteThreads' }
+  | { code: 'forbidden'; capability: (typeof capabilities)[number] }
   | { code: 'rejected'; discordCode: number }
+  /** The server has as many channels as Discord allows, so the new one could not be made. */
+  | { code: 'channelLimit' }
+  /** A Community server needs this channel, so Discord does not let anyone delete it. */
+  | { code: 'protectedChannel' }
+  /** Nothing was cleared, and the new channel could not be removed again. */
+  | { code: 'spareChannelLeft'; channelId: ChannelId }
+  /** Cleared, but the new channel could not be given its name and place. */
+  | { code: 'temporaryNameLeft'; channelId: ChannelId }
+  /** Cleared, but someone deleted the new channel. */
+  | { code: 'replacementGone' }
+  /** More than one channel carries the temporary name, so none of them was touched. */
+  | { code: 'severalReplacements'; channelIds: ChannelId[] }
   /** Not started within the hour after confirming. */
   | { code: 'expired' }
   /** When its turn came, the person who asked was no longer allowed to clear this channel. */
   | { code: 'requesterNotAllowed' };
+const capabilities = ['clearInPlace', 'deleteThreads', 'recreateChannel'] as const;
+/** What a channel was like before it was replaced. */
+export interface StoredSnapshot {
+  name: string; kind: TargetRow['kind']; parentId: ChannelId | null; position: number;
+  overwrites: { id: Snowflake; subject: 'role' | 'member'; allow: bigint; deny: bigint }[];
+  /** The rest, as Discord sends it and takes it back. */
+  properties: Record<string, unknown>;
+}
 export type ClearStatus = 'queued' | 'running' | 'finished' | 'cancelled';
 export type TargetState = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
 
@@ -26,7 +46,11 @@ export interface ClearRow {
 }
 export interface TargetRow {
   clearId: EntityId; position: number; channelId: ChannelId; channelName: string; kind: 'text' | 'announcement' | 'forum' | 'voice';
-  state: TargetState; phase: 'floor' | 'threads' | 'messages'; includeThreads: boolean;
+  /**
+   * To replace the channel: `create` makes the new one, `deleteOld` is saved just before the old one is deleted and cannot be stopped, and `finish`
+   * gives the new one its name and place.
+   */
+  state: TargetState; phase: 'floor' | 'threads' | 'messages' | 'create' | 'deleteOld' | 'finish'; includeThreads: boolean;
   /** For "the newest N": the oldest message that may be deleted. Null while it is not known yet, and for every other clear. */
   floorId: MessageId | null;
   /** In the phase `threads` without a `threadId`, the last thread that was dealt with. Otherwise the last message. */
@@ -36,6 +60,11 @@ export interface TargetRow {
   /** The bot opened that thread and has to archive it again. */
   threadReopened: boolean;
   deleted: number; threadsDeleted: number; threadsKept: number; undeletable: number; countIsMinimum: boolean; failure: StoredFailure | null;
+  /** Kept until the target ends. */
+  snapshot: StoredSnapshot | null;
+  /** Part of the new channel's first name. With `createAfter`, the moment before it was made, this finds the channel after a crash. */
+  temporaryTag: string | null; createAfter: Millis | null;
+  replacementId: ChannelId | null;
 }
 
 /** Only `clearing` uses these. */
@@ -43,6 +72,7 @@ export interface ClearQueries {
   insert(clear: ClearRow, targets: TargetRow[]): void;
   get(id: EntityId): { clear: ClearRow; targets: TargetRow[] } | null;
   /** The unfinished clear that holds this channel. */
+  /** The unfinished clear that is about this channel, or is making it. */
   holding(channel: ChannelId): EntityId | null;
   unfinished(): EntityId[];
   /** Ended, but the progress message was not yet removed or brought up to date. */
@@ -74,11 +104,18 @@ function readFilter(text: string): StoredFilter {
 function readFailure(text: string): StoredFailure {
   const value: unknown = JSON.parse(text);
   if (typeof value === 'object' && value !== null && 'code' in value) {
-    if (value.code === 'forbidden' && 'capability' in value && (value.capability === 'clearInPlace' || value.capability === 'deleteThreads')) {
-      return { code: 'forbidden', capability: value.capability };
+    if (value.code === 'forbidden' && 'capability' in value) {
+      const capability = capabilities.find((known) => known === value.capability);
+      if (capability !== undefined) return { code: 'forbidden', capability };
     }
     if (value.code === 'rejected' && 'discordCode' in value && Number.isSafeInteger(value.discordCode)) return { code: 'rejected', discordCode: value.discordCode as number };
-    if (value.code === 'expired' || value.code === 'requesterNotAllowed') return { code: value.code };
+    if (value.code === 'expired' || value.code === 'requesterNotAllowed' || value.code === 'channelLimit' || value.code === 'protectedChannel' || value.code === 'replacementGone') {
+      return { code: value.code };
+    }
+    if ((value.code === 'spareChannelLeft' || value.code === 'temporaryNameLeft') && 'channelId' in value) return { code: value.code, channelId: readId(value.channelId) };
+    if (value.code === 'severalReplacements' && 'channelIds' in value && Array.isArray(value.channelIds) && value.channelIds.length > 1) {
+      return { code: 'severalReplacements', channelIds: value.channelIds.map(readId) };
+    }
   }
   throw new Error('clear_target.failure does not match its schema');
 }
@@ -89,9 +126,29 @@ function readId(value: unknown): Snowflake {
   return id;
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isBits = (value: unknown): value is string => typeof value === 'string' && /^\d{1,20}$/.test(value);
+const snapshotKinds: readonly unknown[] = ['text', 'announcement', 'forum', 'voice'] satisfies TargetRow['kind'][];
+/** Strict, because the new channel is made from this and the old one is then deleted. */
+function readSnapshot(text: string): StoredSnapshot {
+  const value: unknown = JSON.parse(text);
+  if (isRecord(value) && typeof value.name === 'string' && value.name !== '' && snapshotKinds.includes(value.kind) && Number.isSafeInteger(value.position)
+    && Array.isArray(value.overwrites) && isRecord(value.properties)) {
+    const overwrites = value.overwrites.map((o: unknown): StoredSnapshot['overwrites'][number] => {
+      if (!isRecord(o) || (o.subject !== 'role' && o.subject !== 'member') || !isBits(o.allow) || !isBits(o.deny)) throw new Error('clear_target.snapshot does not match its schema');
+      return { id: readId(o.id), subject: o.subject, allow: BigInt(o.allow), deny: BigInt(o.deny) };
+    });
+    return {
+      name: value.name, kind: value.kind as StoredSnapshot['kind'], parentId: value.parentId === null ? null : readId(value.parentId), position: value.position as number,
+      overwrites, properties: value.properties,
+    };
+  }
+  throw new Error('clear_target.snapshot does not match its schema');
+}
+
 /** Writes JSON only if it reads back, so a bad value never reaches the database. */
 function write<T>(value: T, read: (text: string) => T): string {
-  const text = JSON.stringify(value);
+  const text = JSON.stringify(value, (_, part: unknown) => (typeof part === 'bigint' ? part.toString() : part));
   read(text);
   return text;
 }
@@ -102,12 +159,12 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
   const insertTarget = db.prepare(`INSERT INTO clear_target (clear_id, position, channel_id, channel_name, kind, include_threads, state) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const selectClear = db.prepare('SELECT * FROM clear WHERE id = ?');
   const selectTargets = db.prepare('SELECT * FROM clear_target WHERE clear_id = ? ORDER BY position');
-  const selectHolding = db.prepare(`SELECT clear_id FROM clear_target WHERE channel_id = ? AND state IN ('pending','running')`);
+  const selectHolding = db.prepare(`SELECT clear_id FROM clear_target WHERE (channel_id = ?1 OR replacement_id = ?1) AND state IN ('pending','running')`);
   const selectUnfinished = db.prepare(`SELECT id FROM clear WHERE status IN ('queued','running') ORDER BY id`);
   const selectUnreported = db.prepare('SELECT id FROM clear WHERE finished_at IS NOT NULL AND progress_message_id IS NOT NULL ORDER BY id');
   const selectList = db.prepare('SELECT id FROM clear WHERE guild_id = ? AND (finished_at IS NOT NULL) = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?');
   const updateTarget = db.prepare(`UPDATE clear_target SET state = ?, phase = ?, floor_id = ?, cursor_id = ?, thread_id = ?, thread_reopened = ?, deleted = ?, threads_deleted = ?,
-    threads_kept = ?, undeletable = ?, count_is_minimum = ?, failure = ? WHERE clear_id = ? AND position = ?`);
+    threads_kept = ?, undeletable = ?, count_is_minimum = ?, failure = ?, snapshot = ?, temporary_tag = ?, create_after = ?, replacement_id = ? WHERE clear_id = ? AND position = ?`);
   const updateStatus = db.prepare('UPDATE clear SET status = ?, finished_at = ? WHERE id = ?');
   const updateProgress = db.prepare('UPDATE clear SET progress_channel_id = ?, progress_message_id = ? WHERE id = ?');
   const updateCancel = db.prepare('UPDATE clear SET cancel_requested_at = ? WHERE id = ? AND cancel_requested_at IS NULL');
@@ -115,7 +172,8 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
 
   const saveTarget = (t: TargetRow): void => {
     updateTarget.run(t.state, t.phase, t.floorId, t.cursorId, t.threadId, t.threadReopened ? 1 : 0, t.deleted, t.threadsDeleted, t.threadsKept, t.undeletable,
-      t.countIsMinimum ? 1 : 0, failureText(t.failure), t.clearId, t.position);
+      t.countIsMinimum ? 1 : 0, failureText(t.failure), t.snapshot === null ? null : write(t.snapshot, readSnapshot), t.temporaryTag, t.createAfter, t.replacementId,
+      t.clearId, t.position);
   };
 
   return {
@@ -148,6 +206,8 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
         cursorId: t.cursor_id === null ? null : readId(t.cursor_id), threadId: t.thread_id === null ? null : readId(t.thread_id),
         threadReopened: t.thread_reopened === 1, deleted: t.deleted as number, threadsDeleted: t.threads_deleted as number, threadsKept: t.threads_kept as number,
         undeletable: t.undeletable as number, countIsMinimum: t.count_is_minimum === 1, failure: t.failure === null ? null : readFailure(t.failure as string),
+        snapshot: t.snapshot === null ? null : readSnapshot(t.snapshot as string), temporaryTag: t.temporary_tag as string | null, createAfter: t.create_after as Millis | null,
+        replacementId: t.replacement_id === null ? null : readId(t.replacement_id),
       }));
       return { clear, targets };
     },

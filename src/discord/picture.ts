@@ -1,6 +1,6 @@
 import {
-  type APIChannel, type APIGuildMember, type APIOverwrite, type APIRole, ChannelType, GatewayDispatchEvents, type GatewayDispatchPayload,
-  type GatewayGuildCreateDispatchData, OverwriteType,
+  type APIChannel, type APIGuild, type APIGuildMember, type APIOverwrite, type APIRole, ChannelType, GatewayDispatchEvents, type GatewayDispatchPayload,
+  type GatewayGuildCreateDispatchData, GuildFeature, OverwriteType,
 } from 'discord-api-types/v10';
 import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
 import type { ChannelView, GuildView, MemberView, OverwriteView, RoleView } from './views.ts';
@@ -27,6 +27,15 @@ export function channelView(c: APIChannel): ChannelView {
   };
 }
 
+type NamedChannels = Pick<GuildView, 'afkChannelId' | 'systemChannelId' | 'rulesChannelId' | 'updatesChannelId'>;
+function namedChannels(g: Pick<APIGuild, 'features' | 'afk_channel_id' | 'system_channel_id' | 'rules_channel_id' | 'public_updates_channel_id'>): NamedChannels {
+  const community = g.features.includes(GuildFeature.Community);
+  return {
+    afkChannelId: g.afk_channel_id as ChannelId | null, systemChannelId: g.system_channel_id as ChannelId | null,
+    rulesChannelId: community ? (g.rules_channel_id as ChannelId | null) : null, updatesChannelId: community ? (g.public_updates_channel_id as ChannelId | null) : null,
+  };
+}
+
 export function memberView(userId: UserId, m: Pick<APIGuildMember, 'roles' | 'communication_disabled_until'>): MemberView {
   const until = m.communication_disabled_until;
   return { userId, roleIds: m.roles as RoleId[], timedOutUntil: until ? (Date.parse(until) as Millis) : null };
@@ -45,7 +54,7 @@ export class Picture {
     const id = data.id as GuildId;
     const self = data.members.find((m) => m.user.id === this.#self);
     this.#guilds.set(id, {
-      id, ownerId: data.owner_id as UserId, available: true,
+      id, ownerId: data.owner_id as UserId, available: true, ...namedChannels(data),
       channels: new Map(data.channels.map((c) => [c.id as ChannelId, channelView(c)])),
       roles: rolesView(data.roles),
       self: memberView(this.#self, self ?? { roles: [] }),
@@ -67,6 +76,7 @@ export class Picture {
         if (!guild) return;
         guild.ownerId = event.d.owner_id as UserId;
         guild.roles = rolesView(event.d.roles);
+        Object.assign(guild, namedChannels(event.d));
         return;
       }
       case GatewayDispatchEvents.GuildDelete: {
