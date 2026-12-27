@@ -1,5 +1,5 @@
-import { DiscordAPIError, HTTPError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
 import { setTimeout as wait } from 'node:timers/promises';
+import { DiscordAPIError, HTTPError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
 import { fail, type Log, ok, type Result } from '../core/index.ts';
 import type { DiscordError } from './views.ts';
 

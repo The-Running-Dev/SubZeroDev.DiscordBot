@@ -9,7 +9,9 @@ export type TargetState = 'pending' | 'running' | 'done' | 'failed' | 'cancelled
 export interface ClearRow {
   id: EntityId; guildId: GuildId; requestedBy: UserId | null; source: 'command' | 'dashboard' | 'schedule';
   method: 'inPlace' | 'recreate'; filter: StoredFilter; cutoffId: Snowflake; confirmation: 'confirmed' | 'skipped' | null;
-  status: ClearStatus; createdAt: Millis; finishedAt: Millis | null;
+  status: ClearStatus; createdAt: Millis; cancelRequestedAt: Millis | null; finishedAt: Millis | null;
+  /** The ordinary message that shows progress once the private reply cannot. */
+  progressChannelId: ChannelId | null; progressMessageId: MessageId | null;
 }
 export interface TargetRow {
   clearId: EntityId; position: number; channelId: ChannelId; channelName: string; kind: 'text' | 'announcement' | 'forum' | 'voice';
@@ -23,8 +25,14 @@ export interface ClearQueries {
   /** The unfinished clear that holds this channel. */
   holding(channel: ChannelId): EntityId | null;
   unfinished(): EntityId[];
+  /** Ended, but the progress message was not yet removed or brought up to date. */
+  unreported(): EntityId[];
+  /** One server's clears, newest first, starting below `before`. */
+  list(guild: GuildId, finished: boolean, before: EntityId | null, limit: number): EntityId[];
   saveTarget(target: TargetRow): void;
   setStatus(id: EntityId, status: ClearStatus, finishedAt: Millis | null): void;
+  setProgress(id: EntityId, channel: ChannelId, message: MessageId | null): void;
+  requestCancel(id: EntityId, at: Millis): void;
 }
 
 function readFilter(text: string): StoredFilter {
@@ -58,23 +66,28 @@ function write<T>(value: T, read: (text: string) => T): string {
 }
 
 export function clearQueries(db: DatabaseSync): ClearQueries {
-  const insertClear = db.prepare(`INSERT INTO clear (id, guild_id, requested_by, source, method, filter, cutoff_id, confirmation, status, created_at, finished_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertClear = db.prepare(`INSERT INTO clear (id, guild_id, requested_by, source, method, filter, cutoff_id, confirmation, status, created_at, cancel_requested_at, finished_at,
+    progress_channel_id, progress_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertTarget = db.prepare(`INSERT INTO clear_target (clear_id, position, channel_id, channel_name, kind, state, include_threads, cursor_id, deleted, undeletable, count_is_minimum, failure)
     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`);
   const selectClear = db.prepare('SELECT * FROM clear WHERE id = ?');
   const selectTargets = db.prepare('SELECT * FROM clear_target WHERE clear_id = ? ORDER BY position');
   const selectHolding = db.prepare(`SELECT clear_id FROM clear_target WHERE channel_id = ? AND state IN ('pending','running')`);
   const selectUnfinished = db.prepare(`SELECT id FROM clear WHERE status IN ('queued','running') ORDER BY id`);
+  const selectUnreported = db.prepare('SELECT id FROM clear WHERE finished_at IS NOT NULL AND progress_message_id IS NOT NULL ORDER BY id');
+  const selectList = db.prepare('SELECT id FROM clear WHERE guild_id = ? AND (finished_at IS NOT NULL) = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?');
   const updateTarget = db.prepare(`UPDATE clear_target SET state = ?, cursor_id = ?, deleted = ?, undeletable = ?, count_is_minimum = ?, failure = ?
     WHERE clear_id = ? AND position = ?`);
   const updateStatus = db.prepare('UPDATE clear SET status = ?, finished_at = ? WHERE id = ?');
+  const updateProgress = db.prepare('UPDATE clear SET progress_channel_id = ?, progress_message_id = ? WHERE id = ?');
+  const updateCancel = db.prepare('UPDATE clear SET cancel_requested_at = ? WHERE id = ? AND cancel_requested_at IS NULL');
   const failureText = (failure: StoredFailure | null): string | null => (failure === null ? null : write(failure, readFailure));
 
   return {
     insert(clear, targets) {
       insertClear.run(clear.id, clear.guildId, clear.requestedBy, clear.source, clear.method, write(clear.filter, readFilter), clear.cutoffId,
-        clear.confirmation, clear.status, clear.createdAt, clear.finishedAt);
+        clear.confirmation, clear.status, clear.createdAt, clear.cancelRequestedAt, clear.finishedAt,
+        clear.progressChannelId, clear.progressMessageId);
       for (const t of targets) {
         insertTarget.run(t.clearId, t.position, t.channelId, t.channelName, t.kind, t.state, t.cursorId, t.deleted, t.undeletable, t.countIsMinimum ? 1 : 0, failureText(t.failure));
       }
@@ -86,7 +99,9 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
         id, guildId: readId(row.guild_id), requestedBy: row.requested_by === null ? null : readId(row.requested_by),
         source: row.source as ClearRow['source'], method: row.method as ClearRow['method'], filter: readFilter(row.filter as string),
         cutoffId: readId(row.cutoff_id), confirmation: row.confirmation as ClearRow['confirmation'], status: row.status as ClearStatus,
-        createdAt: row.created_at as Millis, finishedAt: row.finished_at as Millis | null,
+        createdAt: row.created_at as Millis, cancelRequestedAt: row.cancel_requested_at as Millis | null, finishedAt: row.finished_at as Millis | null,
+        progressChannelId: row.progress_channel_id === null ? null : readId(row.progress_channel_id),
+        progressMessageId: row.progress_message_id === null ? null : readId(row.progress_message_id),
       };
       const targets = selectTargets.all(id).map((t): TargetRow => ({
         clearId: id, position: t.position as number, channelId: readId(t.channel_id), channelName: t.channel_name as string, kind: t.kind as TargetRow['kind'],
@@ -97,11 +112,19 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
     },
     holding: (channel) => (selectHolding.get(channel)?.clear_id as EntityId | undefined) ?? null,
     unfinished: () => selectUnfinished.all().map((row) => row.id as EntityId),
+    unreported: () => selectUnreported.all().map((row) => row.id as EntityId),
+    list: (guild, finished, before, limit) => selectList.all(guild, finished ? 1 : 0, before, before, limit).map((row) => row.id as EntityId),
     saveTarget(t) {
       updateTarget.run(t.state, t.cursorId, t.deleted, t.undeletable, t.countIsMinimum ? 1 : 0, failureText(t.failure), t.clearId, t.position);
     },
     setStatus(id, status, finishedAt) {
       updateStatus.run(status, finishedAt, id);
+    },
+    setProgress(id, channel, message) {
+      updateProgress.run(channel, message, id);
+    },
+    requestCancel(id, at) {
+      updateCancel.run(at, id);
     },
   };
 }

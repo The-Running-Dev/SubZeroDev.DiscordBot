@@ -1,5 +1,5 @@
 import {
-  type APIChannel, type APIGuildMember, type APIOverwrite, type APIRole, ChannelType, type GatewayDispatchPayload, GatewayDispatchEvents,
+  type APIChannel, type APIGuildMember, type APIOverwrite, type APIRole, ChannelType, GatewayDispatchEvents, type GatewayDispatchPayload,
   type GatewayGuildCreateDispatchData, OverwriteType,
 } from 'discord-api-types/v10';
 import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';

@@ -22,6 +22,10 @@ export interface Actor { readonly guildId: GuildId; readonly userId: UserId; rea
 /** Fields must never hold message text, a member's name or a token. */
 export type Log = (level: 'info' | 'warn' | 'error', event: string, fields?: Record<string, string | number | boolean | null>) => void;
 
+export interface Page<T> { items: T[]; next: string | null }
+/** `after` is the `next` of the page before. `limit` is 1 to 100, 50 when left out. */
+export interface PageRequest { after?: string; limit?: number }
+
 const discordEpoch = 1_420_070_400_000n;
 const largestId = 2n ** 64n - 1n;
 

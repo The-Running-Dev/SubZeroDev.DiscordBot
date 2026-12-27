@@ -1,4 +1,4 @@
-import { WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
+import { type SessionInfo, WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
   type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType,
   GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
@@ -19,6 +19,9 @@ export interface DiscordRequests {
   /** 2–100 different IDs, all younger than 14 days. */
   bulkDelete(c: ChannelId, ids: MessageId[], reason: string): Answer<void>;
   deleteMessage(c: ChannelId, id: MessageId, reason: string): Answer<void>;
+  /** An ordinary message everyone in the channel can read. Never tried twice, because it could then appear twice. */
+  post(c: ChannelId, message: OutgoingMessage): Answer<MessageId>;
+  edit(c: ChannelId, id: MessageId, message: OutgoingMessage): Answer<void>;
 }
 
 /** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
@@ -61,16 +64,41 @@ const undeletable = new Set<MessageType>([
   MessageType.ThreadStarterMessage,
 ]);
 
+const buttonsInRow = 5;
+
 function messageBody(m: OutgoingMessage): RESTPostAPIWebhookWithTokenJSONBody {
+  const choices = m.choices ?? [];
   return {
     content: m.text,
     allowed_mentions: { parse: [] },
-    components: m.choices === undefined ? [] : [{
+    components: Array.from({ length: Math.ceil(choices.length / buttonsInRow) }, (_, row) => ({
       type: ComponentType.ActionRow,
-      components: m.choices.map((c) => ({
+      components: choices.slice(row * buttonsInRow, (row + 1) * buttonsInRow).map((c) => ({
         type: ComponentType.Button, custom_id: c.id, label: c.label, style: c.danger ? ButtonStyle.Danger : ButtonStyle.Secondary,
       })),
-    }],
+    })),
+  };
+}
+
+const repeatWindow = 10 * 60_000;
+
+/** Discord can deliver an event twice, for one when a dropped connection resumes. Answers true for the first time only. */
+function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) => boolean {
+  const interactions = new Map<string, number>();
+  const last = new Map<number, number>();
+  return (event, shard) => {
+    // Numbers only grow within one session, and READY starts a new one.
+    if (event.t !== GatewayDispatchEvents.Ready && event.s <= (last.get(shard) ?? 0)) return false;
+    last.set(shard, event.s);
+    if (event.t !== GatewayDispatchEvents.InteractionCreate) return true;
+    const now = performance.now();
+    for (const [id, at] of interactions) {
+      if (now - at < repeatWindow) break;
+      interactions.delete(id);
+    }
+    if (interactions.has(event.d.id)) return false;
+    interactions.set(event.d.id, now);
+    return true;
   };
 }
 
@@ -78,8 +106,17 @@ const nothing = (result: Result<unknown, DiscordError>): Result<void, DiscordErr
 
 export function createDiscord({ token, api, log }: { token: string; api?: string; log: Log }): DiscordClient {
   const { rest, send } = createRest(token, api, log);
-  const gateway = new WebSocketManager({ token, intents: GatewayIntentBits.Guilds, rest });
+  const sessions = new Map<number, SessionInfo | null>();
+  let stopping = false;
+  const gateway = new WebSocketManager({
+    token, intents: GatewayIntentBits.Guilds, rest,
+    // The library waits a moment before it replaces a dropped connection, and `destroy` does nothing during that wait.
+    // It asks for the session right before connecting, so not answering is what keeps a stopped bot from connecting again.
+    retrieveSessionInfo: (shard) => (stopping ? new Promise<never>(() => {}) : (sessions.get(shard) ?? null)),
+    updateSessionInfo: (shard, session) => void sessions.set(shard, session),
+  });
   const picture = new Picture();
+  const firstTime = createRepeatFilter();
   const handlers: Handlers = { ready: [], guildJoined: [], interaction: [] };
   let applicationId = '0' as Snowflake;
   let guildsAtReady = new Set<string>();
@@ -126,7 +163,8 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     };
   }
 
-  function dispatch(event: GatewayDispatchPayload): void {
+  function dispatch(event: GatewayDispatchPayload, shard: number): void {
+    if (!firstTime(event, shard)) return;
     picture.apply(event);
     if (event.t === GatewayDispatchEvents.Ready) {
       applicationId = event.d.application.id as Snowflake;
@@ -156,6 +194,13 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     async deleteMessage(c, id, reason) {
       return nothing(await send('delete', Routes.channelMessage(c, id), { reason }));
     },
+    async post(c, message) {
+      const posted = await send<APIMessage>('post', Routes.channelMessages(c), { body: messageBody(message) });
+      return posted.ok ? ok(posted.value.id as MessageId) : posted;
+    },
+    async edit(c, id, message) {
+      return nothing(await send('patch', Routes.channelMessage(c, id), { body: messageBody(message), repeatable: true }));
+    },
   };
 
   return {
@@ -171,6 +216,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       }
     },
     async disconnect() {
+      stopping = true;
       await gateway.destroy();
       rest.clearHashSweeper();
       rest.clearHandlerSweeper();

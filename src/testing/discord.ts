@@ -9,6 +9,7 @@ const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
 export interface Seen { method: string; path: string; body: unknown; at: number }
 interface Answer { status: number; body?: unknown; headers?: Record<string, string> }
+interface Event { op: 0; s: number; t: string; d: unknown }
 interface Reply { text: string; buttons: { id: string; label: string }[]; private: boolean }
 interface FakeMessage { id: Snowflake; type: number; content: string }
 
@@ -31,15 +32,25 @@ export class FakeDiscord {
   /** The channel's own rules. Changing them tells the bot nothing until an event is dispatched. */
   overwrites: { id: Snowflake; type: 0 | 1; allow: string; deny: string }[] = [];
   /** Looked at before the ordinary answer; null means "answer as usual". */
-  intercept: (request: Seen) => Answer | null = () => null;
+  intercept: (request: Seen) => Answer | null | Promise<Answer | null> = () => null;
+  /** What Discord repeats, of the events the bot already has, when a connection resumes. */
+  repeatedOnResume = 0;
+  /** How often the bot opened a connection for events. */
+  connections = 0;
+  /** Interactions whose 15 minutes are over. */
+  readonly expired = new Set<string>();
+  #offline = false;
+  #session = 0;
+  #events: Event[] = [];
   #offset = 0;
   #serial = 0n;
-  #sequence = 0;
   readonly #sockets = new Set<WebSocket>();
+  /** Those that receive events. */
+  readonly #ready = new Set<WebSocket>();
   readonly #http = createServer((request, response) => {
-    void this.#read(request).then((seen) => {
+    void this.#read(request).then(async (seen) => {
       this.requests.push(seen);
-      const answer = this.intercept(seen) ?? this.#answer(seen);
+      const answer = (await this.intercept(seen)) ?? this.#answer(seen);
       response.writeHead(answer.status, answer.status === 204 ? {} : { 'content-type': 'application/json', ...answer.headers });
       response.end(answer.status === 204 ? undefined : JSON.stringify(answer.body ?? {}));
     });
@@ -53,18 +64,21 @@ export class FakeDiscord {
   async start(): Promise<void> {
     this.#gateway.on('connection', (socket) => {
       this.#sockets.add(socket);
-      socket.on('close', () => this.#sockets.delete(socket));
+      this.connections += 1;
+      socket.on('close', () => {
+        this.#sockets.delete(socket);
+        this.#ready.delete(socket);
+      });
       socket.on('message', (data) => {
-        const { op } = JSON.parse(String(data)) as { op: number };
+        const { op, d } = JSON.parse(String(data)) as { op: number; d: { session_id: string; seq: number } };
         if (op === 1) socket.send(JSON.stringify({ op: 11 }));
-        if (op !== 2) return;
-        this.dispatch('READY', {
-          v: 10, user: { id: this.botId, username: 'bot' }, session_id: 's', resume_gateway_url: this.#gatewayUrl, application: { id: '900', flags: 0 },
-          guilds: [{ id: this.guildId, unavailable: true }],
-        });
-        this.dispatch('GUILD_CREATE', this.#guild());
+        if (op === 2) this.#identify(socket);
+        if (op === 6) this.#resume(socket, d.session_id, d.seq);
       });
       socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 45_000 } }));
+    });
+    this.#http.on('connection', (connection) => {
+      if (this.#offline) connection.destroy();
     });
     await new Promise<void>((resolve) => this.#http.listen(0, '127.0.0.1', resolve));
   }
@@ -74,6 +88,38 @@ export class FakeDiscord {
     this.#gateway.close();
     this.#http.closeAllConnections();
     await new Promise((resolve) => this.#http.close(resolve));
+  }
+
+  /** Cuts the connection for events in a way that lets the bot resume it. */
+  drop(): void {
+    for (const socket of this.#sockets) socket.close(4000);
+    this.#ready.clear();
+  }
+
+  /** While offline, nothing gets an answer. */
+  set offline(offline: boolean) {
+    this.#offline = offline;
+    if (!offline) return;
+    for (const socket of this.#sockets) socket.terminate();
+    this.#http.closeAllConnections();
+  }
+
+  #identify(socket: WebSocket): void {
+    this.#session += 1;
+    this.#events = [];
+    this.#ready.add(socket);
+    this.dispatch('READY', {
+      v: 10, user: { id: this.botId, username: 'bot' }, session_id: `s${this.#session}`, resume_gateway_url: this.#gatewayUrl, application: { id: '900', flags: 0 },
+      guilds: [{ id: this.guildId, unavailable: true }],
+    });
+    this.dispatch('GUILD_CREATE', this.#guild());
+  }
+
+  #resume(socket: WebSocket, session: string, sequence: number): void {
+    if (session !== `s${this.#session}`) return void socket.send(JSON.stringify({ op: 9, d: false }));
+    for (const event of this.#events) if (event.s > sequence - this.repeatedOnResume) socket.send(JSON.stringify(event));
+    this.#ready.add(socket);
+    this.dispatch('RESUMED', {});
   }
 
   now(): Millis {
@@ -90,8 +136,15 @@ export class FakeDiscord {
   }
 
   dispatch(t: string, d: unknown): void {
-    this.#sequence += 1;
-    for (const socket of this.#sockets) socket.send(JSON.stringify({ op: 0, s: this.#sequence, t, d }));
+    const event: Event = { op: 0, s: this.#events.length + 1, t, d };
+    this.#events.push(event);
+    for (const socket of this.#ready) socket.send(JSON.stringify(event));
+  }
+
+  /** Delivers the latest command or press once more, as a new event. */
+  repeatInteraction(): void {
+    const last = this.#events.findLast((event) => event.t === 'INTERACTION_CREATE');
+    if (last) this.dispatch(last.t, last.d);
   }
 
   command(user: Snowflake, name = 'clear'): string {
@@ -174,6 +227,7 @@ export class FakeDiscord {
     if (kind === 'webhooks') {
       const replies = this.replies.get(what ?? '');
       if (!replies) return this.#refuse(404, 10015);
+      if (this.expired.has(what ?? '')) return this.#refuse(401, 50027);
       const sent = body as { content: string; flags?: number; components: { components: { custom_id: string; label: string }[] }[] };
       const reply: Reply = {
         text: sent.content, private: method === 'PATCH' || sent.flags === 64,
@@ -191,6 +245,14 @@ export class FakeDiscord {
     if (kind === 'channels' && id !== this.channelId) return this.#refuse(404, 10003);
     if (kind === 'channels' && what === undefined) return { status: 200, body: this.channel() };
     if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages);
+    if (kind === 'channels' && what === 'messages' && (method === 'POST' || method === 'PATCH')) {
+      const { content } = body as { content: string };
+      if (method === 'POST') return { status: 200, body: { id: this.post(1, { content })[0] } };
+      const found = this.messages.find((m) => m.id === last);
+      if (!found) return this.#refuse(404, 10008);
+      found.content = content;
+      return { status: 200, body: { id: found.id } };
+    }
     if (kind === 'channels' && method === 'GET') {
       // Discord shows an empty channel, not an error, to whoever may not read its history.
       if (this.overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n)) return { status: 200, body: [] };
