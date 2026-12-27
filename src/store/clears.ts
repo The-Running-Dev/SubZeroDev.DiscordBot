@@ -20,6 +20,8 @@ export type StoredFailure =
   | { code: 'temporaryNameLeft'; channelId: ChannelId }
   /** Cleared, but someone deleted the new channel. */
   | { code: 'replacementGone' }
+  /** Clearing was turned off before the channel was done. */
+  | { code: 'featureOff' }
   /** More than one channel carries the temporary name, so none of them was touched. */
   | { code: 'severalReplacements'; channelIds: ChannelId[] }
   /** Not started within the hour after confirming. */
@@ -71,6 +73,8 @@ export interface TargetRow {
 
 /** Only `clearing` uses these. */
 export interface ClearQueries {
+  /** Removes those that ended before this moment, with their channels. */
+  prune(endedBefore: Millis): void;
   insert(clear: ClearRow, targets: TargetRow[]): void;
   get(id: EntityId): { clear: ClearRow; targets: TargetRow[] } | null;
   /** The unfinished clear that is about this channel, or is making it. */
@@ -111,7 +115,7 @@ function readFailure(text: string): StoredFailure {
       if (capability !== undefined) return { code: 'forbidden', capability };
     }
     if (value.code === 'rejected' && 'discordCode' in value && Number.isSafeInteger(value.discordCode)) return { code: 'rejected', discordCode: value.discordCode as number };
-    if (value.code === 'expired' || value.code === 'requesterNotAllowed' || value.code === 'botRemoved' || value.code === 'channelLimit' || value.code === 'protectedChannel' || value.code === 'replacementGone') {
+    if (value.code === 'expired' || value.code === 'requesterNotAllowed' || value.code === 'botRemoved' || value.code === 'channelLimit' || value.code === 'protectedChannel' || value.code === 'replacementGone' || value.code === 'featureOff') {
       return { code: value.code };
     }
     if ((value.code === 'spareChannelLeft' || value.code === 'temporaryNameLeft') && 'channelId' in value) return { code: value.code, channelId: readId(value.channelId) };
@@ -156,6 +160,7 @@ function write<T>(value: T, read: (text: string) => T): string {
 }
 
 export function clearQueries(db: DatabaseSync): ClearQueries {
+  const prune = db.prepare('DELETE FROM clear WHERE finished_at IS NOT NULL AND finished_at < ?');
   const insertClear = db.prepare(`INSERT INTO clear (id, guild_id, requested_by, source, method, filter, cutoff_id, confirmation, status, created_at, cancel_requested_at, finished_at,
     progress_channel_id, progress_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertTarget = db.prepare(`INSERT INTO clear_target (clear_id, position, channel_id, channel_name, kind, include_threads, state) VALUES (?, ?, ?, ?, ?, ?, 'pending')`);
@@ -181,6 +186,9 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
 
   return {
     saveTarget,
+    prune(endedBefore) {
+      prune.run(endedBefore);
+    },
     insert(clear, targets) {
       insertClear.run(clear.id, clear.guildId, clear.requestedBy, clear.source, clear.method, write(clear.filter, readFilter), clear.cutoffId,
         clear.confirmation, clear.status, clear.createdAt, clear.cancelRequestedAt, clear.finishedAt,

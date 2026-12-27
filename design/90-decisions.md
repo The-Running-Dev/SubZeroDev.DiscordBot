@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S11: The store has a second way in, for reading
+Context: The contract gives the store `transaction`, which takes the write lock at once. Settings are read by every `/clear` and every dashboard page, and the log poster looks every few seconds, also while nothing can be saved.
+Chosen: `Store.read` runs work in a transaction that takes no write lock. Settings are still read and `/clear` still answers when the database cannot be written.
+Rejected: **Only `transaction`** — a full disk would make the bot unable to say whether a feature is on.
+
 ### 2026-12-27 — S10: The dashboard limits how much its requests may ask of Discord
 Context: Commands and the dashboard go before clears at Discord. Anyone can send a sign-in's return address with a made-up cookie, and each one asked Discord once, so a few hundred at a time stopped all clears and real sign-ins. Someone signed in could do the same by reloading.
 Chosen: Two limits for the whole dashboard. Sign-ins: four under way, 20 in a burst, then one a second. Lists and server pages: eight under way, a burst worth 100 servers, then ten servers a second. What is over is answered 429 at once and waits nowhere. A flood of even ten a second uses up the sign-ins, and real people are turned away for as long as it lasts, but it no longer holds up clears or commands.

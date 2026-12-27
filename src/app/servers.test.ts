@@ -218,14 +218,15 @@ test('S9.5: removing the bot cancels that server\'s clears, and 30 days later no
   const ofB = [serverB, id, ...channels.map((c) => c.id)];
 
   await pass(bot, 29 * day);
-  assert.deepEqual(mentions(folder, ofB).sort(), ['clear', 'clear_target', 'guild']);
+  // The log entry of the cancelled clear is kept and deleted with the rest.
+  assert.deepEqual(mentions(folder, ofB).sort(), ['clear', 'clear_target', 'guild', 'log_entry']);
   await stop();
   await start();
   await wait(50);
-  assert.deepEqual(mentions(folder, ofB).sort(), ['clear', 'clear_target', 'guild']);
+  assert.deepEqual(mentions(folder, ofB).sort(), ['clear', 'clear_target', 'guild', 'log_entry']);
   await pass(bot, 2 * day);
   assert.deepEqual(mentions(folder, ofB), []);
-  assert.deepEqual(mentions(folder, [discord.guildId]).sort(), ['clear', 'guild']);
+  assert.deepEqual(mentions(folder, [discord.guildId]).sort(), ['clear', 'guild', 'log_entry']);
 });
 
 test('S9.5: what became due while the bot was off is deleted at its next start', async (t) => {
@@ -287,6 +288,6 @@ test('S9.7: a server that adds the bot back on day 20 keeps its data', async (t)
   await until('the return', () => removedAt(folder, serverB) === null);
   discord.commandsIn = here;
   await pass(bot, 20 * day);
-  assert.deepEqual(mentions(folder, [serverB]).sort(), ['clear', 'guild']);
+  assert.deepEqual(mentions(folder, [serverB]).sort(), ['clear', 'guild', 'log_entry']);
   assert.match((await ask(discord.moderator, 'clears')).reply.text, /4 messages/);
 });

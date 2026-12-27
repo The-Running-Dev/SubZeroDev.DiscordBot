@@ -4,7 +4,9 @@ import { definitions, registerCommands } from '../commands/index.ts';
 import { fail, type Log, type Millis, ok, type Result } from '../core/index.ts';
 import { createDiscord, type DiscordClient, type Limits } from '../discord/index.ts';
 import { createIdentity } from '../identity/index.ts';
+import { createJournal } from '../journal/index.ts';
 import { createServers } from '../servers/index.ts';
+import { createSettings } from '../settings/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
 import { createWeb } from '../web/index.ts';
 import { explain, type StartError } from './explain.ts';
@@ -12,13 +14,15 @@ import { type Health, type HealthServer, serveHealth } from './health.ts';
 import { type Settings, version } from './settings.ts';
 
 /** Only tests change where Discord is and wait less. */
-export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits>; now?: () => Millis }
+export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits>; now?: () => Millis; postingEvery?: number }
 export interface Bot { port: number; stop(): Promise<void> }
 
 /** With these the program stays up, so that its health address keeps naming the problem and nothing starts it over and over. */
 const staysUp = new Set<StoreError['code']>(['newerSchema', 'damaged', 'upgradeFailed']);
 const hour = 60 * 60 * 1000;
 const day = 24 * hour;
+/** How often waiting log entries are looked at. */
+const postingEvery = 2000;
 /** Anyone may ask for the health, and each look is a real save, so an answer holds for a while. */
 const lookAgain = 5000;
 
@@ -47,21 +51,22 @@ export async function startBot(settings: Settings, log: Log, special: Special = 
   return served.ok ? ok({ port: served.value.port, stop: () => served.value.close() }) : served;
 }
 
-async function runBot(settings: Settings, log: Log, { api, pace: changed, limits, now = () => Date.now() as Millis }: Special, store: Store): Promise<Result<Bot, StartError>> {
+async function runBot(settings: Settings, log: Log, { api, pace: changed, limits, now = () => Date.now() as Millis, postingEvery: posting = postingEvery }: Special, store: Store): Promise<Result<Bot, StartError>> {
   const discord = createDiscord({ token: settings.token, log, ...(api === undefined ? {} : { api }), ...(limits === undefined ? {} : { limits }) });
   const access = createAccess(discord);
   const pace = { ...usualPace, ...changed };
-  const clearing = createClearing({
-    discord, access, store, log, pace,
-    // Nothing that refers to a channel is stored yet.
-    channelReplaced: () => undefined,
+  const featureSettings = createSettings({ access, discord, store, log });
+  const journal = createJournal({ access, discord, settings: featureSettings, store, log });
+  const clearing = createClearing({ discord, access, settings: featureSettings, journal, store, log, pace, channelReplaced: featureSettings.channelReplaced });
+  featureSettings.onSwitched((tx, guild, feature, enabled) => {
+    if (feature === 'clearing' && !enabled) clearing.cancelAll(tx, guild, 'featureOff');
   });
   const stopping = new AbortController();
   let wrong: string | null = null;
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const web = createWeb({ identity, access, discord, log, publicUrl, sourceUrl, version });
+  const web = createWeb({ identity, access, settings: featureSettings, journal, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
@@ -82,11 +87,31 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
-  registerCommands({ discord, access, clearing, log, about: { version, sourceUrl: settings.sourceUrl } });
+  let logPosted = Promise.resolve();
+  /** Entries wait while there is no connection. */
+  function postLog(): void {
+    if (discord.status() !== 'ready') return;
+    logPosted = journal.postPending(discord.serverTime()).catch((problem: unknown) => {
+      log('warn', 'log.postingStopped', { problem: problem instanceof Error ? problem.message : typeof problem });
+    });
+  }
+  /** Only while connected: before that there is no time of Discord's to go by, and this computer's may be wrong. */
+  function removeOld(): void {
+    if (discord.status() !== 'ready') return;
+    try {
+      journal.prune(discord.serverTime());
+      clearing.prune(discord.serverTime());
+    } catch (problem) {
+      log('warn', 'records.notRemoved', { problem: problem instanceof Error ? problem.message : typeof problem });
+    }
+  }
+
+  registerCommands({ discord, access, clearing, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
   discord.on('ready', async ({ guildIds }) => {
     await servers.onReady(guildIds, discord.serverTime());
     forgetServers();
   });
+  discord.on('ready', async () => removeOld());
   discord.on('guildJoined', ({ guildId }) => servers.onJoined(guildId, discord.serverTime()));
   discord.on('guildRemoved', ({ guildId }) => servers.onRemoved(guildId, discord.serverTime()));
   discord.on('ready', async () => {
@@ -102,7 +127,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   });
 
   removeOldCopies();
-  const cleaning = [setInterval(removeOldCopies, day), setInterval(forgetServers, hour)];
+  const cleaning = [setInterval(removeOldCopies, day), setInterval(removeOld, day), setInterval(forgetServers, hour), setInterval(postLog, posting)];
   const engine = clearing.run(stopping.signal);
   const bot = stoppable(served.value, async () => {
     for (const timer of cleaning) clearInterval(timer);
@@ -110,6 +135,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     stopping.abort();
     await disconnected;
     await engine;
+    await logPosted;
     store.close();
   });
   const connected = await discord.connect();

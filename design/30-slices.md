@@ -172,7 +172,7 @@ Acceptance:
 Out of scope: changing anything from the dashboard
 
 ## S11 — Settings, switches and the log channel
-Status: todo
+Status: done
 Delivers: Admins turn features on and off, choose a log channel and time zone, and see what the bot has done.
 Touches: store, access, settings, journal, clearing, commands, web, app
 Depends on: S10

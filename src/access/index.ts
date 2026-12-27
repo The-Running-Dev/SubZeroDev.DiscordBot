@@ -2,7 +2,7 @@ import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type R
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 /** `viewServer` is being a member; for a channel, being able to see it. */
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewServer';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer';
 export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
@@ -37,12 +37,16 @@ const bits: Record<DiscordPermission, bigint> = {
   manageChannels: 1n << 4n, manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
 };
 const everything = ~0n;
+/** Timeout, Kick and Ban Members. Any one of them is enough to read what the bot has done. */
+const moderates = (1n << 40n) | (1n << 1n) | (1n << 2n);
 
 const needs: Record<Capability, readonly DiscordPermission[]> = {
   clearInPlace: ['manageMessages', 'viewChannel', 'readMessageHistory'],
   deleteThreads: ['manageThreads'],
   recreateChannel: ['viewChannel', 'manageChannels'],
   manageSettings: ['manageServer'],
+  /** Or a permission to moderate members: see `moderates`. */
+  viewHistory: ['manageServer'],
   viewServer: [],
 };
 /** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
@@ -55,6 +59,7 @@ export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPerm
 
 /** The permissions a command needs before Discord shows it to someone. */
 export const manageMessages = bits.manageMessages;
+export const manageServer = bits.manageServer;
 
 /** Follows the order Discord documents: server roles, then the channel's rules for everyone, for roles, for the member. */
 export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>, member: MemberView, channel: ChannelView | null, now: number): bigint {
@@ -83,7 +88,8 @@ export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>
 const cannotCheck = (error?: DiscordError) => fail({ module: 'access', code: 'cannotCheck', ...(error?.code === 'refusalsPaused' ? { until: error.until } : {}) } as const);
 
 export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember' | 'freshChannel' | 'serverTime'>): Access {
-  const missing = (cap: Capability, channel: ChannelView | null, held: bigint): DiscordPermission[] => needed(cap, channel?.kind).filter((p) => (held & bits[p]) === 0n);
+  const missing = (cap: Capability, channel: ChannelView | null, held: bigint): DiscordPermission[] =>
+    cap === 'viewHistory' && (held & moderates) !== 0n ? [] : needed(cap, channel?.kind).filter((p) => (held & bits[p]) === 0n);
 
   /** A channel that is not in the picture is treated as one where nothing is allowed. */
   function lacks(guild: GuildView, member: MemberView, cap: Capability, channelId: ChannelId | undefined): DiscordPermission[] {

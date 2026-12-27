@@ -52,6 +52,7 @@ function whyNot(target: Target, lacking: Lacking): string {
     case 'spareChannelLeft': return `The old channel is unchanged, but I could not remove the new one. Please delete <#${failure.channelId}>.`;
     case 'severalReplacements': return `I found more than one new channel for it: ${and(failure.channelIds)}. Nothing was deleted. Please delete them and try again.`;
     case 'replacementGone': return 'The new channel was deleted before it could take the place. Nothing else was changed.';
+    case 'featureOff': return 'Clearing was turned off in this server. Nothing was changed.';
     case 'botRemoved': return 'I was removed from the server. Check whether the channel is still there, and whether there is one whose name starts with `clearing-`.';
     default: return target.state === 'cancelled'
       ? 'Cancelled. Nothing was changed.'

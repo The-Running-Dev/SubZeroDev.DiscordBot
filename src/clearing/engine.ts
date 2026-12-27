@@ -5,7 +5,7 @@ import { type DiscordError, type DiscordRequests, isPassing, type MessageView, t
 import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
 import { bulkAge, isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
 import { type ClearingParts, hasBegun, isLeft, type ProgressPlace } from './index.ts';
-import { createReporter, type Reporter, waitAfter } from './progress.ts';
+import { clearEntry, createReporter, type Reporter, waitAfter } from './progress.ts';
 import { createRecreating } from './recreate.ts';
 
 const unknownChannel = 10003;
@@ -17,7 +17,7 @@ const threadSets: ThreadSet[] = ['active', 'archivedPublic', 'archivedPrivate', 
 /** Announcement channels and forums have no private threads. */
 const setsIn = (kind: TargetRow['kind']): ThreadSet[] => threadSets.filter((set) => (kind !== 'announcement' && kind !== 'forum') || set !== 'archivedPrivate');
 
-type ClearCapability = Exclude<Capability, 'manageSettings' | 'viewServer'>;
+type ClearCapability = Exclude<Capability, 'manageSettings' | 'viewHistory' | 'viewServer'>;
 type Step = { kind: 'next' } | { kind: 'later'; mayHaveHappened: boolean } | { kind: 'failed'; failure: StoredFailure } | { kind: 'stopped' };
 const next: Step = { kind: 'next' };
 /** The page is too old to go by; what is left of it is read again. */
@@ -37,6 +37,8 @@ interface Job { place: ProgressPlace | undefined; cancel: AbortController; dropp
 
 export interface Engine {
   add(id: EntityId, place?: ProgressPlace): void;
+  /** Stops as `cancel` does, without waiting for the end. */
+  stop(id: EntityId): void;
   /** No delete request is sent after this call, apart from one already on its way. Resolves once the clear has ended. */
   cancel(id: EntityId): Promise<void>;
   /** For a clear whose end was saved elsewhere: leaves everything as it is, and asks nothing more of Discord. */
@@ -87,7 +89,8 @@ function createPlaces(most: number) {
 const describe = (problem: unknown): string => (problem instanceof Error ? (problem.stack ?? problem.message) : typeof problem);
 
 export function createEngine(parts: ClearingParts): Engine {
-  const { discord, access, store, log, pace } = parts;
+  const { discord, access, settings, journal, store, log, pace } = parts;
+  const switchedOff = (guild: GuildId): boolean => !settings.read(guild, 'clearing').enabled;
   const jobs = new Map<EntityId, Job>();
   const places = createPlaces(mostWorking);
   let launch: ((id: EntityId, job: Job) => void) | null = null;
@@ -441,13 +444,15 @@ export function createEngine(parts: ClearingParts): Engine {
     target.snapshot = null;
     const isLast = !targets.some(isLeft);
     if (isLast) {
-      clear.status = targets.some((t) => t.state === 'cancelled' && t.failure === null) ? 'cancelled' : 'finished';
+      clear.status = targets.some((t) => t.state === 'cancelled' && (t.failure === null || t.failure.code === 'featureOff')) ? 'cancelled' : 'finished';
       clear.finishedAt = discord.serverTime();
     }
     const saved = await save((tx) => {
       // The end of another channel may still be waiting to be saved, and an ended clear must not have a channel that is left.
       for (const each of isLast ? targets : [target]) tx.clears.saveTarget(each);
-      if (isLast) tx.clears.setStatus(clear.id, clear.status, clear.finishedAt);
+      if (!isLast) return;
+      tx.clears.setStatus(clear.id, clear.status, clear.finishedAt);
+      journal.add(tx, clear.guildId, clearEntry(clear, targets));
     }, signal);
     if (!saved) return false;
     log('info', 'clear.ended', {
@@ -491,6 +496,8 @@ export function createEngine(parts: ClearingParts): Engine {
     const actor: Actor = { guildId: clear.guildId, userId: clear.requestedBy, via: clear.source };
     const over = (): Ending | 'stopped' | null => {
       if (halt.aborted) return 'stopped';
+      // A channel whose old self is being deleted is finished whatever the settings say.
+      if (!hasBegun(target) && switchedOff(clear.guildId)) return { state: 'cancelled', failure: { code: 'featureOff' } };
       return late !== null && (late.aborted || discord.serverTime() - clear.createdAt >= pace.starting) ? { state: 'cancelled', failure: { code: 'expired' } } : null;
     };
     for (let failures = 1; ; failures += 1) {
@@ -559,7 +566,8 @@ export function createEngine(parts: ClearingParts): Engine {
       }
       const closed = await closeThread(work, ending !== 'stopped' && ending.failure?.code === 'forbidden', signal);
       if (!closed || (ending === 'stopped' && signal.aborted)) return false;
-      return await end(work, targets, ending === 'stopped' ? { state: 'cancelled', failure: null } : ending, signal);
+      const cancelled: Ending = { state: 'cancelled', failure: switchedOff(clear.guildId) ? { code: 'featureOff' } : null };
+      return await end(work, targets, ending === 'stopped' ? cancelled : ending, signal);
     } catch (problem) {
       log('error', 'clear.broke', { clearId: clear.id, channelId: target.channelId, problem: describe(problem) });
       target.countIsMinimum = !recreating;
@@ -619,6 +627,9 @@ export function createEngine(parts: ClearingParts): Engine {
       const job = jobs.get(id);
       job?.cancel.abort();
       await job?.ended.promise;
+    },
+    stop(id) {
+      jobs.get(id)?.cancel.abort();
     },
     drop(id) {
       jobs.get(id)?.dropped.abort();
