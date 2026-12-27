@@ -26,7 +26,16 @@ You need Docker with Compose. `/clear` deletes for good, so try it first on a se
    `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=17180994560`
 
 Then use `/clear` in a text or announcement channel, or in the chat of a voice channel. It deletes the threads too, if you have
-Manage Threads. With `keep-pinned`, pinned messages stay. `/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop
+Manage Threads. The confirmation says roughly how many messages there are. To delete only some of them, which leaves all threads alone:
+
+| Option | Deletes only |
+| --- | --- |
+| `last` | the newest N that match the other options |
+| `user` | messages from one person or bot |
+| `from` | messages from bots (with apps and webhooks), or from people |
+| `before`, `after` | messages sent before or after a moment, such as `2026-12-31` or `2026-12-31 18:00`, in UTC |
+
+With `keep-pinned`, pinned messages stay. `/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop
 goes on at the next start.
 
 **If something is wrong,** `docker compose logs bot` names the setting and the fix. `http://localhost:8080/healthz` says whether

@@ -78,7 +78,7 @@ Acceptance:
 Out of scope: forums, clearing one thread on its own
 
 ## S5 — Clear only some messages, with a rough count first
-Status: todo
+Status: done
 Delivers: Someone can clear the last N messages, one person's, only bots' or only people's, or those before or after a date, and sees roughly how many that is.
 Touches: discord, clearing, commands
 Depends on: S4

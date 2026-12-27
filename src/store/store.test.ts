@@ -26,7 +26,7 @@ const clear = (id: string): ClearRow => ({
   cutoffId: large, confirmation: 'confirmed', status: 'queued', createdAt: at, cancelRequestedAt: null, finishedAt: null, progressChannelId: null, progressMessageId: null,
 });
 const target = (id: string): TargetRow => ({
-  clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', phase: 'threads', includeThreads: true, cursorId: large,
+  clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', phase: 'threads', includeThreads: true, floorId: large, cursorId: large,
   threadId: large, threadReopened: true, deleted: 0, threadsDeleted: 1, threadsKept: 2, undeletable: 0, countIsMinimum: false, failure: null,
 });
 
@@ -62,6 +62,27 @@ test('a clear begun by the first version, which left threads alone, still does a
   const found = store.transaction((tx) => tx.clears.get('a' as EntityId))?.targets[0];
   assert.deepEqual(found, { ...target('a'), includeThreads: false, phase: 'messages', threadId: null, threadReopened: false });
 });
+
+const written = (filter: object) => (t: TestContext) => {
+  const store = openTemporary(t);
+  return store.transaction((tx) => {
+    tx.guilds.ensure(large, at);
+    tx.clears.insert({ ...clear('a'), filter: filter as ClearRow['filter'] }, [target('a')]);
+    return tx.clears.get('a' as EntityId)?.clear.filter;
+  });
+};
+for (const filter of [
+  { lastN: 10, authorId: large, before: at, after: at - 1, keepPinned: true },
+  { authorKind: 'bots', keepPinned: false },
+]) {
+  test(`a filter with ${Object.keys(filter).join(', ')} is stored and read back without change`, (t) => assert.deepEqual(written(filter)(t), filter));
+}
+for (const filter of [
+  {}, { keepPinned: 1 }, { keepPinned: true, contains: 'x' }, { keepPinned: true, toString: 'x' }, { keepPinned: true, lastN: 0 }, { keepPinned: true, lastN: 1.5 },
+  { keepPinned: true, authorId: 'Ann' }, { keepPinned: true, authorId: 5 }, { keepPinned: true, authorKind: 'all' }, { keepPinned: true, before: '2026' }, { keepPinned: true, after: null },
+]) {
+  test(`invariant 20: a filter this version cannot read in full is refused: ${JSON.stringify(filter)}`, (t) => assert.throws(() => written(filter)(t), /does not match its schema/));
+}
 
 test('a transaction that fails leaves nothing behind', (t) => {
   const store = openTemporary(t);
