@@ -40,7 +40,7 @@ function servers({ servers: list, inviteLink }) {
 }
 
 const marks = { text: '#', announcement: '#', forum: '#', voice: '🔊', category: '▸', other: '#' };
-const rights = { manageSettings: 'change settings', clearInPlace: 'delete messages', deleteThreads: 'delete threads', recreateChannel: 'replace channels', warn: 'warn members', timeout: 'time out members', kick: 'kick members', viewHistory: 'see the history of members' };
+const rights = { manageSettings: 'change settings', clearInPlace: 'delete messages', deleteThreads: 'delete threads', recreateChannel: 'replace channels', warn: 'warn members', timeout: 'time out members', kick: 'kick members', ban: 'ban members', viewHistory: 'see the history of members' };
 
 /** As Discord lists them: those in no category first, then each category with what is in it. */
 function grouped(channels) {
@@ -106,18 +106,43 @@ function clearingForm(id, saved, note) {
   return made;
 }
 
+const spans = [['60000', 'minutes'], ['3600000', 'hours'], ['86400000', 'days']];
+
 function moderationForm(id, saved, note) {
   const on = element('input', [], { type: 'checkbox' });
   on.checked = saved.enabled;
-  const made = form(id, 'moderation', saved, [element('p', labelled('Moderation is on', on))],
-    () => ({ enabled: on.checked, config: saved.config }),
-    (next, message) => made.replaceWith(moderationForm(id, next, message)));
+  const { rule } = saved.config;
+  const number = (name, value) => element('input', [], { type: 'text', name, inputmode: 'numeric', value, maxlength: '8' });
+  const warnings = number('ruleWarnings', rule === null ? '3' : String(rule.warnings));
+  const punishment = element('select', [['', 'Nothing'], ['timeout', 'Timeout'], ['kick', 'Kick'], ['ban', 'Ban']]
+    .map(([value, text]) => element('option', text, { value })), { name: 'rulePunishment' });
+  punishment.value = rule?.punishment.kind ?? '';
+  // The largest unit that says the saved length exactly.
+  const lasting = rule?.punishment.durationMs ?? null;
+  const [size] = [...spans].reverse().find(([one]) => lasting !== null && lasting % Number(one) === 0) ?? spans[rule === null ? 1 : 0];
+  const amount = number('ruleAmount', lasting === null ? (rule === null ? '1' : '') : String(lasting / Number(size)));
+  const unit = element('select', spans.map(([value, text]) => element('option', text, { value })), { name: 'ruleUnit' });
+  unit.value = size;
+  const chosen = () => {
+    const kind = punishment.value;
+    if (kind === '') return null;
+    // What is not a number is sent as it is, and the server says what is wrong with it.
+    const of = (text, times) => (/^\s*\d+\s*$/.test(text) ? Number(text) * times : text);
+    const durationMs = amount.value.trim() === '' && kind === 'ban' ? null : of(amount.value, Number(unit.value));
+    return { warnings: of(warnings.value, 1), punishment: kind === 'kick' ? { kind } : { kind, durationMs } };
+  };
+  const made = form(id, 'moderation', saved, [
+    element('p', labelled('Moderation is on', on)),
+    element('p', [labelled('After this many warnings', warnings), ' ', labelled('do', punishment)]),
+    element('p', element('label', ['Lasting (a timeout needs this; empty bans for good) ', amount, ' ', unit])),
+  ], () => ({ enabled: on.checked, config: { rule: chosen() } }),
+  (next, message) => made.replaceWith(moderationForm(id, next, message)));
   if (note !== undefined) made.append(element('p', note, { role: 'status' }));
   return made;
 }
 
 const logLabels = {
-  actor: 'Asked by', member: 'Member', reason: 'Reason', duration: 'For', seconds: 'Seconds', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
+  actor: 'Asked by', member: 'Member', punishment: 'Punishment', needs: 'Needs', reason: 'Reason', duration: 'For', seconds: 'Seconds', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
   threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared',
 };
 

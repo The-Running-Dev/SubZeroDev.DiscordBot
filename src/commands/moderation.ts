@@ -73,7 +73,9 @@ const erased = 'someone whose data was erased';
 const moment = (at: Millis): string => `<t:${Math.trunc(at / 1000)}:f>`;
 
 function recordText(record: ActionView): string {
-  const by = record.actor !== null ? `by <@${record.actor}>` : record.automatic ? 'by me, automatically' : `by ${erased}`;
+  // Nobody has decided about one that waits, or that was withdrawn without being dismissed.
+  const undecided = record.causedBy !== null && (record.state === 'due' || record.state === 'withdrawn');
+  const by = record.actor !== null ? `by <@${record.actor}>` : record.automatic ? 'by me, automatically' : undecided ? 'for too many warnings' : `by ${erased}`;
   const state = record.voided ? `voided by ${record.voided.by === null ? erased : `<@${record.voided.by}>`} ${moment(record.voided.at)}, no longer counts`
     : record.kind === 'warn' && record.state === 'applied' ? 'active' : states[record.state];
   const lasting = record.durationMs === null ? '' : ` for ${durationText(record.durationMs)}`;
@@ -93,6 +95,17 @@ function onePage(items: ActionView[]): ActionView[] {
     return length > longestReply;
   });
   return after < 0 ? items : items.slice(0, Math.max(after, 1));
+}
+
+/** What a warning's punishment came to, for the person who warned. */
+function punishmentText(punishment: ActionView, target: string): string {
+  const what = `${kinds[punishment.kind].toLowerCase()}${punishment.durationMs === null ? '' : ` for ${durationText(punishment.durationMs)}`}`;
+  switch (punishment.state) {
+    case 'due': return `A ${what} is now waiting: someone who may give it can apply or dismiss it from \`/history\`.`;
+    case 'applied': return `That called for a ${what}, and it was done.`;
+    case 'uncertain': return `That called for a ${what}. Discord did not answer, so look whether ${target} got it.`;
+    default: return `That called for a ${what}, but it was not done. The log says more.`;
+  }
 }
 
 /** Answers whether the command or button was one of these. */
@@ -116,6 +129,7 @@ export function moderationCommands({ discord, access, moderation, show, moderati
       case 'notTimedOut': return `${target} has no timeout. Nothing was done.`;
       case 'alreadyBanned': return `${target} is already banned, and not by me, so a ban of mine could later lift that one. Nothing was changed. Lift it in Discord first.`;
       case 'notWarning': return 'Only a warning can be voided. Nothing was changed.';
+      case 'notDue': return 'No such punishment is waiting in this server. Nothing was done.';
       case 'unsupportedChannel': return 'Slow mode can be set on text, voice, stage, forum and media channels. Nothing was changed.';
       case 'notFound': return `${target} is not in this server. Nothing was done.`;
       case 'notApplied': return error.cause.code === 'unavailable' && error.cause.mayHaveHappened
@@ -142,12 +156,22 @@ export function moderationCommands({ discord, access, moderation, show, moderati
     }
     const mayVoid = moderating(actor.guildId) && (await access.check(actor, 'warn')).ok;
     const voidable = mayVoid ? items.filter((one) => one.kind === 'warn' && !one.voided) : [];
+    // Buttons are offered only for what the person may give.
+    const waiting: ActionView[] = [];
+    for (const one of items) {
+      if (one.state === 'due' && moderating(actor.guildId) && (await access.check(actor, one.kind as 'timeout' | 'kick' | 'ban')).ok) waiting.push(one);
+    }
+    const numbered = [...voidable, ...waiting];
     const lines = items.map((one) => {
-      const number = voidable.indexOf(one) + 1;
+      const number = numbered.indexOf(one) + 1;
       return `${number > 0 ? `**${number}.** ` : ''}${recordText(one)}`;
     });
     await show(interaction, lines.join('\n'), [
       ...voidable.map((one, i) => ({ id: `history:void:${one.id}:${who ?? ''}:${after ?? ''}`, label: `Void ${i + 1}`, danger: true })),
+      ...waiting.flatMap((one, i) => [
+        { id: `history:apply:${one.id}:${who ?? ''}:${after ?? ''}`, label: `Apply ${voidable.length + i + 1}`, danger: true },
+        { id: `history:dismiss:${one.id}:${who ?? ''}:${after ?? ''}`, label: `Dismiss ${voidable.length + i + 1}` },
+      ]),
       { id: `history:refresh:${who ?? ''}`, label: 'Refresh' },
       ...(next === null ? [] : [{ id: `history:after:${who ?? ''}:${next}`, label: 'Older' }]),
     ]);
@@ -157,11 +181,13 @@ export function moderationCommands({ discord, access, moderation, show, moderati
     const [, verb, first = '', second = '', third = ''] = button.split(':');
     if (verb === 'after') return history(interaction, actor, (first || null) as UserId | null, second);
     if (verb === 'refresh') return history(interaction, actor, (first || null) as UserId | null);
-    const voided = await moderation.voidWarning(actor, first as EntityId);
+    const id = first as EntityId;
+    const done = verb === 'apply' ? await moderation.applyDue(actor, id)
+      : verb === 'dismiss' ? await moderation.dismissDue(actor, id) : await moderation.voidWarning(actor, id);
     // The page the button was on.
-    if (voided.ok) return history(interaction, actor, (second || null) as UserId | null, third || undefined);
+    if (done.ok) return history(interaction, actor, (second || null) as UserId | null, third || undefined);
     await interaction.tell({
-      text: voided.error.code === 'notFound' ? 'I cannot find that warning in this server. Nothing was changed.' : refusal(voided.error, actor, 'That member'),
+      text: verb === 'void' && done.error.code === 'notFound' ? 'I cannot find that warning in this server. Nothing was changed.' : refusal(done.error, actor, 'That member'),
     });
   }
 
@@ -201,7 +227,8 @@ export function moderationCommands({ discord, access, moderation, show, moderati
     if (what.name === 'warn') {
       const warned = await moderation.warn(actor, who, why);
       await show(interaction, !warned.ok ? refusal(warned.error, actor, target)
-        : `Warned ${target}. They now have ${warned.value.activeWarnings} active warning${warned.value.activeWarnings === 1 ? '' : 's'}.`);
+        : `Warned ${target}. They now have ${warned.value.activeWarnings} active warning${warned.value.activeWarnings === 1 ? '' : 's'}.${
+          warned.value.punishment === null ? '' : ` ${punishmentText(warned.value.punishment, target)}`}`);
       return true;
     }
     if (what.name === 'ban') {
