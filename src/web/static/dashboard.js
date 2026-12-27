@@ -1,3 +1,5 @@
+import { clearSection } from './clear.js';
+
 const main = document.querySelector('main');
 
 /** Names come from Discord, so they only ever become text. */
@@ -143,6 +145,7 @@ function server({ id, name, channels, roles, may }, settings, log) {
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
     ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing)]),
+    ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
     ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),
     element('ul', grouped(channels).map((channel) => element('li', `${marks[channel.kind]} ${channel.name}`))),
