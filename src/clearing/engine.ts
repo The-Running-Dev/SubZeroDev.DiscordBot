@@ -573,7 +573,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     if (clear.cancelRequestedAt !== null) job.cancel.abort();
     const halt = AbortSignal.any([signal, job.cancel.signal]);
     const late = new AbortController();
-    const hour = clear.requestedBy === null ? undefined : setTimeout(() => late.abort(), Math.max(clear.createdAt + pace.starting - discord.serverTime(), 0));
+    const hour = clear.requestedBy === null || clear.source === 'schedule' ? undefined : setTimeout(() => late.abort(), Math.max(clear.createdAt + pace.starting - discord.serverTime(), 0));
     const requests = discord.requests(clear.guildId, 'background', 'clearing');
     const reason = `Clear ${id}${clear.requestedBy === null ? '' : ` requested by ${clear.requestedBy}`}`;
     // Those that had started go first.

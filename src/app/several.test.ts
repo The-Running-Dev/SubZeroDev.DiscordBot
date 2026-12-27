@@ -297,6 +297,21 @@ for (const [what, starting, says] of [['the right to clear', 60_000, /may no lon
   });
 }
 
+test('S7.4: before its first deletion a channel is saved as started, so a restart does not take it for untouched', async (t) => {
+  const { discord, folder, ask, report } = await several(t);
+  // Voice channels have no threads, whose step saves on its own before anything is deleted.
+  const voice = discord.addChannel('talk', { type: 2 });
+  discord.post(3, { to: voice });
+  const saved: unknown[] = [];
+  discord.intercept = (r) => {
+    if (r.path.endsWith('/bulk-delete')) saved.push(...rows(folder, 'SELECT t.state, c.status FROM clear_target t JOIN clear c ON c.id = t.clear_id'));
+    return null;
+  };
+  const { token } = await ask(discord.moderator, 'clear', { channel: voice.id, 'skip-confirmation': true });
+  await report(token);
+  assert.deepEqual(saved.map((row) => ({ ...(row as object) })), [{ state: 'running', status: 'running' }]);
+});
+
 test('S7.5: channels that cannot be cleared any more at Confirm are dropped, and without any left nothing starts', async (t) => {
   const { discord, folder, ask, report, text } = await several(t);
   const { parent, channels } = category(discord, 3, 2);
