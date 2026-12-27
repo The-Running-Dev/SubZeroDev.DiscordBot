@@ -68,7 +68,12 @@ async function scheduling(t: TestContext) {
     await until('the change', () => (text(token) ?? '') !== reply.text);
     return text(token) ?? '';
   };
-  return { ...bot, query, schedules, clears, entries, add, refused, list, later, ran, change };
+  /** Turns the feature of clearing on or off, as `/feature` does. */
+  const clearing = async (on: boolean) => {
+    const { reply } = await ask(discord.moderator, 'feature', { feature: 'clearing', state: on ? 'on' : 'off' });
+    assert.match(reply.text, /Clearing is now/);
+  };
+  return { ...bot, query, schedules, clears, entries, add, refused, list, later, ran, change, clearing };
 }
 
 test('S13.1: a schedule shows the channels and warnings, saves nothing until confirmed, then clears without asking', async (t) => {
@@ -263,7 +268,7 @@ test('S13.9: recreating a scheduled channel makes the schedule point to the new 
   assert.equal(made.messages.length, 0);
 });
 
-test('a channel already being cleared is left out of the run and named in the log', async (t) => {
+test('S14.5 a channel already being cleared is left out of the run and named in the log', async (t) => {
   const { discord, entries, clears, add, later, ran, confirmed } = await scheduling(t);
   await add();
   let release: () => void = () => {};
@@ -309,4 +314,86 @@ test('a list too long for one message names the channels in its file', async (t)
   const file = discord.replies.get(token)?.[0]?.file;
   assert.match(file?.text ?? '', /#room-9/);
   assert.doesNotMatch(file?.text ?? '', /<#|<t:/);
+});
+
+const category = { type: 4 };
+/** The text of each log entry of schedules, with its details. */
+const logged = (entries: () => Record<string, unknown>[]) => entries().filter((entry) => entry.kind === 'schedule').map((entry) => `${entry.summary} ${entry.details}`);
+
+test('S14.3 schedules of a server the bot was removed from stay paused when clearing is switched off and on', async (t) => {
+  const { discord, schedules, add, clearing, later, change } = await scheduling(t);
+  await add();
+  discord.removeBot(discord.guildId);
+  discord.invite(discord.guildId);
+  await later(minute);
+  await clearing(false);
+  await clearing(true);
+  assert.equal(schedules()[0]?.next_due_at, null);
+  await change('resume');
+  assert.notEqual(schedules()[0]?.next_due_at, null);
+});
+
+test('S14.1 a schedule on a category warns, clears a channel added later at the next run, and names it as new that time only', async (t) => {
+  const { discord, entries, add, later, ran } = await scheduling(t);
+  const games = discord.addChannel('games', category);
+  const chess = discord.addChannel('chess', { parentId: games.id });
+  discord.post(3, { daysOld: 1, to: chess });
+  const preview = await add({ ...hourly, channel: games.id });
+  assert.match(preview, /also covers channels added to it later/i);
+  assert.match(preview, new RegExp(`<#${games.id}>`));
+  await later(61 * minute);
+  await ran(1);
+  assert.equal(chess.messages.length, 0);
+  assert.deepEqual(logged(entries).filter((entry) => /first time/.test(entry)), []);
+
+  const poker = discord.addChannel('poker', { parentId: games.id });
+  discord.post(3, { daysOld: 1, to: poker });
+  await later(61 * minute);
+  await ran(2);
+  assert.equal(poker.messages.length, 0);
+  const named = logged(entries).filter((entry) => /first time/.test(entry));
+  assert.equal(named.length, 1);
+  assert.match(named[0] ?? '', new RegExp(poker.id));
+  assert.doesNotMatch(named[0] ?? '', new RegExp(chess.id));
+
+  await later(61 * minute);
+  await ran(3);
+  assert.equal(logged(entries).filter((entry) => /first time/.test(entry)).length, 1);
+});
+
+test('S14.1 a category needs the right to clear in every channel that is in it', async (t) => {
+  const { discord, refused } = await scheduling(t);
+  const games = discord.addChannel('games', category);
+  const secret = discord.addChannel('secret', { parentId: games.id, overwrites: [{ id: discord.moderatorRole, type: 0, allow: '0', deny: String(bits.manage) }] });
+  assert.match(await refused({ ...hourly, channel: games.id }), new RegExp(`Manage Messages.*<#${secret.id}>`));
+});
+
+test('S14.2 turning clearing on again resumes every schedule but the one an admin had paused', async (t) => {
+  const { discord, schedules, add, change, clearing } = await scheduling(t);
+  const other = discord.addChannel('other');
+  await add();
+  await add({ ...hourly, channel: other.id });
+  await change('pause', 0);
+  await clearing(false);
+  assert.deepEqual(schedules().map((row) => row.next_due_at), [null, null]);
+  await clearing(true);
+  const [paused, resumed] = schedules();
+  assert.equal(paused?.next_due_at, null);
+  assert.notEqual(resumed?.next_due_at, null);
+});
+
+test('S14.4 a due schedule of a server that is out of reach keeps its due time and runs afterwards', async (t) => {
+  const { discord, schedules, clears, add, ran, list } = await scheduling(t);
+  await add();
+  const due = schedules()[0]?.next_due_at;
+  discord.post(3, { daysOld: 1 });
+  discord.beginOutage(discord.guildId);
+  discord.advance(61 * minute);
+  await wait(1500);
+  assert.equal(schedules()[0]?.next_due_at, due);
+  assert.equal(clears().length, 0);
+  discord.endOutage(discord.guildId);
+  await list();
+  await ran(1);
+  assert.equal(discord.messages.length, 0);
 });

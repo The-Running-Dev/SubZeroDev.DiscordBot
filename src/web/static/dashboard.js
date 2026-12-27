@@ -1,4 +1,5 @@
 import { clearSection } from './clear.js';
+import { scheduleSection } from './schedules.js';
 
 const main = document.querySelector('main');
 
@@ -139,13 +140,14 @@ function logList(id, { items, next }, channels) {
   return [element('h2', 'Log'), items.length === 0 ? element('p', 'Nothing has been logged yet.') : list, older];
 }
 
-function server({ id, name, channels, roles, may }, settings, log) {
+function server({ id, name, channels, roles, may }, settings, log, schedules) {
   return [
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
     ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing)]),
     ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
+    schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),
     ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),
     element('ul', grouped(channels).map((channel) => element('li', `${marks[channel.kind]} ${channel.name}`))),
@@ -164,8 +166,9 @@ async function show() {
     else if (id === undefined) content = servers(body);
     else {
       // Each is shown only to who may have it; a refusal leaves that part out.
-      const [settings, log] = await Promise.all([ask(`api/servers/${id}/settings`), ask(`api/servers/${id}/log`)]);
-      content = server(body, settings.status === 200 ? settings.body : null, log.status === 200 ? log.body : null);
+      const [settings, log, schedules] = await Promise.all([ask(`api/servers/${id}/settings`), ask(`api/servers/${id}/log`), ask(`api/servers/${id}/schedules`)]);
+      const had = (answer) => (answer.status === 200 ? answer.body : null);
+      content = server(body, had(settings), had(log), had(schedules));
     }
   } catch {
     content = [element('p', 'The dashboard cannot be reached. Try again in a moment.')];

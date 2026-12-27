@@ -60,8 +60,8 @@ clear stays, with only what is newer.
 `/clears` shows how far a clear is and can stop it, until an old channel is being deleted. A clear that was cut off by a stop
 goes on at the next start.
 
-**To clear again and again,** use `/schedule add`. Name channels as for `/clear` (categories cannot be scheduled yet), and give
-either `every-hours`, or `weekdays` (such as `mon thu`, or `daily`) with a `time`, in the time zone set for the server, which
+**To clear again and again,** use `/schedule add`. Name channels as for `/clear`, or a category, which also covers channels
+added to it later, private ones included; the log names each one the first time a run reaches it. Give either `every-hours`, or `weekdays` (such as `mon thu`, or `daily`) with a `time`, in the time zone set for the server, which
 is UTC until changed. `older-than-days` deletes only what is older than that; without it, everything goes. The bot shows what it
 will do and saves nothing until you confirm; after that no run asks again. Setting up, changing and removing need Manage Server
 as well as the rights a clear needs. `/schedule list` shows each schedule with its next run; `pause`, `resume` and `remove` are
@@ -78,6 +78,9 @@ lasts 7 days; a server you join later appears after signing in again.
 Channels can be cleared there too, with what `/clear` offers and under the same rights: choose the channels, or a category,
 and press Clear. The bot shows what it is about to do and waits for a yes. **Holding Shift while pressing Clear starts at once,
 without asking.** The count rises on the page while it works, and Cancel stops it.
+
+Repeating clears can be added, changed, paused, resumed and removed there as well, with the same rights and refusals as
+`/schedule`. Saving always asks first.
 
 To reach it from elsewhere, put a proxy with https in front of it and set `PUBLIC_URL` to the address people use. If that
 address has a path, the proxy has to take the path off before passing a request on.

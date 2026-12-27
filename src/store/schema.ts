@@ -106,4 +106,11 @@ CREATE TABLE schedule_target (
 ALTER TABLE clear ADD COLUMN schedule_id TEXT REFERENCES schedule(id) ON DELETE SET NULL;
 CREATE INDEX clear_by_schedule ON clear(schedule_id, id) WHERE schedule_id IS NOT NULL;
 `,
+  // The channels a schedule on a category has known, so that one added later can be named the first time.
+  `CREATE TABLE schedule_known (
+  schedule_id TEXT NOT NULL REFERENCES schedule(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL,
+  PRIMARY KEY (schedule_id, channel_id)
+);
+`,
 ];

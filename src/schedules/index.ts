@@ -1,7 +1,7 @@
 import type { Access, AccessError } from '../access/index.ts';
 import { type ChannelReplaced, type ClearFilter, type Clearing, mostChannels } from '../clearing/index.ts';
 import { type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Result, type UserId } from '../core/index.ts';
-import type { ChannelView, DiscordClient } from '../discord/index.ts';
+import { type ChannelView, channelsOf, type DiscordClient } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
 import { isNotWritable, type ScheduleRow, type Store, type Tx } from '../store/index.ts';
@@ -29,8 +29,11 @@ export type ScheduleError = { module: 'schedules' } & (
   | { code: 'notWritable' });
 
 export interface Schedules {
-  preview(actor: Actor, input: ScheduleInput): Promise<Result<SchedulePreview, AccessError | ScheduleError>>;
+  /** `changing` names the schedule that is to be changed, which does not count against the limit again. */
+  preview(actor: Actor, input: ScheduleInput, changing?: EntityId): Promise<Result<SchedulePreview, AccessError | ScheduleError>>;
   create(actor: Actor, input: ScheduleInput, confirmed: true): Promise<Result<ScheduleView, AccessError | ScheduleError>>;
+  /** Keeps what holds the schedule. The next due time moves only when the times it repeats at change. */
+  update(actor: Actor, id: EntityId, input: ScheduleInput, confirmed: true): Promise<Result<ScheduleView, AccessError | ScheduleError>>;
   /** Resuming lifts what an admin or the bot's removal holds, never what clearing being off holds. */
   setPaused(actor: Actor, id: EntityId, paused: boolean): Promise<Result<ScheduleView, AccessError | ScheduleError>>;
   remove(actor: Actor, id: EntityId): Promise<Result<void, AccessError | ScheduleError>>;
@@ -85,14 +88,27 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
     repeat: row.repeat as Repeat, nextDueAt: row.nextDueAt, holds: holdsOf(row), createdBy: row.createdBy, lastClearId: tx.schedules.lastClear(row.id),
   });
 
-  /** Manage Server, and the right to clear each of these channels for both the person and the bot. */
+  const channelsIn = (guild: GuildId) => discord.guild(guild)?.channels;
+  const isCategory = (guild: GuildId, id: ChannelId): boolean => channelsIn(guild)?.get(id)?.kind === 'category';
+  /** What a run clears: the channels named, and those now in the categories named. One that is not there is kept, to be named as gone. */
+  const covered = (guild: GuildId, targets: ChannelId[]): ChannelId[] => channelsOf(channelsIn(guild), targets).filter((id) => {
+    const kind = channelsIn(guild)?.get(id)?.kind;
+    return kind === undefined || clearableKinds.has(kind);
+  });
+  /** Of those, the ones that are there because their category is named. */
+  const throughCategory = (guild: GuildId, targets: ChannelId[]): ChannelId[] => covered(guild, targets).filter((id) => !targets.includes(id));
+
+  /** Manage Server, and the right to clear each channel and category named, and each channel now in those, for both the person and the bot. */
   async function allowed(actor: Actor, targets: ChannelId[], wipe: boolean): Promise<Result<void, AccessError | ScheduleError>> {
     const manage = await access.check(actor, 'manageSettings');
     if (!manage.ok) return manage;
+    const guild = discord.guild(actor.guildId);
     for (const channelId of targets) {
-      const guild = discord.guild(actor.guildId);
       const kind = guild?.channels.get(channelId)?.kind;
-      if (guild?.available && (kind === undefined || !clearableKinds.has(kind))) return fail({ module: 'schedules', code: 'unsupportedChannel', channelId });
+      if (guild?.available && (kind === undefined || (kind !== 'category' && !clearableKinds.has(kind)))) return fail({ module: 'schedules', code: 'unsupportedChannel', channelId });
+    }
+    for (const channelId of new Set([...targets, ...covered(actor.guildId, targets)])) {
+      const kind = channelsIn(actor.guildId)?.get(channelId)?.kind;
       // A wipe takes the threads too. A forum's posts are threads whatever is cleared.
       const caps = (wipe && kind !== 'voice') || kind === 'forum' ? (['clearInPlace', 'deleteThreads'] as const) : (['clearInPlace'] as const);
       for (const cap of caps) {
@@ -106,13 +122,13 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
   }
 
   /** Whether a new schedule may be set up as asked. */
-  async function acceptable(actor: Actor, input: ScheduleInput): Promise<Result<void, AccessError | ScheduleError>> {
+  async function acceptable(actor: Actor, input: ScheduleInput, changing?: EntityId): Promise<Result<void, AccessError | ScheduleError>> {
     const field = problemIn(input);
     if (field !== null) return invalid(field);
     const may = await allowed(actor, input.targets, input.what.kind === 'wipe');
     if (!may.ok) return may;
     if (switchedOff(actor.guildId)) return off;
-    return store.read((tx) => tx.schedules.list(actor.guildId)).length >= mostSchedules ? tooMany : may;
+    return changing === undefined && store.read((tx) => tx.schedules.list(actor.guildId)).length >= mostSchedules ? tooMany : may;
   }
 
   /** What clearing being off and the other holds leave of the due time: counted from now once nothing holds it. */
@@ -122,6 +138,8 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
     row.nextDueAt = nextRun(row.repeat as Repeat, zoneOf(row.guildId), now, now);
   }
 
+  const listed = (found: ChannelId[]) => ({ channels: found.length, ...Object.fromEntries(found.map((channel, index) => [index === 0 ? 'channel' : `channel${index + 1}`, channel])) });
+
   /** Makes one clear for a schedule that is due and moves it on, as one change. */
   function start(guild: GuildId, id: EntityId, now: Millis): void {
     store.transaction((tx) => {
@@ -129,15 +147,23 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
       const row = tx.schedules.get(guild, id);
       if (!row || row.nextDueAt === null || row.nextDueAt > now) return;
       const channels = discord.guild(guild)?.channels;
-      let left = row.targets.filter((channel) => !channels?.has(channel) || tx.clears.holding(channel) !== null);
+      const targets = covered(guild, row.targets);
+      let left = targets.filter((channel) => !channels?.has(channel) || tx.clears.holding(channel) !== null);
+      // Those in a category that this schedule has not reached yet, and was not set up with.
+      const known = tx.schedules.known(row.id);
+      const added = throughCategory(guild, row.targets).filter((channel) => !known.has(channel) && !left.includes(channel));
       const filter: ClearFilter = { keepPinned: row.keepPinned, ...(row.maxAgeMs === null ? {} : { before: (now - row.maxAgeMs) as Millis }) };
-      const started = clearing.startScheduled(tx, guild, id, row.targets, filter);
-      if (started === null) left = row.targets;
+      const started = clearing.startScheduled(tx, guild, id, targets, filter);
+      if (started === null) left = targets;
+      else if (added.length > 0) {
+        tx.schedules.addKnown(row.id, added);
+        journal.add(tx, guild, { kind: 'schedule', summary: 'A scheduled clear reached channels added to its category, for the first time', details: listed(added) });
+      }
       if (left.length > 0) {
         journal.add(tx, guild, {
           kind: 'schedule',
           summary: started === null ? 'A scheduled clear did not run: none of its channels could be cleared then' : 'A scheduled clear left out channels that were being cleared or are gone',
-          details: { channels: left.length, ...Object.fromEntries(left.map((channel, index) => [index === 0 ? 'channel' : `channel${index + 1}`, channel])) },
+          details: listed(left),
         });
       }
       row.nextDueAt = nextRun(row.repeat as Repeat, zoneOf(guild), now, row.anchorAt);
@@ -147,19 +173,46 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
   }
 
   return {
-    async preview(actor, input) {
-      const may = await acceptable(actor, input);
+    async preview(actor, input, changing) {
+      const may = await acceptable(actor, input, changing);
       if (!may.ok) return may;
-      const channels = discord.guild(actor.guildId)?.channels;
-      const targets = [...new Set(input.targets)];
-      const threads = targets.some((id) => {
+      const channels = channelsIn(actor.guildId);
+      const targets = covered(actor.guildId, input.targets);
+      const later = input.targets.some((id) => isCategory(actor.guildId, id));
+      // What comes later into a category may have threads too.
+      const threads = (later && input.what.kind === 'wipe') || targets.some((id) => {
         const kind = channels?.get(id)?.kind;
         return kind === 'forum' || (input.what.kind === 'wipe' && kind !== 'voice');
       });
       return ok({
         channels: targets.map((id) => ({ id, name: channels?.get(id)?.name ?? '', selfRoleMessages: 0 })),
-        warnings: [...(threads ? (['threadsDeleted'] as const) : []), ...(input.keepPinned ? [] : (['pinsLost'] as const))],
+        warnings: [...(later ? (['laterChannelsIncluded'] as const) : []), ...(threads ? (['threadsDeleted'] as const) : []), ...(input.keepPinned ? [] : (['pinsLost'] as const))],
       });
+    },
+
+    async update(actor, id, input) {
+      const may = await acceptable(actor, input, id);
+      if (!may.ok) return may;
+      const now = discord.serverTime();
+      const guildId = actor.guildId;
+      const changed = saving((tx): Result<ScheduleView, ScheduleError> => {
+        if (switchedOff(guildId)) return off;
+        const row = tx.schedules.get(guildId, id);
+        if (!row) return notFound;
+        const targets = [...new Set(input.targets)];
+        const newlyNamed = targets.filter((target) => !row.targets.includes(target));
+        const sameTimes = JSON.stringify(row.repeat) === JSON.stringify(input.repeat);
+        Object.assign(row, { targets, maxAgeMs: input.what.kind === 'wipe' ? null : input.what.ageMs, keepPinned: input.keepPinned, repeat: input.repeat });
+        if (!sameTimes) {
+          row.anchorAt = now;
+          if (row.nextDueAt !== null) row.nextDueAt = nextRun(input.repeat, zoneOf(guildId), now, now);
+        }
+        tx.schedules.update(row);
+        tx.schedules.addKnown(id, throughCategory(guildId, newlyNamed));
+        log('info', 'schedule.changed', { scheduleId: id, guildId });
+        return ok(viewOf(tx, row));
+      });
+      return changed.ok ? changed.value : changed;
     },
 
     async create(actor, input) {
@@ -179,6 +232,7 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
         };
         tx.guilds.ensure(guildId, now);
         tx.schedules.insert(row);
+        tx.schedules.addKnown(row.id, throughCategory(guildId, row.targets));
         log('info', 'schedule.created', { scheduleId: row.id, guildId });
         return ok(viewOf(tx, row));
       });

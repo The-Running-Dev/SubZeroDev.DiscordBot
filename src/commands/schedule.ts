@@ -114,7 +114,7 @@ export function scheduleCommands({ discord, access, schedules, timeZone, permiss
       case 'botMissing': return `I need ${permissionList(access.botLacks(actor.guildId, error.capability, error.channelId))} in ${there(error.channelId)} to clear it. Nothing was changed.`;
       case 'notInServer': return 'You are not in this server. Nothing was changed.';
       case 'cannotCheck': return `${unchecked(error.until)} Nothing was changed. Try again shortly.`;
-      case 'unsupportedChannel': return `I cannot set up a repeating clear for ${there(error.channelId)}. Name text or announcement channels, forums or voice channels, not categories or threads. Nothing was saved.`;
+      case 'unsupportedChannel': return `I cannot set up a repeating clear for ${there(error.channelId)}. Name text or announcement channels, forums, voice channels or categories, not threads. Nothing was saved.`;
       case 'invalid': return {
         targets: 'Name between 1 and 100 channels. Nothing was saved.',
         age: `\`${ageOption}\` must be from 1 to 3650. Nothing was saved.`,
@@ -159,13 +159,15 @@ export function scheduleCommands({ discord, access, schedules, timeZone, permiss
     previews.set(id, { actor, input, until: (now + previewLasts) as Millis });
     const { warnings, channels } = preview.value;
     const text = [
-      `Clear ${channelsText(channels.map((c) => c.id))} ${repeatText(input.repeat, timeZone(actor.guildId))}?`,
+      `Clear ${channelsText(channels.length > 0 ? channels.map((c) => c.id) : input.targets)} ${repeatText(input.repeat, timeZone(actor.guildId))}?`,
       `Each time this deletes ${whatText(input)}, without asking again. **Deleted messages cannot be brought back.**`,
       input.keepPinned ? 'Pinned messages and posts are kept.' : 'Pinned messages are deleted too.',
       !warnings.includes('threadsDeleted') ? 'Threads and what is in them stay. In a forum, old posts are deleted with all their replies.' : 'Threads and forum posts are deleted too, with all their replies.',
+      ...(warnings.includes('laterChannelsIncluded') ? [`${input.targets.filter((id) => discord.guild(actor.guildId)?.channels.get(id)?.kind === 'category').map((id) => `<#${id}>`).join(', ')}: this also covers channels added to it later, private ones included.`] : []),
       'A channel that is being cleared at that moment is left out of that run.',
     ].join('\n');
-    await show(interaction, fit(text, new Map(channels.map((c) => [c.id, c.name]))), [{ id: `schedule:confirm:${id}`, label: 'Confirm', danger: true }, { id: 'schedule:cancel', label: 'Cancel' }]);
+    const names = new Map([...(discord.guild(actor.guildId)?.channels ?? [])].map(([channelId, channel]) => [channelId, channel.name]));
+    await show(interaction, fit(text, names), [{ id: `schedule:confirm:${id}`, label: 'Confirm', danger: true }, { id: 'schedule:cancel', label: 'Cancel' }]);
   }
 
   async function confirm(interaction: InteractionView, actor: Actor, id: string): Promise<void> {

@@ -20,6 +20,11 @@ export interface ScheduleRow {
 /** Only `schedules` uses these. */
 export interface ScheduleQueries {
   insert(schedule: ScheduleRow): void;
+  /** Saves what it clears, how, and when. */
+  update(schedule: ScheduleRow): void;
+  /** The channels it has known, of those that are in a category it names. */
+  known(id: EntityId): Set<ChannelId>;
+  addKnown(id: EntityId, channels: ChannelId[]): void;
   get(guild: GuildId, id: EntityId): ScheduleRow | null;
   /** Oldest first. */
   list(guild: GuildId): ScheduleRow[];
@@ -56,6 +61,12 @@ export function scheduleQueries(db: DatabaseSync): ScheduleQueries {
   const insert = db.prepare(`INSERT INTO schedule (id, guild_id, max_age_ms, keep_pinned, repeat, anchor_at, held_by_admin, held_feature_off, held_bot_removed,
     next_due_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertTarget = db.prepare('INSERT INTO schedule_target (schedule_id, channel_id) VALUES (?, ?)');
+  const updateInput = db.prepare('UPDATE schedule SET max_age_ms = ?, keep_pinned = ?, repeat = ? WHERE id = ?');
+  const dropTargets = db.prepare('DELETE FROM schedule_target WHERE schedule_id = ?');
+  const selectKnown = db.prepare('SELECT channel_id FROM schedule_known WHERE schedule_id = ?');
+  const insertKnown = db.prepare('INSERT OR IGNORE INTO schedule_known (schedule_id, channel_id) VALUES (?, ?)');
+  // The channel a clear made in another's place is not one somebody added.
+  const replaceKnown = db.prepare('UPDATE OR IGNORE schedule_known SET channel_id = ?3 WHERE channel_id = ?2 AND schedule_id IN (SELECT id FROM schedule WHERE guild_id = ?1)');
   const selectOne = db.prepare('SELECT * FROM schedule WHERE guild_id = ? AND id = ?');
   const selectList = db.prepare('SELECT * FROM schedule WHERE guild_id = ? ORDER BY id');
   const selectDue = db.prepare('SELECT * FROM schedule WHERE next_due_at <= ? ORDER BY next_due_at, id');
@@ -78,13 +89,28 @@ export function scheduleQueries(db: DatabaseSync): ScheduleQueries {
     targets: selectTargets.all(row.id as string).map((target) => readId(target.channel_id)),
   });
 
+  const repeatOf = (s: ScheduleRow): string => {
+    const repeat = JSON.stringify(s.repeat);
+    readRepeat(repeat);
+    return repeat;
+  };
+
   return {
     insert(s) {
-      const repeat = JSON.stringify(s.repeat);
-      readRepeat(repeat);
+      const repeat = repeatOf(s);
       insert.run(s.id, s.guildId, s.maxAgeMs, s.keepPinned ? 1 : 0, repeat, s.anchorAt, s.heldByAdmin ? 1 : 0, s.heldFeatureOff ? 1 : 0, s.heldBotRemoved ? 1 : 0,
         s.nextDueAt, s.createdBy);
       for (const channel of s.targets) insertTarget.run(s.id, channel);
+    },
+    update(s) {
+      updateInput.run(s.maxAgeMs, s.keepPinned ? 1 : 0, repeatOf(s), s.id);
+      updateDue.run(s.anchorAt, s.heldByAdmin ? 1 : 0, s.heldFeatureOff ? 1 : 0, s.heldBotRemoved ? 1 : 0, s.nextDueAt, s.id);
+      dropTargets.run(s.id);
+      for (const channel of s.targets) insertTarget.run(s.id, channel);
+    },
+    known: (id) => new Set(selectKnown.all(id).map((row) => readId(row.channel_id))),
+    addKnown(id, channels) {
+      for (const channel of channels) insertKnown.run(id, channel);
     },
     get(guild, id) {
       const row = selectOne.get(guild, id);
@@ -99,6 +125,7 @@ export function scheduleQueries(db: DatabaseSync): ScheduleQueries {
     replaceChannel(guild, from, to) {
       replace.run(guild, from, to);
       dropOld.run(guild, from);
+      replaceKnown.run(guild, from, to);
     },
     forgetCreator(user, guild) {
       forget.run(user, guild);
