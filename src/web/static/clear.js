@@ -41,11 +41,40 @@ function readMoment(text) {
   return Number.isNaN(at.getTime()) || at.toISOString().slice(0, 16) !== `${day}T${time}` ? null : at.getTime();
 }
 
-function what({ lastN, authorId, authorKind, before, after, keepPinned }) {
-  const which = lastN === undefined ? 'Every message' : `The newest ${counted(lastN, 'message')}`;
-  const from = authorId !== undefined ? ` from the person ${authorId}` : authorKind === 'bots' ? ' from bots, apps and webhooks' : authorKind === 'people' ? ' from people' : '';
+/** `one` is what is chosen: a message, or in a forum a post. */
+function what({ lastN, authorId, authorKind, before, after, keepPinned }, one) {
+  const inForum = one === 'post';
+  const which = lastN === undefined ? `Every ${one}` : `The newest ${counted(lastN, one)}`;
+  const whose = authorId !== undefined ? `the person ${authorId}` : authorKind === 'bots' ? 'bots, apps and webhooks' : authorKind === 'people' ? 'people' : '';
+  const from = whose === '' ? '' : ` ${inForum ? 'started by' : 'from'} ${whose}`;
   const when = [...(after === undefined ? [] : [`after ${inUtc(after)}`]), ...(before === undefined ? [] : [`before ${inUtc(before)}`])];
-  return `${which}${from}${when.length === 0 ? '' : ` sent ${when.join(' and ')}`}, ${keepPinned ? 'except pinned ones' : 'pinned ones included'}.`;
+  const sent = !inForum ? ' sent' : from === '' ? ' started' : '';
+  return `${which}${from}${when.length === 0 ? '' : `${sent} ${when.join(' and ')}`}, ${keepPinned ? 'except pinned ones' : 'pinned ones included'}.`;
+}
+
+/** Whether nothing but keeping pinned messages narrows it down. Only then do threads go. */
+const isWipe = ({ keepPinned: _, ...rest }) => Object.values(rest).every((part) => part === undefined);
+
+/** What goes besides what was counted: whole posts, threads, and what others wrote in them. */
+function reach({ channels, method, filter }) {
+  const forums = channels.filter((channel) => channel.kind === 'forum');
+  const withThreads = channels.filter((channel) => channel.kind === 'text' || channel.kind === 'announcement');
+  const uncounted = withThreads.length === 0 ? [] : ['Messages in threads are not counted.'];
+  if (method === 'recreate') return [...uncounted, 'Also deleted is what is posted before the old channel is gone.'];
+  const newer = `One with something ${filter.keepPinned ? 'pinned or ' : ''}posted after you confirm stays, with only that.`;
+  const kept = withThreads.filter((channel) => channel.threadsKept).length;
+  return [
+    ...uncounted,
+    ...(forums.length === 0 ? [] : [[
+      'In a forum, whole posts are chosen, by who started each and when. Each is deleted with all its replies, also those by other people.',
+      newer,
+      ...(filter.keepPinned ? ['Pinned posts stay as they are.'] : []),
+      ...(filter.authorKind === undefined ? [] : ['A post whose first message is gone stays too, because I cannot tell who started it.']),
+    ].join(' ')]),
+    ...(withThreads.length === 0 ? [] : [!isWipe(filter) ? 'Threads and what is in them stay.' : kept === withThreads.length
+      ? 'Threads stay as they are, because you do not have Manage Threads.'
+      : `Threads are deleted too, with all that is in them, also what other people wrote${kept === 0 ? '' : ', except where the list says that they stay'}. ${newer}`]),
+  ];
 }
 
 const post = (body) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -134,12 +163,14 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
       dialog.close();
       say('Nothing was deleted.');
     });
+    const inForum = preview.channels.every((channel) => channel.kind === 'forum');
     dialog.replaceChildren(
       element('h3', preview.method === 'recreate' ? 'Replace these channels?' : 'Delete in these channels?'),
       element('ul', counts.map((text) => element('li', text))),
       element('p', preview.method === 'recreate'
         ? 'Method: replace. A new channel with the same name, place, settings and permissions is made, and the old one is deleted with everything in it.'
-        : `Method: delete the messages. ${what(preview.filter)}`),
+        : `Method: delete the ${inForum ? 'posts' : 'messages'}. ${what(preview.filter, inForum ? 'post' : 'message')}`),
+      ...reach(preview).map((text) => element('p', text)),
       ...(preview.excluded.length === 0 ? [] : [element('p', 'Not cleared:'), element('ul', leftOut(preview.excluded).map((text) => element('li', text)))]),
       ...(preview.warnings.length === 0 ? [] : [element('ul', preview.warnings.map((warning) => element('li', warningTexts[warning] ?? warning)), { class: 'warnings' })]),
       element('p', 'What is deleted cannot be brought back.'),

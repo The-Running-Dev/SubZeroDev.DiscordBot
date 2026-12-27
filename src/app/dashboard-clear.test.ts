@@ -262,3 +262,77 @@ test('S12 a request that is not a clear request is refused, and nothing is delet
   assert.equal((await person.open(`/api/servers/${discord.guildId}/clears/preview`, { method: 'POST', body: {} })).status, 403);
   assert.deepEqual(saved(bot), []);
 });
+
+test('S12.1 the dialog says that threads go too, with what others wrote in them', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  discord.thread({ replies: 3, daysOld: 1, by: { id: discord.helper } });
+  discord.post(2, { daysOld: 1 });
+  const { page, dialog, press } = await onPage(t, bot);
+  await press();
+  assert.match(dialog.text, /Messages in threads are not counted\./);
+  assert.match(dialog.text, /Threads are deleted too, with all that is in them, also what other people wrote\. One with something posted after you confirm stays, with only that\./);
+  await dialog.button('No, keep everything').click();
+
+  // A filtered clear leaves them.
+  page.named('from').value = 'people';
+  await press();
+  assert.match(dialog.text, /Threads and what is in them stay\./);
+  assert.doesNotMatch(dialog.text, /Threads are deleted/);
+});
+
+test('S12.1 the dialog says that threads stay for somebody without Manage Threads', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  discord.post(2, { daysOld: 1 });
+  const person = await signedIn(bot, discord.helper);
+  const page = await openPage(t, person, `#/servers/${discord.guildId}`);
+  page.one((one) => one.attributes.get('value') === discord.channelId).checked = true;
+  await page.button('Clear').click();
+  const dialog = page.one((one) => one.tag === 'dialog');
+  assert.match(dialog.text, /Threads stay as they are, because you do not have Manage Threads\./);
+  assert.doesNotMatch(dialog.text, /Threads are deleted/);
+});
+
+test('S12.1 the dialog for a forum says that whole posts go, with the replies of others', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  discord.channelType = 15;
+  discord.dispatch('CHANNEL_UPDATE', { id: discord.channelId, guild_id: discord.guildId, type: 15, name: 'general', position: 0, permission_overwrites: [] });
+  discord.thread({ replies: 7, daysOld: 1 });
+  await wait(200);
+  const { page, dialog, press } = await onPage(t, bot);
+  const whole = /In a forum, whole posts are chosen, by who started each and when\. Each is deleted with all its replies, also those by other people\./;
+
+  page.named('lastN').value = '1';
+  await press();
+  assert.match(dialog.text, /The newest 1 post, pinned ones included\./);
+  assert.match(dialog.text, whole);
+  assert.doesNotMatch(dialog.text, /Threads|1 message/);
+  await dialog.button('No, keep everything').click();
+
+  page.named('lastN').value = '';
+  page.named('from').value = 'one';
+  page.named('person').value = discord.member;
+  page.named('keepPinned').checked = true;
+  await press();
+  assert.match(dialog.text, new RegExp(`Every post started by the person ${discord.member}, except pinned ones\\.`));
+  assert.match(dialog.text, whole);
+  assert.match(dialog.text, /Pinned posts stay as they are\./);
+  await dialog.button('No, keep everything').click();
+
+  page.named('from').value = 'bots';
+  await press();
+  assert.match(dialog.text, /A post whose first message is gone stays too, because I cannot tell who started it\./);
+});
+
+test('S12.1 the dialog for replacing says that what is posted until the old channel is gone is deleted too', async (t) => {
+  const bot = await running(t);
+  allowChannels(bot);
+  bot.discord.post(2, { daysOld: 1 });
+  const { page, dialog, press } = await onPage(t, bot);
+  page.named('method').value = 'recreate';
+  await press();
+  assert.match(dialog.text, /Also deleted is what is posted before the old channel is gone\./);
+  assert.match(dialog.text, /Messages in threads are not counted\./);
+});
