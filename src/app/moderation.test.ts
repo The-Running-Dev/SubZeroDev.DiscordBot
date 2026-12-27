@@ -756,6 +756,40 @@ test('S17.6 a refused lift is tried hourly, and logged the first time and then d
   await until('the record', () => records(bot)[1]?.state === 'applied' && pending(bot).length === 0);
 });
 
+test('S17.6 a lift with no clear answer is kept in the history, and logged no more often than a refusal', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await ban(bot, { duration: '1m' });
+  discord.intercept = (request) => (request.method === 'DELETE' && request.path.includes('/bans/') ? { status: 500, body: {} } : null);
+  for (let times = 1; times <= 3; times += 1) {
+    await later(bot, hour + minute);
+    await until(`${times} attempts`, () => pending(bot)[0]?.attempts === times, 10_000);
+  }
+  assert.equal(logged(bot, 'A temporary ban may not have been lifted'), 1);
+  assert.equal(logged(bot, 'A temporary ban could not be lifted'), 0);
+  assert.deepEqual(records(bot).map((one) => one.state), ['applied', 'uncertain', 'uncertain', 'uncertain']);
+});
+
+test('S17 a stop does not wait for every ban that is due', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (const member of ['901', '902', '903']) await ban(bot, { member, duration: '1m' });
+  await bot.stop();
+  discord.advance(hour);
+  let looked = 0;
+  discord.intercept = async (request) => {
+    if (request.method !== 'GET' || !request.path.includes('/bans/')) return null;
+    looked += 1;
+    await new Promise((done) => setTimeout(done, 500));
+    return null;
+  };
+  await bot.start();
+  await until('the first lift', () => looked === 1, 10_000);
+  await bot.stop();
+  assert.equal(looked, 1);
+  assert.equal(discord.bans.size, 2);
+});
+
 test('S17.7 a permanent ban stays, and a duration under 1 minute or over 5 years is refused', async (t) => {
   const bot = await running(t);
   const { discord } = bot;

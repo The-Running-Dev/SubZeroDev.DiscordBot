@@ -128,7 +128,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   /** Under way, or done. Lifting asks Discord, so a tick can outlast the time between ticks. */
   let lifting: Promise<void> | null = null;
   function liftBans(): void {
-    lifting ??= moderation.tick(discord.serverTime())
+    lifting ??= moderation.tick(discord.serverTime(), stopping.signal)
       .catch((problem: unknown) => log('warn', 'bans.notLifted', { problem: problem instanceof Error ? problem.message : typeof problem }))
       .then(() => {
         lifting = null;

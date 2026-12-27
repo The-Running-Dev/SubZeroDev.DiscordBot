@@ -43,7 +43,8 @@ export interface Moderation {
   /** `durationMs` null bans for good. A ban of the bot's own gets the new end and nothing is sent. */
   ban(actor: Actor, member: UserId, durationMs: number | null, reason: string): Answer<BanView>;
   /** Lifts the bot's own bans whose end has passed, and finds out what became of bans asked for when the program stopped. */
-  tick(now: Millis): Promise<void>;
+  /** No further ban is started on once `halt` is aborted. */
+  tick(now: Millis, halt?: AbortSignal): Promise<void>;
   /** 0 turns it off. */
   setSlowMode(actor: Actor, channel: ChannelId, seconds: number): Answer<{ channelId: ChannelId; seconds: number }>;
   /**
@@ -209,7 +210,7 @@ export function createModeration({ access, discord, settings, journal, store, lo
     return alone(guild, member, async () => {
       const requests = discord.requests(guild, 'interactive', 'moderation');
       const asked = await requests.getBan(member);
-      if (!asked.ok) return fail({ module: 'access', code: 'cannotCheck' } as const);
+      if (!asked.ok) return fail({ module: 'access', code: 'cannotCheck', ...(asked.error.code === 'refusalsPaused' ? { until: asked.error.until } : {}) } as const);
 
       const now = discord.serverTime();
       const row: ActionRow = {
@@ -283,12 +284,12 @@ export function createModeration({ access, discord, settings, journal, store, lo
     if (!current || current.nextAttemptAt > now) return;
     const requests = discord.requests(guild, 'events', 'moderation');
     const drop = (tx: Tx): void => tx.moderation.deletePendingUnban(guild, member);
-    const later = (cause: DiscordError, also?: (tx: Tx) => void): void => {
+    const later = (cause: DiscordError, also?: (tx: Tx) => void, summary = summaries.unban.failed): void => {
       save((tx) => {
         also?.(tx);
         tx.moderation.putPendingUnban({ ...current, attempts: current.attempts + 1, nextAttemptAt: (now + retryMs) as Millis });
         if (current.attempts % failuresPerLog !== 0) return;
-        journal.add(tx, guild, { kind: 'moderation', summary: summaries.unban.failed, details: { member, cause: cause.code, next: 'Tried again every hour' } });
+        journal.add(tx, guild, { kind: 'moderation', summary, details: { member, cause: cause.code, next: 'Tried again every hour' } });
       });
     };
 
@@ -315,8 +316,8 @@ export function createModeration({ access, discord, settings, journal, store, lo
     if (sent.ok || sent.error.code === 'notFound') {
       settle(row, 'applied', drop);
     } else if (sent.error.code === 'unavailable' && sent.error.mayHaveHappened) {
-      settle(row, 'uncertain');
-      later(sent.error);
+      // The record is kept, and the log hears of it as of a refusal: the first time and then daily.
+      later(sent.error, (tx) => tx.moderation.settle(row.id, 'uncertain'), summaries.unban.uncertain);
     } else {
       // Nothing happened, and it will be tried again: the record would only say so once an hour.
       later(sent.error, (tx) => tx.moderation.forget(row.id));
@@ -326,8 +327,9 @@ export function createModeration({ access, discord, settings, journal, store, lo
   return {
     ban,
 
-    async tick(now) {
+    async tick(now, halt) {
       for (const row of unknownBans.values()) {
+        if (halt?.aborted) return;
         if (!discord.guild(row.guildId)) continue;
         await alone(row.guildId, row.memberId, async () => {
           if (unknownBans.has(row.id)) await lookAt(row);
@@ -335,6 +337,7 @@ export function createModeration({ access, discord, settings, journal, store, lo
       }
       for (const pending of store.read((tx) => tx.moderation.pendingUnbans(now))) {
         // A server the bot is not in can lift nothing; its bans wait.
+        if (halt?.aborted) return;
         if (!discord.guild(pending.guildId)) continue;
         await alone(pending.guildId, pending.memberId, () => lift(pending, now));
       }
