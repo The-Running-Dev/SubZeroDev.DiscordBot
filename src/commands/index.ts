@@ -1,7 +1,8 @@
-import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, needed } from '../access/index.ts';
+import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, manageServer, needed } from '../access/index.ts';
 import { type Clearing, type ClearingError, type ClearPreview, type ClearView, type Confirmation, isWipe, mostUnfinished, type RoughCount } from '../clearing/index.ts';
 import type { Actor, ChannelId, EntityId, Log, Millis } from '../core/index.ts';
 import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, isPassing, type OutgoingMessage } from '../discord/index.ts';
+import type { Settings, SettingsError } from '../settings/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated } from './recreate.ts';
 import { readTargets, targetOptions } from './targets.ts';
@@ -13,6 +14,14 @@ export const definitions: CommandDefinition[] = [
     options: [...targetOptions, ...filterOptions, ...methodOptions, { name: skipOption, kind: 'switch', description: 'Start at once, without asking. Deleted messages cannot be brought back.' }],
   },
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
+  {
+    name: 'feature', description: 'Turn a feature of the bot on or off in this server.', neededPermissions: manageServer,
+    options: [
+      { name: 'feature', kind: 'text', description: 'Which feature', choices: [{ name: 'clearing', value: 'clearing' }] },
+      { name: 'state', kind: 'text', description: 'On or off', choices: [{ name: 'on', value: 'on' }, { name: 'off', value: 'off' }] },
+    ],
+  },
+  { name: 'settings', description: 'Open the settings of this server on the dashboard.', neededPermissions: manageServer },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
 
@@ -184,7 +193,8 @@ function targetText(view: ClearView, t: Target, lacks: Lacks): string {
   } else if (t.failure?.code === 'rejected') lines.push(`Stopped: Discord refused with code ${t.failure.discordCode}.`);
   else if (t.failure?.code === 'expired') lines.push('Not started within an hour after it was confirmed, so it was left alone.');
   else if (t.failure?.code === 'requesterNotAllowed') lines.push('Left alone, because the person who asked for it may no longer clear it.');
-  else if (t.failure?.code === 'botRemoved') lines.push('Stopped, because I was removed from the server.');
+    else if (t.failure?.code === 'botRemoved') lines.push('Stopped, because I was removed from the server.');
+  else if (t.failure?.code === 'featureOff') lines.push('Stopped, because clearing was turned off in this server.');
   else if (t.state === 'failed') lines.push('Stopped by a problem inside the bot. Use `/clear` to delete the rest.');
   else if (t.state === 'cancelled') lines.push('Cancelled before the end.');
   if (isClean(t) && !isWipe(view.filter)) lines.push('Everything else was left alone.');
@@ -206,9 +216,9 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; log: Log; about: About }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; settings: Settings; publicUrl: string; log: Log; about: About }
 
-export function registerCommands({ discord, access, clearing, log, about }: CommandsNeed): void {
+export function registerCommands({ discord, access, clearing, settings, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
@@ -251,8 +261,32 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       case 'previewExpired': return 'This confirmation was already used or is too old. Use `/clear` again.';
       case 'notFound': return 'Only the person who used `/clear` can confirm it.';
       case 'tooLateToCancel': return 'It is too late to cancel this: it has ended, or the old channel is already being deleted.';
+      case 'featureOff': return 'Clearing is turned off in this server. Someone with **Manage Server** can turn it on with `/feature`. Nothing was deleted.';
       case 'notWritable': return 'I cannot save anything right now, so nothing was done. Try again shortly; if it stays like this, whoever runs the bot should check its disk.';
     }
+  }
+
+  function settingsRefusal(error: AccessError | SettingsError): string {
+    switch (error.code) {
+      case 'actorMissing': return 'You need **Manage Server** to change settings. Nothing was changed.';
+      case 'notInServer': return 'You are not in this server. Nothing was changed.';
+      case 'cannotCheck': return `${unchecked(error.until)} Nothing was changed. ${tryAgain(error.until)}`;
+      case 'outdated': return 'Someone else changed this just now. Nothing was changed. Try again if you still want to.';
+      case 'notWritable': return 'I cannot save anything right now, so nothing was changed. Try again shortly.';
+      default: return 'That cannot be changed. Nothing was changed.';
+    }
+  }
+
+  async function feature(interaction: InteractionView, actor: Actor, given: ReadonlyMap<string, string | number | boolean>): Promise<void> {
+    const name = given.get('feature');
+    const state = given.get('state');
+    if (name !== 'clearing' || (state !== 'on' && state !== 'off')) return show(interaction, 'Choose both `feature` and `state`. Nothing was changed.');
+    const { revision } = settings.read(actor.guildId, name);
+    const changed = await settings.change(actor, name, { enabled: state === 'on', config: {} }, revision);
+    if (!changed.ok) return show(interaction, settingsRefusal(changed.error));
+    await show(interaction, state === 'on'
+      ? 'Clearing is now on in this server.'
+      : 'Clearing is now off in this server. Clears that were running are being stopped; a channel that is already being replaced is finished.');
   }
 
   async function preview(interaction: InteractionView, actor: Actor, given: Parameters<typeof readFilter>[0]): Promise<void> {
@@ -364,6 +398,8 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       else if (older !== null) await clears(interaction, actor, older);
       else if (command?.name === 'clear') await preview(interaction, actor, command.options);
       else if (command?.name === 'clears' || choice === 'clears:refresh') await clears(interaction, actor);
+      else if (command?.name === 'feature') await feature(interaction, actor, command.options);
+      else if (command?.name === 'settings') await show(interaction, `The settings of this server are on the dashboard: <${publicUrl}/#/servers/${actor.guildId}>`);
       else if (command?.name === 'about') await show(interaction, `Version ${about.version}, free software under the AGPL-3.0 licence.\nSource: <${about.sourceUrl}>`);
       else if (choice === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');
       else await interaction.tell({ text: 'I do not know this command. Discord may still be showing one from an older version.' });

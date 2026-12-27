@@ -4,8 +4,11 @@ import {
   type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type Snowflake, snowflakeAt, type UserId,
 } from '../core/index.ts';
 import type { DiscordClient } from '../discord/index.ts';
+import type { Journal } from '../journal/index.ts';
+import type { Settings } from '../settings/index.ts';
 import { type ClearRow, type ClearStatus, isNotWritable, type Store, type StoredFailure, type StoredFilter, type TargetRow, type TargetState, type Tx } from '../store/index.ts';
 import { createEngine } from './engine.ts';
+import { clearEntry } from './progress.ts';
 import { countPosts, countRoughly, hasManyOld, isWipe, pageSize, problemIn, type RoughCount } from './filter.ts';
 
 export { isWipe, type RoughCount } from './filter.ts';
@@ -34,7 +37,9 @@ export type ClearingError = { module: 'clearing' } & (
   | { code: 'notFound' }
   | { code: 'tooLateToCancel' }
   /** Saving failed, and nothing was done. */
-  | { code: 'notWritable' });
+  | { code: 'notWritable' }
+  /** Clearing is turned off in this server. */
+  | { code: 'featureOff' });
 
 export type ClearFilter = StoredFilter;
 export type ClearFailure = StoredFailure;
@@ -89,10 +94,13 @@ export interface Clearing {
   /** Unfinished clears first, then the newest. A page can hold fewer than `limit`: what the person may not see is left out. */
   list(actor: Actor, page: PageRequest): Promise<Result<Page<ClearView>, AccessError | ClearingError>>;
   /**
-   * Ends every clear of a server as cancelled, as part of the same change to the database, and stops asking Discord for them at once.
+   * Cancels every clear of a server, as part of the same change to the database, and stops asking Discord for them at once.
+   * After `botRemoved` they have ended. After `featureOff` they end on their own and are reported, and a channel whose old self is being deleted is still finished.
    * If the change cannot be saved, the caller has to try again.
    */
-  cancelAll(tx: Tx, guild: GuildId, why: 'botRemoved'): void;
+  cancelAll(tx: Tx, guild: GuildId, why: 'botRemoved' | 'featureOff'): void;
+  /** Removes clears that ended over 90 days ago. */
+  prune(now: Millis): void;
   /** Does the deleting: takes up unfinished clears again, and returns after `signal` aborts. */
   run(signal: AbortSignal): Promise<void>;
 }
@@ -100,7 +108,7 @@ export interface Clearing {
 /** Moves everything that refers to a channel to the one that replaced it, as part of the same change to the database. */
 export type ChannelReplaced = (tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId) => void;
 export interface ClearingParts {
-  discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; access: Access; store: Store; log: Log; pace: Pace; channelReplaced: ChannelReplaced;
+  discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; access: Access; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log; pace: Pace; channelReplaced: ChannelReplaced;
 }
 
 /** Waiting times in milliseconds. Tests use shorter ones. */
@@ -124,6 +132,8 @@ export interface Pace {
 export const usualPace: Pace = { saving: 60_000, firstRetry: 1_000, longestRetry: 60_000, privateProgress: 5_000, publicProgress: 30_000, pinsTrusted: 5_000, cancelling: 5_000, counting: 5_000, starting: 3_600_000 };
 
 const previewLifetime = 15 * 60_000;
+/** How long an ended clear is kept. */
+const keptFor = 90 * 86_400_000;
 /** Channels counted at the same time, so that one preview does not use up all requests the bot may send. */
 const countedAtOnce = 5;
 
@@ -153,7 +163,9 @@ type Clearable = Omit<ClearPreview['channels'][number], 'count' | 'manyOldMessag
 type Seen = Pick<ClearPreview['channels'][number], 'count' | 'manyOldMessages'>;
 
 export function createClearing(parts: ClearingParts): Clearing {
-  const { discord, access, store, log, pace } = parts;
+  const { discord, access, settings, journal, store, log, pace } = parts;
+  const switchedOff = (guild: GuildId): boolean => !settings.read(guild, 'clearing').enabled;
+  const off = fail({ module: 'clearing', code: 'featureOff' } as const);
   const engine = createEngine(parts);
   const previews = new Map<EntityId, { preview: ClearPreview; guildId: GuildId; userId: UserId }>();
 
@@ -278,6 +290,7 @@ export function createClearing(parts: ClearingParts): Clearing {
 
   return {
     async preview(actor, request, withCount) {
+      if (switchedOff(actor.guildId)) return off;
       const field = problemIn(request.filter);
       if (field !== null) return fail({ module: 'clearing', code: 'invalidFilter', field });
       if (request.method === 'recreate' && (request.filter.keepPinned || !isWipe(request.filter))) return fail({ module: 'clearing', code: 'recreateWithFilter' });
@@ -331,6 +344,8 @@ export function createClearing(parts: ClearingParts): Clearing {
         filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
         finishedAt: null, progressChannelId, progressMessageId: null,
       };
+      // Nothing may wait between this and the saving, or a clear could slip past a switch-off that has just cancelled the others.
+      if (switchedOff(actor.guildId)) return off;
       const inserted = saving((tx): Result<TargetRow[], ClearingError> => {
         if (fullServer(tx, clear.guildId)) return tooMany(mostUnfinished);
         const rows: TargetRow[] = [];
@@ -420,15 +435,28 @@ export function createClearing(parts: ClearingParts): Clearing {
     cancelAll(tx, guild, why) {
       const now = discord.serverTime();
       for (const id of tx.clears.list(guild, false, null, -1)) {
-        engine.drop(id);
         const found = tx.clears.get(id);
+        if (why === 'featureOff') {
+          if (!found?.targets.some((t) => isLeft(t) && !hasBegun(t))) continue;
+          tx.clears.requestCancel(id, found.clear.cancelRequestedAt ?? now);
+          engine.stop(id);
+          log('info', 'clear.cancelledForServer', { clearId: id, guildId: guild, why });
+          continue;
+        }
+        engine.drop(id);
         if (!found) continue;
-        for (const target of found.targets) if (isLeft(target)) tx.clears.saveTarget({ ...target, state: 'cancelled', failure: { code: why }, snapshot: null });
+        const targets = found.targets.map((target): TargetRow => (isLeft(target) ? { ...target, state: 'cancelled', failure: { code: why }, snapshot: null } : target));
+        for (const target of targets) tx.clears.saveTarget(target);
         tx.clears.setStatus(id, 'cancelled', now);
+        journal.add(tx, guild, clearEntry({ ...found.clear, status: 'cancelled' }, targets));
         // Nobody can bring that message up to date any more.
         if (found.clear.progressChannelId !== null) tx.clears.setProgress(id, found.clear.progressChannelId, null);
         log('info', 'clear.cancelledForServer', { clearId: id, guildId: guild, why });
       }
+    },
+
+    prune(now) {
+      store.transaction((tx) => tx.clears.prune((now - keptFor) as Millis));
     },
 
     run: (signal) => engine.run(signal),

@@ -58,4 +58,27 @@ CREATE UNIQUE INDEX one_clear_per_channel ON clear_target(channel_id) WHERE stat
 `,
   'ALTER TABLE clear_target ADD COLUMN thread_reopened INTEGER NOT NULL DEFAULT 0;',
   'CREATE TABLE dashboard_session (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, guild_ids TEXT NOT NULL, expires_at INTEGER NOT NULL);',
+  `
+CREATE TABLE feature_setting (
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  feature TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  config TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, feature)
+);
+CREATE TABLE log_entry (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  details TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  posted_at INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER
+);
+CREATE INDEX log_by_age ON log_entry(created_at);
+CREATE INDEX log_unposted ON log_entry(guild_id, id) WHERE next_attempt_at IS NOT NULL;
+`,
 ];

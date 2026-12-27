@@ -8,8 +8,8 @@ function element(tag, content, attributes = {}) {
   return made;
 }
 
-async function ask(path) {
-  const answer = await fetch(path);
+async function ask(path, options) {
+  const answer = await fetch(path, options);
   return { status: answer.status, body: await answer.json() };
 }
 
@@ -46,11 +46,104 @@ function grouped(channels) {
   return [...rest.filter((one) => !inCategory.has(one.parentId)), ...categories.flatMap((category) => [category, ...rest.filter((one) => one.parentId === category.id)])];
 }
 
-function server({ name, channels, roles, may }) {
+/** One part of the settings with its own Save button. `change` reads the form; `redraw` shows what is now saved. */
+function form(id, feature, saved, fields, change, redraw) {
+  const save = element('button', 'Save');
+  const made = element('form', [...fields, save]);
+  made.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    let note;
+    try {
+      const { status, body } = await ask(`api/servers/${id}/settings/${feature}`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...change(), revision: saved.revision }),
+      });
+      if (status === 200) return redraw(body, 'Saved.');
+      // Somebody else saved first: what they saved takes the place of what was typed here.
+      if (status === 409) return redraw(body.details.current, body.message);
+      note = body.message;
+    } catch {
+      note = 'The dashboard cannot be reached. Nothing may have been saved.';
+    }
+    save.disabled = false;
+    made.querySelector('[role=status]')?.remove();
+    made.append(element('p', note, { role: 'status' }));
+  });
+  return made;
+}
+
+const labelled = (text, control) => element('label', [`${text} `, control]);
+
+function generalForm(id, saved, channels, note) {
+  const takesMessages = channels.filter((one) => one.kind === 'text' || one.kind === 'announcement' || one.kind === 'voice');
+  const { logChannelId, timeZone } = saved.config;
+  const choice = element('select', [
+    element('option', 'No log channel', { value: '' }),
+    ...takesMessages.map((one) => element('option', `${marks[one.kind]} ${one.name}`, { value: one.id })),
+    // A chosen channel that is gone, or that this person cannot see, stays chosen until somebody picks another.
+    logChannelId !== null && !takesMessages.some((one) => one.id === logChannelId) ? element('option', 'A channel you cannot see', { value: logChannelId }) : null,
+  ]);
+  choice.value = logChannelId ?? '';
+  const zone = element('input', [], { type: 'text', value: timeZone, maxlength: '64', required: '' });
+  const made = form(id, 'general', saved, [element('p', labelled('Log channel', choice)), element('p', labelled('Time zone', zone))],
+    () => ({ enabled: true, config: { logChannelId: choice.value === '' ? null : choice.value, timeZone: zone.value.trim() } }),
+    (next, message) => made.replaceWith(generalForm(id, next, channels, message)));
+  if (note !== undefined) made.append(element('p', note, { role: 'status' }));
+  return made;
+}
+
+function clearingForm(id, saved, note) {
+  const on = element('input', [], { type: 'checkbox' });
+  on.checked = saved.enabled;
+  const made = form(id, 'clearing', saved, [element('p', labelled('Clearing is on', on))],
+    () => ({ enabled: on.checked, config: {} }),
+    (next, message) => made.replaceWith(clearingForm(id, next, message)));
+  if (note !== undefined) made.append(element('p', note, { role: 'status' }));
+  return made;
+}
+
+const logLabels = {
+  actor: 'Asked by', member: 'Member', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
+  threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared',
+};
+
+function logEntry({ at, summary, details, posted }, channels) {
+  const facts = Object.entries(details).flatMap(([key, value]) => {
+    if (value === null) return [];
+    if (!/^channel\d*$/.test(key)) return [`${logLabels[key] ?? key}: ${value}`];
+    const channel = channels.find((one) => one.id === value);
+    return [channel ? `${marks[channel.kind]} ${channel.name}` : `Channel ${value}`];
+  });
+  return element('li', [
+    element('time', new Date(at).toLocaleString(), { datetime: new Date(at).toISOString() }),
+    ` ${summary}`,
+    posted ? null : element('em', ' (not posted)'),
+    facts.length === 0 ? null : element('ul', facts.map((fact) => element('li', fact))),
+  ]);
+}
+
+function logList(id, { items, next }, channels) {
+  const list = element('ul', items.map((entry) => logEntry(entry, channels)));
+  const older = element('button', 'Show older', { type: 'button' });
+  let after = next;
+  older.hidden = after === null;
+  older.addEventListener('click', async () => {
+    const { status, body } = await ask(`api/servers/${id}/log?after=${after}`);
+    if (status !== 200) return;
+    list.append(...body.items.map((entry) => logEntry(entry, channels)));
+    after = body.next;
+    older.hidden = after === null;
+  });
+  return [element('h2', 'Log'), items.length === 0 ? element('p', 'Nothing has been logged yet.') : list, older];
+}
+
+function server({ id, name, channels, roles, may }, settings, log) {
   return [
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
+    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing)]),
+    ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),
     element('ul', grouped(channels).map((channel) => element('li', `${marks[channel.kind]} ${channel.name}`))),
     element('h2', 'Roles'),
@@ -65,7 +158,12 @@ async function show() {
     const { status, body } = await ask(id === undefined ? 'api/me' : `api/servers/${id}`);
     if (status === 401) content = [element('h1', 'Dashboard'), element('p', 'Sign in to see the servers you share with the bot.'), element('p', signIn())];
     else if (status !== 200) content = [element('p', body.message), element('p', element('a', 'All servers', { href: '#' }))];
-    else content = id === undefined ? servers(body) : server(body);
+    else if (id === undefined) content = servers(body);
+    else {
+      // Each is shown only to who may have it; a refusal leaves that part out.
+      const [settings, log] = await Promise.all([ask(`api/servers/${id}/settings`), ask(`api/servers/${id}/log`)]);
+      content = server(body, settings.status === 200 ? settings.body : null, log.status === 200 ? log.body : null);
+    }
   } catch {
     content = [element('p', 'The dashboard cannot be reached. Try again in a moment.')];
   }

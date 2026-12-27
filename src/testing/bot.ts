@@ -44,7 +44,7 @@ export async function program(discord: FakeDiscord, folder: ReturnType<typeof da
 }
 
 /** The whole bot, connected to a stand-in for Discord. Unless `limits` says otherwise, "a second" is so short that nothing waits for its turn. */
-export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Partial<Limits> = { second: 5 }, settings: Partial<Settings> = {}, special: Pick<Special, 'now'> = {}) {
+export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Partial<Limits> = { second: 5 }, settings: Partial<Settings> = {}, special: Pick<Special, 'now' | 'postingEvery'> = {}) {
   const discord = new FakeDiscord();
   const folder = dataFolder(t);
   const logged: string[] = [];

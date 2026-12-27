@@ -3,13 +3,17 @@ import { DatabaseSync } from 'node:sqlite';
 import { fail, type GuildId, type Millis, ok, type Result } from '../core/index.ts';
 import { type ClearQueries, clearQueries } from './clears.ts';
 import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
+import { type LogQueries, logQueries } from './log.ts';
 import { upgrades } from './schema.ts';
 import { type SessionQueries, sessionQueries } from './sessions.ts';
+import { type SettingQueries, settingQueries } from './settings.ts';
 
 export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot, TargetRow, TargetState } from './clears.ts';
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
+export type { LogRow } from './log.ts';
 export type { SessionRow } from './sessions.ts';
+export type { SettingRow } from './settings.ts';
 
 export type StoreError = { module: 'store' } & (
   | { code: 'alreadyOpen' } | { code: 'newerSchema'; found: number; supported: number }
@@ -30,11 +34,15 @@ export interface Tx {
   };
   clears: ClearQueries;
   sessions: SessionQueries;
+  settings: SettingQueries;
+  log: LogQueries;
 }
 
 export interface Store {
   /** All or nothing. `work` must not wait on anything, and must never call Discord. Throws when saving fails: see `isNotWritable`. */
   transaction<T>(work: (tx: Tx) => T): T;
+  /** For what only reads, which works while nothing can be saved. */
+  read<T>(work: (tx: Tx) => T): T;
   /** Tries a real save. */
   writable(): boolean;
   /** Of the copies saved before upgrades, keeps the newest, and that one for 30 days. */
@@ -115,9 +123,11 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
     },
     clears: clearQueries(database),
     sessions: sessionQueries(database),
+    settings: settingQueries(database),
+    log: logQueries(database),
   };
-  const transaction = <T>(work: () => T): T => {
-    database.exec('BEGIN IMMEDIATE');
+  const transaction = <T>(work: () => T, begin = 'BEGIN IMMEDIATE'): T => {
+    database.exec(begin);
     try {
       const value = work();
       database.exec('COMMIT');
@@ -129,6 +139,7 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
   };
   return ok({
     transaction: (work) => transaction(() => work(tx)),
+    read: (work) => transaction(() => work(tx), 'BEGIN'),
     writable() {
       try {
         transaction(() => database.exec(`PRAGMA user_version = ${released.length}`));

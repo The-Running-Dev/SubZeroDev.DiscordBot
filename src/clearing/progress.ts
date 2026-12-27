@@ -128,3 +128,22 @@ export function createReporter({ clear, targets, place, requests, pace, log, sig
     },
   };
 }
+
+/** What the log keeps about a clear that has ended. The summary names no one and no channel. */
+export function clearEntry(clear: ClearRow, targets: TargetRow[]): { kind: 'clear'; summary: string; details: Record<string, string | number | null> } {
+  const sum = (count: (target: TargetRow) => number): number => targets.reduce((total, target) => total + count(target), 0);
+  const failed = sum((t) => Number(t.state === 'failed'));
+  const notCleared = sum((t) => Number(t.state === 'cancelled'));
+  const undeletable = sum((t) => t.undeletable);
+  const outcome = clear.status === 'cancelled' ? 'A clear was cancelled' : failed + notCleared + undeletable > 0 ? 'A clear finished with problems' : 'A clear finished';
+  return {
+    kind: 'clear',
+    summary: targets.some((t) => t.countIsMinimum) ? `${outcome}. At least this much was deleted` : outcome,
+    details: {
+      method: clear.method === 'recreate' ? 'new channel' : 'in place', actor: clear.requestedBy,
+      deleted: sum((t) => t.deleted), undeletable, threadsDeleted: sum((t) => t.threadsDeleted), threadsKept: sum((t) => t.threadsKept),
+      replaced: sum((t) => Number(t.phase === 'finish' && t.replacementId !== null)), channels: targets.length, failed, notCleared,
+      ...Object.fromEntries(targets.map((t, index) => [`channel${index + 1}`, (t.phase === 'finish' ? t.replacementId : null) ?? t.channelId])),
+    },
+  };
+}

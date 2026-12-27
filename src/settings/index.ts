@@ -1,0 +1,142 @@
+import type { Access, AccessError } from '../access/index.ts';
+import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, ok, parseSnowflake, type Result } from '../core/index.ts';
+import type { DiscordClient } from '../discord/index.ts';
+import { isNotWritable, type SettingRow, type Store, type Tx } from '../store/index.ts';
+
+export type Feature = 'general' | 'clearing';
+export interface FeatureConfig {
+  general: { logChannelId: ChannelId | null; timeZone: string };
+  clearing: Record<string, never>;
+}
+export interface Setting<F extends Feature> { enabled: boolean; config: FeatureConfig[F]; revision: number }
+export type AllSettings = { [F in Feature]: Setting<F> };
+export type SettingsError = { module: 'settings' } & (
+  | { code: 'invalid'; field: string; problem: string }
+  /** Somebody else saved first. */
+  | { code: 'outdated'; current: Setting<Feature> }
+  | { code: 'notWritable' });
+
+export interface Settings {
+  /** For the bot's own use: it asks nobody's rights, so it never answers a person directly. */
+  read<F extends Feature>(guild: GuildId, feature: F): Setting<F>;
+  view(actor: Actor): Promise<Result<AllSettings, AccessError>>;
+  change<F extends Feature>(actor: Actor, feature: F, next: { enabled: boolean; config: FeatureConfig[F] }, revision: number): Promise<Result<Setting<F>, AccessError | SettingsError>>;
+  /** Runs in the same transaction as the change that switched a feature on or off. */
+  onSwitched(handler: (tx: Tx, guild: GuildId, feature: Feature, enabled: boolean, now: Millis) => void): void;
+  /** Makes what referred to a channel that has been replaced refer to the new one. */
+  channelReplaced(tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId): void;
+}
+
+export const features: readonly Feature[] = ['general', 'clearing'];
+/** What applies until the first change. */
+const defaults: AllSettings = {
+  general: { enabled: true, config: { logChannelId: null, timeZone: 'UTC' }, revision: 0 },
+  clearing: { enabled: true, config: {}, revision: 0 },
+};
+
+type Fields = Record<string, unknown>;
+const isFields = (value: unknown): value is Fields => typeof value === 'object' && value !== null && !Array.isArray(value);
+type Problem = Extract<SettingsError, { code: 'invalid' }>;
+const wrong = (field: string, problem: string) => fail({ module: 'settings', code: 'invalid', field, problem } as const);
+
+function isTimeZone(name: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Each takes what a person or the database gave and answers the settings document, or what is wrong with it. */
+const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Problem> } = {
+  general(value) {
+    if (!isFields(value)) return wrong('config', 'is missing');
+    const { logChannelId, timeZone } = value;
+    const channel = typeof logChannelId === 'string' ? parseSnowflake(logChannelId) : null;
+    if (logChannelId !== null && channel === null) return wrong('logChannelId', 'is not a channel');
+    if (typeof timeZone !== 'string' || timeZone.length > 64 || !isTimeZone(timeZone)) return wrong('timeZone', 'is not a time zone, such as Europe/Sofia or UTC');
+    return ok({ logChannelId: channel as ChannelId | null, timeZone });
+  },
+  clearing: (value) => (isFields(value) ? ok({}) : wrong('config', 'is missing')),
+};
+
+export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {
+  const handlers: Parameters<Settings['onSwitched']>[0][] = [];
+  const reported = new Set<string>();
+
+  /** A damaged row turns its feature off in its server, and nothing else. */
+  function parse<F extends Feature>(guild: GuildId, feature: F, row: SettingRow | null): Setting<F> {
+    const fallback = defaults[feature] as Setting<F>;
+    if (row === null) return structuredClone(fallback);
+    let config: Result<FeatureConfig[F], Problem>;
+    try {
+      config = readers[feature](JSON.parse(row.config));
+    } catch {
+      config = wrong('config', 'is not readable');
+    }
+    if (config.ok) return { enabled: row.enabled, config: config.value, revision: row.revision };
+    const key = `${guild}:${feature}:${row.revision}`;
+    if (!reported.has(key)) {
+      reported.add(key);
+      log('error', 'settings.damaged', { guildId: guild, feature, field: config.error.field });
+    }
+    // The general settings cannot be off; their defaults post nowhere, which comes to the same.
+    return { ...structuredClone(fallback), enabled: feature === 'general', revision: row.revision };
+  }
+
+  const read = <F extends Feature>(guild: GuildId, feature: F): Setting<F> => parse(guild, feature, store.read((tx) => tx.settings.get(guild, feature)));
+
+  return {
+    read,
+    async view(actor) {
+      const allowed = await access.check(actor, 'manageSettings');
+      if (!allowed.ok) return allowed;
+      return ok({ general: read(actor.guildId, 'general'), clearing: read(actor.guildId, 'clearing') });
+    },
+    async change(actor, feature, next, revision) {
+      const allowed = await access.check(actor, 'manageSettings');
+      if (!allowed.ok) return allowed;
+      if (!features.includes(feature)) return wrong('feature', 'is not a feature');
+      if (typeof next.enabled !== 'boolean') return wrong('enabled', 'must be on or off');
+      if (feature === 'general' && !next.enabled) return wrong('enabled', 'the general settings cannot be turned off');
+      const config = readers[feature](next.config);
+      if (!config.ok) return config;
+      const guild = actor.guildId;
+      try {
+        return store.transaction((tx) => {
+          const now = discord.serverTime();
+          const current = parse(guild, feature, tx.settings.get(guild, feature));
+          if (current.revision !== revision) return fail({ module: 'settings', code: 'outdated', current } as const);
+          if (feature === 'general') {
+            const chosen = (config.value as FeatureConfig['general']).logChannelId;
+            // One that is kept may have been deleted since; only a new choice has to be there.
+            if (chosen !== null && chosen !== (current.config as FeatureConfig['general']).logChannelId) {
+              const kind = discord.guild(guild)?.channels.get(chosen)?.kind;
+              if (kind !== 'text' && kind !== 'announcement' && kind !== 'voice') return wrong('logChannelId', 'is not a channel of this server that takes messages');
+            }
+          }
+          tx.guilds.ensure(guild, now);
+          const saved: Setting<typeof feature> = { enabled: next.enabled, config: config.value, revision: current.revision + 1 };
+          tx.settings.put(guild, feature, { enabled: saved.enabled, config: JSON.stringify(saved.config), revision: saved.revision });
+          if (saved.enabled !== current.enabled) for (const handler of handlers) handler(tx, guild, feature, saved.enabled, now);
+          log('info', 'settings.changed', { guildId: guild, feature, enabled: saved.enabled, revision: saved.revision });
+          return ok(saved);
+        });
+      } catch (problem) {
+        if (!isNotWritable(problem)) throw problem;
+        return fail({ module: 'settings', code: 'notWritable' });
+      }
+    },
+    onSwitched(handler) {
+      handlers.push(handler);
+    },
+    channelReplaced(tx, guild, from, to) {
+      const row = tx.settings.get(guild, 'general');
+      if (row === null) return;
+      const current = parse(guild, 'general', row);
+      if (current.config.logChannelId !== from) return;
+      tx.settings.put(guild, 'general', { enabled: true, config: JSON.stringify({ ...current.config, logChannelId: to }), revision: current.revision + 1 });
+    },
+  };
+}

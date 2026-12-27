@@ -1,14 +1,18 @@
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
-import { type Access, type Capability, invitePermissions } from '../access/index.ts';
-import { type GuildId, type Log, parseSnowflake } from '../core/index.ts';
+import { type Access, type AccessError, type Capability, invitePermissions } from '../access/index.ts';
+import { type Actor, type GuildId, type Log, parseSnowflake } from '../core/index.ts';
 import type { DiscordClient, GuildView } from '../discord/index.ts';
 import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
+import type { Journal } from '../journal/index.ts';
+import { type Feature, features, type Settings, type SettingsError } from '../settings/index.ts';
 import { createGate } from './gate.ts';
 
 export interface WebNeeds {
   identity: Identity;
   access: Access;
+  settings: Pick<Settings, 'view' | 'change'>;
+  journal: Pick<Journal, 'list'>;
   discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
   log: Log;
   publicUrl: string;
@@ -24,11 +28,14 @@ const signInFailed = "Sign-in didn't work, try again";
 /** What a person may do in a server as a whole. */
 const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel'];
 
+/** More than any settings document needs. */
+const longestBody = 4096;
+
 const file = (name: string): string => readFileSync(new URL(`static/${name}`, import.meta.url), 'utf8');
 const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Answers everything on the dashboard's port but the health address. */
-export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+export function createWeb({ identity, access, settings, journal, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
   const own = new URL(publicUrl);
   const base = `${own.pathname.replace(/\/$/, '')}/`;
   const secure = own.protocol === 'https:';
@@ -60,7 +67,7 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     response.end(body);
   }
   const json = (call: Call, status: number, body: unknown, headers?: Record<string, string>): void => send(call, status, 'application/json', JSON.stringify(body), headers);
-  const refuse = (call: Call, status: number, code: string, message: string): void => json(call, status, { code, message, details: {} });
+  const refuse = (call: Call, status: number, code: string, message: string, details: object = {}): void => json(call, status, { code, message, details });
   const notFound = (call: Call): void => refuse(call, 404, 'notFound', 'There is nothing here.');
   const unavailable = (call: Call): void => refuse(call, 503, 'unavailable', 'Discord or the database cannot be reached. Try again in a moment.');
 
@@ -127,7 +134,8 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     json(call, 200, { userId: session.userId, servers, inviteLink: inviteLink() });
   }
 
-  async function server(call: Call, id: string): Promise<void> {
+  /** Runs `work` for a signed-in person on a server they were in at sign-in; anything else is answered here. */
+  async function inServer(call: Call, id: string, work: (actor: Actor, guild: GuildView) => Promise<void>): Promise<void> {
     const session = signedIn(call);
     if (!session) return;
     if (discord.status() !== 'ready') return unavailable(call);
@@ -135,12 +143,65 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     const guild = guildId === null ? null : discord.guild(guildId);
     // Discord is asked only about servers the person was in at sign-in, so nobody can make the bot ask about others.
     if (guildId === null || !guild || !session.guildIds.includes(guildId)) return notFound(call);
-    if (!(await questions(1, () => showServer(call, session, guild)))) tooMany(call);
+    const actor = { guildId, userId: session.userId, via: 'dashboard' } as const;
+    if (!(await questions(1, () => work(actor, guild)))) tooMany(call);
   }
 
-  async function showServer(call: Call, session: Session, guild: GuildView): Promise<void> {
+  function refused(call: Call, error: AccessError | SettingsError): void {
+    switch (error.code) {
+      case 'notInServer': notFound(call);
+        return;
+      case 'actorMissing': refuse(call, 403, 'notAllowed', 'You may not do this here. Nothing was changed.');
+        return;
+      case 'outdated': refuse(call, 409, 'outdated', 'Someone else saved first. These are their settings; yours were not saved.', { current: error.current });
+        return;
+      case 'invalid': refuse(call, 400, 'invalid', `${error.field} ${error.problem}. Nothing was saved.`, { field: error.field, problem: error.problem });
+        return;
+      default: unavailable(call);
+    }
+  }
+
+  /** The body as JSON, or null when it is too long or is not JSON. */
+  async function body(call: Call): Promise<unknown> {
+    const parts: Buffer[] = [];
+    let length = 0;
+    for await (const part of call.request as AsyncIterable<Buffer>) {
+      length += part.length;
+      // What is over is read and dropped, so that the answer still arrives.
+      if (length <= longestBody) parts.push(part);
+    }
+    if (length > longestBody) return null;
+    try {
+      return JSON.parse(Buffer.concat(parts).toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  async function showSettings(call: Call, actor: Actor): Promise<void> {
+    const all = await settings.view(actor);
+    if (!all.ok) return refused(call, all.error);
+    json(call, 200, all.value);
+  }
+
+  async function saveSettings(call: Call, actor: Actor, feature: Feature): Promise<void> {
+    const given = await body(call);
+    if (typeof given !== 'object' || given === null) return refuse(call, 400, 'invalid', 'That is not a settings document. Nothing was saved.');
+    // The settings module checks each part; here they are only named.
+    const { enabled, config, revision } = given as { enabled: boolean; config: never; revision: number };
+    const saved = await settings.change(actor, feature, { enabled, config }, revision);
+    if (!saved.ok) return refused(call, saved.error);
+    json(call, 200, saved.value);
+  }
+
+  async function showLog(call: Call, actor: Actor): Promise<void> {
+    const page = await journal.list(actor, { after: call.url.searchParams.get('after') ?? undefined });
+    if (!page.ok) return refused(call, page.error);
+    json(call, 200, page.value);
+  }
+
+  async function showServer(call: Call, actor: Actor, guild: GuildView): Promise<void> {
     const { id: guildId } = guild;
-    const actor = { guildId, userId: session.userId, via: 'dashboard' } as const;
     const channels = [...guild.channels.values()].sort((a, b) => a.position - b.position);
     const [member, may, seen] = await Promise.all([
       access.check(actor, 'viewServer'),
@@ -168,6 +229,11 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     if (!read && call.request.headers.origin !== own.origin) return refuse(call, 403, 'wrongOrigin', 'Changes are taken only from this dashboard.');
     const path = call.url.pathname;
     if (path === '/auth/sign-out' && method === 'POST') return signOut(call);
+    const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log)(?:\/([^/]+))?)?$/.exec(path) ?? [];
+    if (method === 'PUT' && server !== undefined && section === 'settings') {
+      const feature = features.find((one) => one === part);
+      return feature === undefined ? notFound(call) : inServer(call, server, (actor) => saveSettings(call, actor, feature));
+    }
     if (!read) return notFound(call);
     if (path === '/') return page(call, 200);
     const asset = Object.hasOwn(assets, path) ? assets[path] : undefined;
@@ -176,8 +242,10 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     if (path === '/auth/callback') return callback(call);
     if (path === '/api/about') return json(call, 200, { version, sourceUrl, inviteLink: inviteLink() });
     if (path === '/api/me') return me(call);
-    const [, id] = /^\/api\/servers\/([^/]+)$/.exec(path) ?? [];
-    if (id !== undefined) return server(call, id);
+    if (server !== undefined && part === undefined) {
+      if (section === undefined) return inServer(call, server, (actor, guild) => showServer(call, actor, guild));
+      return inServer(call, server, (actor) => (section === 'settings' ? showSettings(call, actor) : showLog(call, actor)));
+    }
     notFound(call);
   }
 
