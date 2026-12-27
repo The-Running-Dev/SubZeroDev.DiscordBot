@@ -75,13 +75,18 @@ export function createRecreating({ log, pace, channelReplaced }: ClearingParts, 
       if (!(await saved(until))) return null;
     }
     const { snapshot, temporaryTag, createAfter } = target;
+    let known: ChannelId | undefined;
     for (let failures = 1; target.replacementId === null; failures += 1) {
       const found = await ask(work, () => requests.findChannelsByTag(temporaryTag, createAfter), until);
       if (!found || until.aborted) return null;
       if (!found.ok) return failed(refusalOf(found.error));
       if (found.value.length > 1) return failed({ code: 'severalReplacements', channelIds: found.value });
-      const made = found.value[0] === undefined ? await requests.createChannel(snapshot, `clearing-${temporaryTag}`, reason, until) : { ok: true as const, value: found.value[0] };
-      if (made.ok) {
+      const there = found.value[0] ?? known;
+      const made = there === undefined ? await requests.createChannel(snapshot, `clearing-${temporaryTag}`, reason, until) : { ok: true as const, value: there };
+      if (made.ok && there === undefined && failures > 1) {
+        // An earlier attempt without an answer can have made one too by now, so look once more.
+        known = made.value;
+      } else if (made.ok) {
         target.replacementId = made.value;
         if (!(await saved(until))) return null;
       } else if (isPassing(made.error)) {

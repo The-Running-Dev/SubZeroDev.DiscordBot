@@ -412,6 +412,35 @@ test('S8.5: with two channels that carry the temporary name nothing is deleted, 
   assert.equal(old.messages.length, 5);
 });
 
+test('S8.5: a first new channel that appears only while a second is made is not left behind unnoticed', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let creates = 0;
+  discord.intercept = (r) => {
+    if (!isCreate(r)) return null;
+    creates += 1;
+    if (creates === 1) return refused(502, 0);
+    discord.addChannel((r.body as { name: string }).name);
+    return null;
+  };
+  const report = await end(await go());
+  const spare = temporary(discord);
+  assert.equal(spare.length, 2);
+  for (const { id } of spare) assert.match(report, new RegExp(`<#${id}>`));
+  assert.deepEqual([discord.requests.some((r) => r.method === 'DELETE'), old.messages.length], [false, 5]);
+});
+
+test('S8.5: a new channel that Discord does not list yet is not made again', async (t) => {
+  const { discord, go, end } = await recreating(t);
+  let creates = 0;
+  discord.intercept = (r) => {
+    if (isCreate(r)) creates += 1;
+    if (isCreate(r) && creates === 1) return refused(502, 0);
+    return creates > 1 && r.method === 'GET' && r.path === '/guilds/100/channels' ? { status: 200, body: [] } : null;
+  };
+  assert.match(await end(await go()), /^Replaced/);
+  assert.equal(creates, 2);
+});
+
 test('S8.6: when the requester loses Manage Channels just before the deletion, the old channel stays', async (t) => {
   const { discord, old, go, end } = await recreating(t);
   discord.intercept = (r) => {
@@ -583,11 +612,12 @@ test('S8.2: every channel of a category can be recreated, and one that cannot is
   assert.equal(discord.others.filter((c) => channels.includes(c)).length, 1);
 });
 
-for (const { old, options, offered } of [
-  { old: 100, options: {}, offered: true }, { old: 99, options: {}, offered: false }, { old: 150, options: { 'keep-pinned': true }, offered: false }, { old: 150, options: { user: '500' }, offered: false },
-] as { old: number; options: GivenOptions; offered: boolean }[]) {
-  test(`clearing ${old} old messages in place with ${JSON.stringify(options)} ${offered ? 'mentions' : 'does not mention'} the faster method`, async (t) => {
+for (const { old, options, offered, allowed = true } of [
+  { old: 100, options: {}, offered: true }, { old: 100, options: {}, offered: false, allowed: false }, { old: 99, options: {}, offered: false }, { old: 150, options: { 'keep-pinned': true }, offered: false }, { old: 150, options: { user: '500' }, offered: false },
+] as { old: number; options: GivenOptions; offered: boolean; allowed?: boolean }[]) {
+  test(`clearing ${old} old messages in place with ${JSON.stringify(options)}${allowed ? '' : ' where recreating is not allowed'} ${offered ? 'mentions' : 'does not mention'} the faster method`, async (t) => {
     const { discord, ask } = await begin(t, quick);
+    allowChannels(discord, allowed);
     discord.post(old, { daysOld: 20 });
     discord.post(30);
     assert.equal(/`method: recreate`/.test((await ask(discord.moderator, 'clear', options)).reply.text), offered);

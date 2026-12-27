@@ -231,10 +231,10 @@ export function createClearing(parts: ClearingParts): Clearing {
   /** These say nothing about the channel, so leaving it out would be wrong. */
   const isAboutAll = (error: AccessError | ClearingError): boolean => error.code === 'cannotCheck' || error.code === 'notInServer' || error.code === 'notWritable';
 
-  async function readAll(guild: GuildId, channels: Clearable[], method: Method, filter: ClearFilter): Promise<Map<ChannelId, Seen>> {
+  async function readAll(actor: Actor, channels: Clearable[], method: Method, filter: ClearFilter): Promise<Map<ChannelId, Seen>> {
     const late = new AbortController();
     const timer = setTimeout(() => late.abort(), pace.counting);
-    const requests = discord.requests(guild, 'background', 'clearing');
+    const requests = discord.requests(actor.guildId, 'background', 'clearing');
     const seen = new Map<ChannelId, Seen>();
     // Only then would replacing the channel do the same.
     const couldReplace = method === 'inPlace' && isWipe(filter) && !filter.keepPinned;
@@ -246,7 +246,7 @@ export function createClearing(parts: ClearingParts): Clearing {
         const now = discord.serverTime();
         const count = kind === 'forum' ? await countPosts(requests, id, filter, late.signal) : await countRoughly(read, filter, snowflakeAt(now), late.signal);
         const enough = count !== null && (count.atLeast || count.items >= pageSize);
-        seen.set(id, { count, manyOldMessages: couldReplace && kind !== 'forum' && enough && await hasManyOld(read, now, late.signal) });
+        seen.set(id, { count, manyOldMessages: couldReplace && kind !== 'forum' && enough && await hasManyOld(read, now, late.signal) && (await clearable(actor, id, 'recreate', true)).ok });
       }
     };
     try {
@@ -291,7 +291,7 @@ export function createClearing(parts: ClearingParts): Clearing {
         else excluded.push({ id, name: found.error.code === 'actorMissing' ? '' : (discord.guild(actor.guildId)?.channels.get(id)?.name ?? ''), reason: found.error });
       }
       if (channels.length === 0) return fail({ module: 'clearing', code: 'nothingToClear' });
-      const seen = withCount ? await readAll(actor.guildId, channels, request.method, request.filter) : null;
+      const seen = withCount ? await readAll(actor, channels, request.method, request.filter) : null;
       const listed = channels.map((c) => ({ ...c, ...(seen?.get(c.id) ?? { count: null, manyOldMessages: false }) }));
       const warnings = await warningsFor(actor.guildId, request.method, listed);
       if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
