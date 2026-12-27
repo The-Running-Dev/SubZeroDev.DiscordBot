@@ -47,6 +47,11 @@ export interface DiscordRequests {
   setSlowMode(c: ChannelId, seconds: number, reason: string): Answer<void>;
   /** Never sent again by itself: the person may have come back meanwhile. */
   kick(user: UserId, reason: string): Answer<void>;
+  /** The user need not be a member. Banning someone already banned changes nothing, the reason included. */
+  ban(user: UserId, reason: string): Answer<void>;
+  unban(user: UserId, reason: string): Answer<void>;
+  /** Null when the user is not banned. */
+  getBan(user: UserId): Answer<{ reason: string | null } | null>;
   /** Asks Discord. Compares only letters and digits and ignores case, because Discord may change a channel's name. */
   findChannelsByTag(tag: string, createdAfter: Millis): Answer<ChannelId[]>;
   /** The channels new members are shown or can pick. */
@@ -325,6 +330,17 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       },
       async kick(user, reason) {
         return nothing(await ask('delete', Routes.guildMember(guild, user), { reason, repeatable: false }));
+      },
+      async ban(user, reason) {
+        return nothing(await ask('put', Routes.guildBan(guild, user), { body: {}, reason }));
+      },
+      async unban(user, reason) {
+        return nothing(await ask('delete', Routes.guildBan(guild, user), { reason, repeatable: false }));
+      },
+      async getBan(user) {
+        const found = await ask<{ reason?: string | null }>('get', Routes.guildBan(guild, user));
+        if (found.ok) return ok({ reason: found.value.reason ?? null });
+        return found.error.code === 'notFound' && found.error.discordCode === RESTJSONErrorCodes.UnknownBan ? ok(null) : found;
       },
       async listMessages(c, before, limit) {
         const found = await ask<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });

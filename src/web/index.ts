@@ -32,7 +32,7 @@ interface Call { request: IncomingMessage; response: ServerResponse; url: URL; c
 const signingInLasts = 10 * 60;
 const signInFailed = "Sign-in didn't work, try again";
 /** What a person may do in a server as a whole. */
-const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel', 'warn', 'timeout', 'kick', 'viewHistory'];
+const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel', 'warn', 'timeout', 'kick', 'ban', 'viewHistory'];
 
 /** More than a request naming every channel a server can have. */
 const longestBody = 16 * 1024;
@@ -253,8 +253,8 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
       if (!(await scheduled(call, schedulesOf, schedulesPath))) notFound(call);
       return;
     }
-    const [, membersOf, member = '', act] = /^\/api\/servers\/([^/]+)\/members\/([^/]+)\/(warn|timeout|untimeout|kick)$/.exec(path) ?? [];
-    if (membersOf !== undefined && method === 'POST') return moderated.member(call, membersOf, member, act as 'warn' | 'timeout' | 'untimeout' | 'kick');
+    const [, membersOf, member = '', act] = /^\/api\/servers\/([^/]+)\/members\/([^/]+)\/(warn|timeout|untimeout|kick|ban)$/.exec(path) ?? [];
+    if (membersOf !== undefined && method === 'POST') return moderated.member(call, membersOf, member, act as 'warn' | 'timeout' | 'untimeout' | 'kick' | 'ban');
     const [, historyOf] = /^\/api\/servers\/([^/]+)\/history$/.exec(path) ?? [];
     if (historyOf !== undefined && read) return moderated.history(call, historyOf);
     const [, voidOf, warning = ''] = /^\/api\/servers\/([^/]+)\/warnings\/([0-9a-z]+)\/void$/.exec(path) ?? [];

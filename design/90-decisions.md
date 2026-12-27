@@ -4,6 +4,31 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-28 — S17: Lifting does not listen for removed bans
+Context: A moderator can lift the bot's ban in Discord before it ends.
+Chosen: When the end comes, the bot reads the ban and lifts it only if the reason carries the saved reference. A ban lifted by hand is found then.
+Rejected: **Listening for ban removals** — another intent and event, for a check that has to be made at the end anyway.
+
+### 2026-12-28 — S17: A ban says whether it only changed the end
+Context: A second `/ban` sends nothing to Discord, and the answer has to say so.
+Chosen: `ban` returns the action with `standing`, true when the ban was already in place.
+Rejected: **A second method for changing the end** — the person gives the same command, and only the bot can tell which it is.
+
+### 2026-12-28 — S17: A ban cut off by a stop is looked at once connected
+Context: The program can stop between saving a ban and Discord's answer. Recovery at start runs before the connection.
+Chosen: The next check after connecting reads the ban. A ban that is there is recorded as done; an absent one as uncertain, and its end is dropped.
+Rejected: **Deciding during recovery** — Discord cannot be asked yet. **Recording an absent ban as failed** — it may have been placed and lifted since.
+
+### 2026-12-28 — S17: A lift that failed leaves no history record
+Context: A refused lift is tried every hour.
+Chosen: It is written to the log channel the first time and then daily. The history gets a record only for a lift that was done or may have been.
+Rejected: **A record for each try** — a lasting refusal would bury the member's history under one line an hour.
+
+### 2026-12-28 — S17: Five years is 1826 days
+Context: The longest temporary ban is 5 years, and a length is typed in days at most.
+Chosen: 1826 days, which holds five years with a leap day.
+Rejected: **1825 days** — five calendar years could be refused. **Counting by the calendar** — the same text would mean different lengths on different days.
+
 ### 2026-12-28 — S16: Everyone is shown `/history`
 Context: The history needs any one of four permissions. Discord can only hide a command behind all of the ones it names.
 Chosen: The command is shown to everyone, and the bot refuses those without one of the four.

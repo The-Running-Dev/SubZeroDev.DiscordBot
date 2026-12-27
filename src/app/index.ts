@@ -125,9 +125,19 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
+  /** Under way, or done. Lifting asks Discord, so a tick can outlast the time between ticks. */
+  let lifting: Promise<void> | null = null;
+  function liftBans(): void {
+    lifting ??= moderation.tick(discord.serverTime(), stopping.signal)
+      .catch((problem: unknown) => log('warn', 'bans.notLifted', { problem: problem instanceof Error ? problem.message : typeof problem }))
+      .then(() => {
+        lifting = null;
+      });
+  }
   /** Only while connected, as for old records: this computer's time may be wrong. */
   function startDue(): void {
     if (discord.status() !== 'ready') return;
+    liftBans();
     try {
       schedules.tick(discord.serverTime());
     } catch (problem) {
@@ -165,6 +175,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     await disconnected;
     await engine;
     await logPosted;
+    await lifting;
     store.close();
   });
   const connected = await discord.connect();

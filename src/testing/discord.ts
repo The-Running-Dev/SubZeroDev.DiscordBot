@@ -4,11 +4,13 @@ import { type WebSocket, WebSocketServer } from 'ws';
 import { type Millis, type Snowflake, snowflakeAt } from '../core/index.ts';
 
 const day = 24 * 3_600_000;
-const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n, kick: 1n << 1n, moderate: 1n << 40n };
+const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n, kick: 1n << 1n, ban: 1n << 2n, moderate: 1n << 40n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
 export interface SignedIn { userId: Snowflake; guildIds: Snowflake[] }
-export interface Seen { method: string; path: string; body: unknown; at: number; file: { name: string; text: string } | null }
+export interface Seen { method: string; path: string; body: unknown; at: number; file: { name: string; text: string } | null;
+  /** What the request gave for Discord's audit log, which is also what its ban list shows. */
+  reason: string | null }
 interface Answer { status: number; body?: unknown; headers?: Record<string, string> }
 interface Event { op: 0; s: number; t: string; d: unknown }
 interface Reply { text: string; file: { name: string; text: string } | null; buttons: { id: string; label: string }[]; private: boolean }
@@ -74,6 +76,8 @@ export class FakeDiscord {
   threads: FakeThread[] = [];
   /** The most archived threads in one answer. */
   threadsPerPage = 100;
+  /** Who is banned, with the reason Discord shows. */
+  readonly bans = new Map<Snowflake, string | null>();
   readonly memberRoles = new Map<Snowflake, Snowflake[]>([
     [this.moderator, [this.moderatorRole]], [this.helper, [this.helperRole]], [this.member, []], [this.botId, [this.moderatorRole]],
   ]);
@@ -383,7 +387,9 @@ export class FakeDiscord {
       if (attached instanceof File) file = { name: attached.name, text: await attached.text() };
     }
     const body = text === '' ? null : type.startsWith('application/x-www-form-urlencoded') ? Object.fromEntries(new URLSearchParams(text)) : JSON.parse(text);
-    return { method: request.method ?? '', path: (request.url ?? '').replace('/api/v10', ''), body, at: performance.now(), file };
+    const given = request.headers['x-audit-log-reason'];
+    const reason = typeof given === 'string' ? decodeURIComponent(given) : null;
+    return { method: request.method ?? '', path: (request.url ?? '').replace('/api/v10', ''), body, at: performance.now(), file, reason };
   }
 
   #refuse(status: number, code: number): Answer {
@@ -411,7 +417,7 @@ export class FakeDiscord {
     return this.#refuse(401, 0);
   }
 
-  #answer({ method, path, body, file }: Seen): Answer {
+  #answer({ method, path, body, file, reason }: Seen): Answer {
     const url = new URL(path, 'http://discord');
     const parts = url.pathname.split('/').slice(1);
     const [kind, id, what, last] = parts;
@@ -446,6 +452,7 @@ export class FakeDiscord {
     if (kind === 'guilds' && what === 'members') {
       return this.#member(method, last as Snowflake, body);
     }
+    if (kind === 'guilds' && what === 'bans') return this.#ban(method, last as Snowflake, reason);
     if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles(id as Snowflake) };
     if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived && this.#serverOf(one.parentId) === id).map((one) => this.#thread(one)), members: [] } };
     if (kind === 'guilds' && what === 'onboarding') return { status: 200, body: { guild_id: id, mode: 0, ...this.onboarding } };
@@ -517,6 +524,23 @@ export class FakeDiscord {
       else this.timeouts.set(user, until);
     }
     return { status: 200, body: { user: { id: user }, roles, communication_disabled_until: this.timeouts.get(user) ?? null } };
+  }
+
+  #ban(method: string, user: Snowflake, reason: string | null): Answer {
+    if (!this.#botMay(bits.ban)) return this.#refuse(403, 50013);
+    if (method === 'PUT') {
+      // Discord keeps the first reason of someone it has banned already.
+      if (!this.bans.has(user)) this.bans.set(user, reason);
+      this.memberRoles.delete(user);
+      this.timeouts.delete(user);
+      return { status: 204 };
+    }
+    if (!this.bans.has(user)) return this.#refuse(404, 10026);
+    if (method === 'DELETE') {
+      this.bans.delete(user);
+      return { status: 204 };
+    }
+    return { status: 200, body: { reason: this.bans.get(user), user: { id: user } } };
   }
 
   #create(guildId: Snowflake, body: unknown): Answer {

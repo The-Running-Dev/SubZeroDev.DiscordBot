@@ -2,8 +2,8 @@ import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type R
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 /** `viewServer` is being a member; for a channel, being able to see it. */
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'slowMode';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'ban' | 'slowMode';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers' | 'banMembers';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
@@ -43,7 +43,7 @@ const administrator = 1n << 3n;
 const managePermissions = 1n << 28n;
 const bits: Record<DiscordPermission, bigint> = {
   manageChannels: 1n << 4n, manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
-  timeoutMembers: 1n << 40n, kickMembers: 1n << 1n,
+  timeoutMembers: 1n << 40n, kickMembers: 1n << 1n, banMembers: 1n << 2n,
 };
 const everything = ~0n;
 /** Timeout, Kick and Ban Members. Any one of them is enough to read what the bot has done. */
@@ -60,6 +60,7 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   warn: ['timeoutMembers'],
   timeout: ['timeoutMembers'],
   kick: ['kickMembers'],
+  ban: ['banMembers'],
   slowMode: ['viewChannel', 'manageChannels'],
 };
 /** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
@@ -76,6 +77,7 @@ export const manageServer = bits.manageServer;
 export const manageChannels = bits.manageChannels;
 export const timeoutMembers = bits.timeoutMembers;
 export const kickMembers = bits.kickMembers;
+export const banMembers = bits.banMembers;
 
 /** Follows the order Discord documents: server roles, then the channel's rules for everyone, for roles, for the member. */
 export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>, member: MemberView, channel: ChannelView | null, now: number): bigint {
