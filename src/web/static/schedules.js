@@ -145,14 +145,15 @@ export function scheduleSection({ element, ask, grouped, labelled, marks }, serv
     list.replaceChildren(views.length === 0 ? element('p', 'There are no repeating clears.') : element('ul', views.map(row)));
   }
 
-  function confirmWith(input, preview) {
-    const id = changing;
+  /** `id` is the schedule the preview was asked about, and null for a new one. */
+  function confirmWith(id, input, preview) {
     const yes = element('button', 'Yes, save', { type: 'button', 'data-answer': 'yes' });
     const no = element('button', 'No, save nothing', { type: 'button', 'data-answer': 'no' });
     yes.addEventListener('click', async () => {
       dialog.close();
       const path = id === null ? '' : `/${id}`;
-      if (await change(path, send(id === null ? 'POST' : 'PUT', { ...input, confirmed: true }), 'Saved.')) fill(null);
+      // The form may hold another schedule by now.
+      if (await change(path, send(id === null ? 'POST' : 'PUT', { ...input, confirmed: true }), 'Saved.') && changing === id) fill(null);
     });
     no.addEventListener('click', () => {
       dialog.close();
@@ -173,12 +174,15 @@ export function scheduleSection({ element, ask, grouped, labelled, marks }, serv
   press.addEventListener('click', async () => {
     const input = read();
     if (typeof input === 'string') return say(input);
+    const id = changing;
     press.disabled = true;
     say('');
     try {
-      const made = await ask(`${address}/preview`, send('POST', changing === null ? input : { ...input, id: changing }));
+      const made = await ask(`${address}/preview`, send('POST', id === null ? input : { ...input, id }));
+      // Another schedule was picked meanwhile, or this one removed.
+      if (changing !== id) return;
       if (made.status !== 200) return say(made.body.message);
-      confirmWith(input, made.body);
+      confirmWith(id, input, made.body);
     } catch {
       say('No answer came back. Nothing was saved.');
     } finally {

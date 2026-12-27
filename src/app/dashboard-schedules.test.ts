@@ -9,6 +9,7 @@ import { type Element, openPage } from '../testing/page.ts';
 
 const manage = 1n << 13n;
 const manageServer = 1n << 5n;
+const view = 1n << 10n;
 
 /** The bot, with a moderator who also has Manage Server. */
 async function running(t: TestContext) {
@@ -151,4 +152,40 @@ test('S14.6 the page asks before it saves a schedule, and then lists it with wha
   await section().button('Remove').click();
   await shows(section, /no repeating clears/i);
   assert.deepEqual(stored(bot), []);
+});
+
+test('S14.6 a refusal never names a channel the person cannot see', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const projects = discord.addChannel('projects', { type: 4 });
+  const secret = discord.addChannel('layoffs', { parentId: projects.id, overwrites: [{ id: discord.moderatorRole, type: 0, allow: '0', deny: String(view) }] });
+  const { send } = await signedIn(bot);
+
+  for (const target of [projects.id, secret.id]) {
+    const refused = await send('POST', '/preview', hourly(target));
+    assert.equal(refused.status, 403);
+    assert.match(refused.body.message, /Manage Messages/);
+    assert.doesNotMatch(refused.body.message, /layoffs/);
+  }
+});
+
+test('S14.6 a schedule picked to change while another is being saved is left alone', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const other = discord.addChannel('other');
+  const { send } = await signedIn(bot);
+  for (const channel of [discord.channelId, other.id]) assert.equal((await send('POST', '', { ...hourly(channel), confirmed: true })).status, 201);
+  const before = stored(bot);
+
+  const page = await openPage(t, await signedIn(bot), `#/servers/${discord.guildId}`);
+  const section = page.one((one) => one.attributes.get('id') === 'schedules');
+  const dialog = section.one((one) => one.tag === 'dialog');
+  const change = (at: number) => section.all((one) => one.tag === 'button' && one.text === 'Change')[at]!.click();
+  await change(0);
+  const saving = section.button('Save changes').click();
+  await change(1);
+  await saving;
+
+  assert.equal(dialog.open ?? false, false);
+  assert.deepEqual(stored(bot), before);
 });

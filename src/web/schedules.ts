@@ -81,7 +81,8 @@ export function createScheduleRoutes<Call extends { request: IncomingMessage; ur
     const there = id === undefined ? 'there' : `in ${guild.channels.get(id)?.name ?? 'a channel'}`;
     switch (error.code) {
       case 'actorMissing':
-        return error.capability === 'manageSettings' ? 'You need Manage Server to set up or change repeating clears.' : `You need ${list(needed(error.capability, id === undefined ? undefined : guild.channels.get(id)?.kind))} ${there}.`;
+        // The channel is not named: it may be one the person cannot see.
+        return error.capability === 'manageSettings' ? 'You need Manage Server to set up or change repeating clears.' : `You need ${list(needed(error.capability, id === undefined ? undefined : guild.channels.get(id)?.kind))} in every channel it covers.`;
       case 'botMissing': return `I need ${list(access.botLacks(actor.guildId, error.capability, id))} ${there}.`;
       case 'notInServer': return 'You are not in this server.';
       case 'cannotCheck': return 'Discord is not answering, so your permissions could not be checked. Try again shortly.';
