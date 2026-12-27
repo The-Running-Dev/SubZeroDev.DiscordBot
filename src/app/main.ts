@@ -49,7 +49,7 @@ const backupProblems = {
   noDatabase: 'There is no database in the folder DATA_DIR names.',
   fileExists: 'There is a file with that name already. Choose another name.',
   damaged: 'The database is damaged, so no backup of it was made.',
-  notWritable: 'The file cannot be written. Check that its folder exists, that the disk has room and that the bot may write there.',
+  notWritable: 'The file cannot be written. Check that its folder exists, that the disk has room and that the bot may write there. In the container, give a path under /data.',
 };
 function backup(path: string): void {
   const saved = backUp(dataDirectoryOf(process.env), path);

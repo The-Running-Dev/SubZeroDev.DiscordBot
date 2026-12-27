@@ -158,11 +158,17 @@ test('S3.9 /about gives the version, the licence and the source address, also to
   assert.equal(registered.find((c) => c.name === 'about')?.default_member_permissions, null);
 });
 
-/** Runs the program itself, with only these settings. */
-function program(args: string[], env: Record<string, string>): Promise<{ code: number | null; lines: Record<string, unknown>[] }> {
+/** Runs the program itself, with only these settings. It is told to stop once it has logged `stopAt`. */
+function program(args: string[], env: Record<string, string>, stopAt?: string): Promise<{ code: number | null; lines: Record<string, unknown>[] }> {
   const child = spawn(process.execPath, ['src/app/main.ts', ...args], { env: { SystemRoot: process.env.SystemRoot ?? '', ...env }, stdio: ['ignore', 'pipe', 'inherit'] });
   let out = '';
-  child.stdout.on('data', (part) => { out += String(part); });
+  let told = false;
+  child.stdout.on('data', (part) => {
+    out += String(part);
+    if (stopAt === undefined || told || !out.includes(stopAt)) return;
+    told = true;
+    child.kill('SIGTERM');
+  });
   return new Promise((resolve) => {
     child.once('close', (code) => resolve({ code, lines: out.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>) }));
   });
@@ -183,6 +189,24 @@ test('S3.3 `check` names each wrong setting and fails; with good settings it pas
   assert.equal(start.code, 1);
   assert.deepEqual(start.lines.map((l) => l.setting), ['DISCORD_TOKEN', 'DISCORD_CLIENT_SECRET']);
   assert.equal(unknown.code, 2);
+});
+
+async function freePort(): Promise<string> {
+  const server = createServer();
+  await new Promise<void>((resolve) => { server.listen(0, resolve); });
+  const { port } = server.address() as AddressInfo;
+  await new Promise((resolve) => { server.close(resolve); });
+  return String(port);
+}
+
+// Windows has no such signal: there it ends a program at once.
+test('S3.8 the program hears the signal `docker stop` sends, and ends cleanly', { skip: process.platform === 'win32' }, async (t) => {
+  const { path } = dataFolder(t);
+  // With a damaged database the bot stays up without ever reaching for Discord.
+  writeFileSync(join(path, 'bot.sqlite'), 'not a database '.repeat(100));
+  const ended = await program([], { DISCORD_TOKEN: 'x', DISCORD_CLIENT_SECRET: 'x', PUBLIC_URL: 'http://localhost:8080', DATA_DIR: path, PORT: await freePort() }, 'database.notOpened');
+  assert.equal(ended.code, 0);
+  assert.equal(ended.lines.at(-1)?.event, 'app.stopping');
 });
 
 test('S3.4 `backup` made by the program during a clear is whole, and the bot starts from it', async (t) => {

@@ -32,17 +32,38 @@ goes on at the next start.
 the bot is connected and can save. After a refused token or a switch that is off, the bot does not try again by itself: fix it,
 then run `docker compose up -d --force-recreate`.
 
-A secret can also come from a file: set `DISCORD_TOKEN_FILE` or `DISCORD_CLIENT_SECRET_FILE` to its path instead.
+A secret can also come from a file: leave `DISCORD_TOKEN` empty in `.env`, and set `DISCORD_TOKEN_FILE` to the file's path inside
+the container. With Compose, put this in `compose.override.yaml`. The same works for `DISCORD_CLIENT_SECRET`.
+
+```yaml
+services:
+  bot:
+    environment:
+      DISCORD_TOKEN_FILE: /run/secrets/discord_token
+    secrets: [discord_token]
+secrets:
+  discord_token:
+    file: ../discord_token.txt # on Linux, user 1000 must be able to read it
+```
 
 **Run one copy only.** A second copy on the same data does not start. Two copies with the same token but separate data cannot
 be noticed, and both would answer every command.
+
+## Upgrading
+
+Make a backup first, as below. Without `--build` the old version keeps running.
+
+```sh
+git pull
+docker compose up -d --build
+```
 
 ## Backing up
 
 ```sh
 docker compose run --rm bot backup /data/backup.sqlite
 docker compose cp bot:/data/backup.sqlite ./backup.sqlite
-docker compose exec bot rm /data/backup.sqlite
+docker compose run --rm --entrypoint rm bot /data/backup.sqlite
 ```
 
 This works while the bot runs. Do not copy `bot.sqlite` itself: while the bot runs, part of the data is in other files, and
@@ -51,15 +72,21 @@ the copy can be broken.
 Before an upgrade changes the database, the bot saves a copy of it as `bot.v….sqlite` in the data folder and keeps the newest
 one for 30 days.
 
-To go back to a backup or to such a copy, stop the bot, put the file in the place of `bot.sqlite`, and start again. Everything
-saved after that copy is lost.
+To go back to a backup, put it in the place of `bot.sqlite`. What was saved after the backup is then no longer used. The
+database it replaces is kept in the folder `replaced` until the next time you do this.
 
 ```sh
 docker compose stop
+docker compose create
 docker compose cp ./backup.sqlite bot:/data/restore.sqlite
-docker compose run --rm --entrypoint sh bot -c "cd /data && cp restore.sqlite new.sqlite && rm -f bot.sqlite-wal bot.sqlite-shm restore.sqlite && mv new.sqlite bot.sqlite"
-docker compose start
+docker compose run --rm --entrypoint sh bot -c "cd /data && cp restore.sqlite new.sqlite && rm -rf replaced && mkdir replaced && if [ -e bot.sqlite ]; then mv bot.sqlite* replaced/; fi && mv new.sqlite bot.sqlite && rm restore.sqlite"
+docker compose up -d
 ```
+
+A copy from before an upgrade is already in the data folder: `docker compose run --rm --entrypoint ls bot /data` shows its name.
+Leave out the `docker compose cp` line and write that name in both places where the line after it has `restore.sqlite`. Such a
+copy needs the version of the bot from before the upgrade, so check that version out first and end with
+`docker compose up -d --build`.
 
 ## Working on it
 
