@@ -165,7 +165,7 @@ export class FakeDiscord {
   #answer({ method, path, body }: Seen): Answer {
     const url = new URL(path, 'http://discord');
     const parts = url.pathname.split('/').slice(1);
-    const [kind, , what, last] = parts;
+    const [kind, id, what, last] = parts;
     if (url.pathname === '/gateway/bot') {
       return { status: 200, body: { url: this.#gatewayUrl, shards: 1, session_start_limit: { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 } } };
     }
@@ -188,6 +188,7 @@ export class FakeDiscord {
       return roles ? { status: 200, body: { user: { id: last }, roles } } : this.#refuse(404, 10007);
     }
     if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles() };
+    if (kind === 'channels' && id !== this.channelId) return this.#refuse(404, 10003);
     if (kind === 'channels' && what === undefined) return { status: 200, body: this.channel() };
     if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages);
     if (kind === 'channels' && method === 'GET') {
