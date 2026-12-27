@@ -248,3 +248,74 @@ test('a bot stopped while its connection is being replaced does not connect agai
   await wait(1000);
   assert.equal(discord.connections, 1);
 });
+
+for (const [kind, daysOld] of [['single', 20], ['bulk', 0]] as const) {
+  test(`S2.2: a ${kind} delete that Discord fails is not repeated after Cancel`, async (t) => {
+    const { discord, logged, ask, confirmed, text } = await begin(t, quick);
+    discord.post(5, { daysOld });
+    discord.intercept = (r) => (r.method === 'DELETE' || isBulk(r) ? { status: 502 } : null);
+    await confirmed();
+    await until('the first delete', () => discord.deletes().length > 0);
+    const listed = await ask(discord.moderator, 'clears');
+    discord.press(discord.moderator, listed.reply.buttons[0]?.id ?? '', listed.token);
+    await until('the cancelling', () => logged.some((line) => line.includes('clear.cancelRequested')));
+    const sent = discord.deletes().length;
+    await wait(1700);
+    assert.ok(discord.deletes().length <= sent + 1, `${discord.deletes().length - sent} more were sent`);
+    assert.match(text(listed.token) ?? '', /Cancelled before the end\./);
+  });
+}
+
+/** Refuses edits to the private reply, as Discord does after 15 minutes. */
+const replyExpired = (r: { path: string; body: unknown }) =>
+  r.path.startsWith('/webhooks/') && /"content":"(Clearing|Deleted)/.test(JSON.stringify(r.body)) ? { status: 401, body: { code: 50027, message: 'expired' } } : null;
+
+test('S2.3: a progress message being posted while the bot stops is still removed after the clean finish', async (t) => {
+  const { discord, confirmed, stop, start } = await begin(t, quick);
+  discord.post(60, { daysOld: 20 });
+  const held = Promise.withResolvers<void>();
+  let posting = false;
+  discord.intercept = async (r) => {
+    if (isPosted(r) && !posting) {
+      posting = true;
+      await held.promise;
+    }
+    if (r.method === 'DELETE') await wait(5);
+    return replyExpired(r);
+  };
+  await confirmed();
+  await until('the post', () => posting);
+  const stopping = stop();
+  await wait(100);
+  held.resolve();
+  await stopping;
+  await start();
+  await until('an empty channel', () => discord.messages.length === 0, 10_000);
+});
+
+test('S2.4: after "forbidden" the progress message in the channel is not touched either', async (t) => {
+  const { discord, confirmed, logged, stop, start } = await begin(t, quick);
+  discord.post(30, { daysOld: 20 });
+  let refusedAt = 0;
+  discord.intercept = async (r) => {
+    if (r.method === 'DELETE') {
+      await wait(10);
+      if (discord.deletes().length >= 10) {
+        refusedAt ||= discord.requests.length;
+        return { status: 403, body: { code: 50001, message: 'missing access' } };
+      }
+    }
+    return replyExpired(r);
+  };
+  await confirmed();
+  await until('the end', () => logged.some((line) => line.includes('clear.ended')));
+  await wait(200);
+  assert.ok(discord.requests.some(isPosted));
+  const later = () => discord.requests.slice(refusedAt).filter((r) => r.path.startsWith('/channels/')).map((r) => `${r.method} ${r.path}`);
+  assert.deepEqual(later(), []);
+  await stop();
+  await start();
+  refusedAt = 0;
+  await wait(200);
+  assert.deepEqual(later(), []);
+});

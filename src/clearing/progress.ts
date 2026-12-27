@@ -13,6 +13,8 @@ export interface Reporter {
   update(): void;
   /** Shows the end, or removes the progress message after a clean one. */
   finish(): Promise<void>;
+  /** Resolves once nothing is being sent, so that a message just posted is remembered for the next start. */
+  settled(): Promise<void>;
 }
 
 interface ReporterParts {
@@ -86,7 +88,9 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
       const clean = viewOf(clear, [target]).clean === true;
       for (let failures = 1; !signal.aborted; failures += 1) {
         let problem: DiscordError | null = null;
-        if (!clean) {
+        if (target.failure?.code === 'forbidden') {
+          // No request goes to this channel any more, so its progress message stays as it is.
+        } else if (!clean) {
           if (!shown || clear.progressMessageId !== null) problem = await showPublicly(true);
         } else if (clear.progressChannelId !== null && clear.progressMessageId !== null) {
           const removed = await requests.deleteMessage(clear.progressChannelId, clear.progressMessageId, `Clear ${clear.id} is done`);
@@ -101,6 +105,9 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
         await waitAfter(failures, pace, signal);
       }
       if (!shown) log('info', 'clear.reportNotPrivate', { clearId: clear.id });
+    },
+    async settled() {
+      await sending;
     },
   };
 }

@@ -63,7 +63,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
   async function deleteSingly({ target, requests, reason, halt, saved }: Work, ids: MessageId[], refused: Set<MessageId>): Promise<Step> {
     for (const id of ids) {
       if (halt.aborted) return { kind: 'stopped' };
-      const done = await requests.deleteMessage(target.channelId, id, reason);
+      const done = await requests.deleteMessage(target.channelId, id, reason, halt);
       const problem = done.ok ? null : channelProblem(done.error);
       if (problem) return problem;
       if (!done.ok && done.error.code !== 'notFound') {
@@ -85,7 +85,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     let singly = wanted;
     if (young.length >= 2) {
       if (halt.aborted) return { kind: 'stopped' };
-      const done = await requests.bulkDelete(target.channelId, young, reason);
+      const done = await requests.bulkDelete(target.channelId, young, reason, halt);
       if (done.ok) {
         target.deleted += young.length;
         singly = wanted.filter((id) => timeOf(id) <= youngest);
@@ -207,8 +207,8 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
           return done !== null;
         },
       });
-      if (result === 'stopped' && signal.aborted) return;
-      if (result === 'stopped') ended = await end(clear, target, 'cancelled', null, signal);
+      if (result === 'stopped' && signal.aborted) ended = false;
+      else if (result === 'stopped') ended = await end(clear, target, 'cancelled', null, signal);
       else if (result === 'done') ended = await end(clear, target, 'done', null, signal);
       else ended = await end(clear, target, 'failed', result, signal);
     } catch (problem) {
@@ -217,7 +217,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       ended = await end(clear, target, 'failed', null, signal);
     }
     job.ended.resolve();
-    if (ended) await reporter.finish();
+    await (ended ? reporter.finish() : reporter.settled());
   }
 
   return {

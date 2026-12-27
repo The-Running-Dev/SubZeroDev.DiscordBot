@@ -16,9 +16,9 @@ type Answer<T> = Promise<Result<T, DiscordError>>;
 export interface DiscordRequests {
   /** Newest first, only messages older than `before`. */
   listMessages(c: ChannelId, before: Snowflake, limit: number): Answer<MessageView[]>;
-  /** 2–100 different IDs, all younger than 14 days. */
-  bulkDelete(c: ChannelId, ids: MessageId[], reason: string): Answer<void>;
-  deleteMessage(c: ChannelId, id: MessageId, reason: string): Answer<void>;
+  /** 2–100 different IDs, all younger than 14 days. A failed delete is not sent again once `halt` aborts. */
+  bulkDelete(c: ChannelId, ids: MessageId[], reason: string, halt?: AbortSignal): Answer<void>;
+  deleteMessage(c: ChannelId, id: MessageId, reason: string, halt?: AbortSignal): Answer<void>;
   /** An ordinary message everyone in the channel can read. Never tried twice, because it could then appear twice. */
   post(c: ChannelId, message: OutgoingMessage): Answer<MessageId>;
   edit(c: ChannelId, id: MessageId, message: OutgoingMessage): Answer<void>;
@@ -188,11 +188,11 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       const found = await send<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
       return found.ok ? ok(found.value.map((m): MessageView => ({ id: m.id as MessageId, deletable: !undeletable.has(m.type) }))) : found;
     },
-    async bulkDelete(c, ids, reason) {
-      return nothing(await send('post', Routes.channelBulkDelete(c), { body: { messages: ids }, reason, repeatable: true }));
+    async bulkDelete(c, ids, reason, halt) {
+      return nothing(await send('post', Routes.channelBulkDelete(c), { body: { messages: ids }, reason, repeatable: true, halt }));
     },
-    async deleteMessage(c, id, reason) {
-      return nothing(await send('delete', Routes.channelMessage(c, id), { reason }));
+    async deleteMessage(c, id, reason, halt) {
+      return nothing(await send('delete', Routes.channelMessage(c, id), { reason, halt }));
     },
     async post(c, message) {
       const posted = await send<APIMessage>('post', Routes.channelMessages(c), { body: messageBody(message) });
