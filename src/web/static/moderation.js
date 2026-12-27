@@ -18,17 +18,20 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
   const say = (text) => said.replaceChildren(text);
   const buttons = [];
 
-  /** Sends one request and says what came of it. */
+  /** Sends one request and says what came of it. Gives back what a successful one answered. */
   async function send(path, method, body, done) {
     say('');
+    let made;
     for (const button of buttons) button.disabled = true;
     try {
       const answer = await ask(`api/servers/${server}/${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       say(answer.status === 200 ? done : answer.body.message);
+      if (answer.status === 200) made = answer.body;
     } catch {
       say('The dashboard cannot be reached. It may or may not have been done.');
     }
     for (const button of buttons) button.disabled = false;
+    return made;
   }
 
   const button = (text) => {
@@ -115,10 +118,9 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
         voids,
       ]);
       voids?.addEventListener('click', async () => {
-        await send(`warnings/${id}/void`, 'POST', {}, 'Voided.');
-        const told = said.textContent;
-        await load(false);
-        if (said.textContent === '') say(told);
+        // Changed in place, so that older pages stay shown.
+        const after = await send(`warnings/${id}/void`, 'POST', {}, 'Voided.');
+        if (after) item.replaceWith(record(after));
       });
       return item;
     }

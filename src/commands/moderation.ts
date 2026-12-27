@@ -1,13 +1,15 @@
 import { type Access, type AccessError, kickMembers, manageChannels, needed, timeoutMembers } from '../access/index.ts';
-import type { Actor, ChannelId, EntityId, Millis, UserId } from '../core/index.ts';
+import type { Actor, ChannelId, EntityId, GuildId, Millis, UserId } from '../core/index.ts';
 import type { CommandDefinition, DiscordClient, DiscordError, InteractionView, OutgoingMessage } from '../discord/index.ts';
 import { type ActionView, durationText, longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
 
 const member = { name: 'member', kind: 'person', description: 'Who' } as const;
 const reason = { name: 'reason', kind: 'text', description: `Why, for the log and Discord's audit log. At most ${longestReason} characters.` } as const;
 
-/** How much of the history one reply shows. */
+/** How much of the history one reply shows at most. */
 const historyShown = 8;
+/** The longest text Discord shows in one message. */
+const longestReply = 2000;
 
 export const moderationDefinitions: CommandDefinition[] = [
   { name: 'warn', description: 'Warn a member, and keep it in their history.', neededPermissions: timeoutMembers, options: [member, reason] },
@@ -53,8 +55,8 @@ function causeText(cause: DiscordError): string {
 export interface ModerationCommandParts {
   discord: Pick<DiscordClient, 'guild'>; access: Pick<Access, 'botLacks' | 'check'>; moderation: Moderation;
   show(interaction: InteractionView, message: string | OutgoingMessage, choices?: OutgoingMessage['choices']): Promise<void>;
-  /** Cuts a long text to what Discord shows, and attaches all of it. */
-  fit(text: string): OutgoingMessage;
+  /** Whether moderation is turned on in the server. */
+  moderating(guild: GuildId): boolean;
   unchecked(until?: Millis): string; tryAgain(until?: Millis): string;
   permissionList(permissions: ReturnType<typeof needed>): string;
 }
@@ -75,8 +77,22 @@ function recordText(record: ActionView): string {
   return `${moment(record.at)} ${kinds[record.kind]}${lasting} of <@${record.member}> ${by} (${state})${why === '' ? '' : `: ${why}`}`;
 }
 
+/**
+ * The records from the newest that one message can show whole, so that nobody voids what they could not read.
+ * Each is measured as if it were voided, which keeps a page the same after a warning on it is voided.
+ */
+function onePage(items: ActionView[]): ActionView[] {
+  let length = 0;
+  const after = items.findIndex((one) => {
+    const longest = one.kind === 'warn' && !one.voided ? { ...one, voided: { by: one.member, at: one.at } } : one;
+    length += `**${historyShown}.** ${recordText(longest)}\n`.length;
+    return length > longestReply;
+  });
+  return after < 0 ? items : items.slice(0, Math.max(after, 1));
+}
+
 /** Answers whether the command or button was one of these. */
-export function moderationCommands({ discord, access, moderation, show, fit, unchecked, tryAgain, permissionList }: ModerationCommandParts) {
+export function moderationCommands({ discord, access, moderation, show, moderating, unchecked, tryAgain, permissionList }: ModerationCommandParts) {
   /** `target` is the member or channel, as a mention. */
   function refusal(error: AccessError | ModerationError, actor: Actor, target: string, channel?: ChannelId): string {
     const there = channel === undefined ? '' : ` in <#${channel}>`;
@@ -114,28 +130,31 @@ export function moderationCommands({ discord, access, moderation, show, fit, unc
         ? 'You need one of **Timeout Members**, **Kick Members**, **Ban Members** or **Manage Server** to see the history.'
         : refusal(found.error, actor, who === null ? '' : `<@${who}>`));
     }
-    const { items, next } = found.value;
+    const items = onePage(found.value.items);
+    const next = items.length < found.value.items.length ? items.at(-1)?.id ?? null : found.value.next;
     if (items.length === 0) {
       return show(interaction, after !== undefined ? 'There is nothing older.' : who === null ? 'Nothing is recorded in this server yet.' : `Nothing is recorded about <@${who}>.`);
     }
-    const voidable = (await access.check(actor, 'warn')).ok ? items.filter((one) => one.kind === 'warn' && !one.voided) : [];
+    const mayVoid = moderating(actor.guildId) && (await access.check(actor, 'warn')).ok;
+    const voidable = mayVoid ? items.filter((one) => one.kind === 'warn' && !one.voided) : [];
     const lines = items.map((one) => {
       const number = voidable.indexOf(one) + 1;
       return `${number > 0 ? `**${number}.** ` : ''}${recordText(one)}`;
     });
-    await show(interaction, fit(lines.join('\n')), [
-      ...voidable.map((one, i) => ({ id: `history:void:${one.id}:${who ?? ''}`, label: `Void ${i + 1}`, danger: true })),
+    await show(interaction, lines.join('\n'), [
+      ...voidable.map((one, i) => ({ id: `history:void:${one.id}:${who ?? ''}:${after ?? ''}`, label: `Void ${i + 1}`, danger: true })),
       { id: `history:refresh:${who ?? ''}`, label: 'Refresh' },
       ...(next === null ? [] : [{ id: `history:after:${who ?? ''}:${next}`, label: 'Older' }]),
     ]);
   }
 
   async function pressed(interaction: InteractionView, actor: Actor, button: string): Promise<void> {
-    const [, verb, first = '', second = ''] = button.split(':');
+    const [, verb, first = '', second = '', third = ''] = button.split(':');
     if (verb === 'after') return history(interaction, actor, (first || null) as UserId | null, second);
     if (verb === 'refresh') return history(interaction, actor, (first || null) as UserId | null);
     const voided = await moderation.voidWarning(actor, first as EntityId);
-    if (voided.ok) return history(interaction, actor, (second || null) as UserId | null);
+    // The page the button was on.
+    if (voided.ok) return history(interaction, actor, (second || null) as UserId | null, third || undefined);
     await interaction.tell({
       text: voided.error.code === 'notFound' ? 'I cannot find that warning in this server. Nothing was changed.' : refusal(voided.error, actor, 'That member'),
     });

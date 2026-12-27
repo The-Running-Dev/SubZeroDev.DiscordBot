@@ -456,7 +456,7 @@ test('S16.4 only those who may time out, kick, ban or manage the server see the 
   assert.match(refused.text, /You need one of .*Timeout Members.*Kick Members.*Ban Members.*Manage Server/);
   assert.doesNotMatch(refused.text, /secret reason/);
   const theirs = await (await dashboard(bot, discord.member)).history();
-  assert.ok(theirs.status === 403 || theirs.status === 404, String(theirs.status));
+  assert.equal(theirs.status, 403);
   assert.equal(theirs.body.items, undefined);
 
   // A moderator who may delete messages, and nothing else of these.
@@ -498,4 +498,81 @@ test('S16.5 a record of one server is not found on another', async (t) => {
   await until('a refusal', () => discord.replies.get(pressed)?.some((reply) => /cannot find that warning/.test(reply.text)));
   discord.commandsIn = here;
   assert.deepEqual(query(bot, 'SELECT voided_at FROM moderation_action'), [{ voided_at: null }]);
+});
+
+const replyTo = (bot: Running, token: string) => bot.discord.replies.get(token)?.[0];
+const numbered = (text: string) => text.split('\n').filter((line) => /^\*\*\d+\.\*\*/.test(line)).length;
+const voids = (buttons: { id: string; label: string }[]) => buttons.filter((b) => b.label.startsWith('Void '));
+const reasonOf = (n: number) => `case ${n} ${'long '.repeat(77)}`;
+
+test('S16.2 long reasons make a shorter page, with a button only for what can be read', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (let n = 1; n <= 8; n++) await warn(bot, reasonOf(n));
+  let shown = await bot.ask(discord.moderator, 'history', { member: discord.member });
+  let page = replyTo(bot, shown.token);
+  const seen: string[] = [];
+  while (page) {
+    assert.equal(page.file, null);
+    assert.equal(voids(page.buttons).length, numbered(page.text));
+    seen.push(...[...page.text.matchAll(/case (\d)/g)].map((found) => String(found[1])));
+    const older = page.buttons.find((b) => b.label === 'Older');
+    if (!older) break;
+    const token = discord.press(discord.moderator, older.id, shown.token);
+    const before = page.text;
+    await until('the older page', () => replyTo(bot, token)?.text !== before);
+    page = replyTo(bot, token);
+    shown = { ...shown, token };
+  }
+  assert.deepEqual(seen, ['8', '7', '6', '5', '4', '3', '2', '1']);
+});
+
+test('S16.3 voiding on an older page stays on that page', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (let n = 1; n <= 10; n++) await warn(bot, `case ${n}.`);
+  const first = await bot.ask(discord.moderator, 'history', { member: discord.member });
+  const older = first.reply.buttons.find((b) => b.label === 'Older');
+  assert.ok(older);
+  const second = discord.press(discord.moderator, older.id, first.token);
+  await until('the older page', () => /case 2\./.test(bot.text(second) ?? ''));
+  const button = voids(replyTo(bot, second)?.buttons ?? []).at(-1);
+  assert.ok(button);
+  discord.press(discord.moderator, button.id, second);
+  await until('the mark', () => /voided/.test(bot.text(second) ?? ''));
+  assert.match(bot.text(second) ?? '', /voided.*: case 1\./);
+  assert.doesNotMatch(bot.text(second) ?? '', /case 10\./);
+});
+
+test('S16.3 a warning of a member who ranks above the bot can be voided', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await warn(bot, 'before the role');
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 3) });
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.helperRole, 'Helper', 2) });
+  discord.memberRoles.set(discord.moderator, [discord.moderatorRole]);
+  discord.memberRoles.set(discord.member, [discord.helperRole]);
+  discord.memberRoles.set(discord.botId, []);
+  discord.dispatch('GUILD_MEMBER_UPDATE', { guild_id: discord.guildId, user: { id: discord.botId }, roles: [] });
+  // The bot could not act on this member, and can still put the record right.
+  assert.match((await said(bot, 'warn', { member: discord.member, reason: 'no' })).text, /ranks equal to or above me|I need/);
+  const web = await dashboard(bot);
+  const answer = await web.post(`/warnings/${id(bot, 'before the role')}/void`);
+  assert.equal(answer.status, 200);
+});
+
+test('S16.3 with moderation off the history is read, and nothing is offered to void', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await warn(bot, 'earlier');
+  discord.rolePermissions.set(discord.moderatorRole, view | timeoutMembers | manageServer);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  assert.match((await said(bot, 'feature', { feature: 'moderation', state: 'off' })).text, /Moderation is now off/);
+  const shown = await bot.ask(discord.moderator, 'history', { member: discord.member });
+  assert.match(shown.reply.text, /earlier/);
+  assert.equal(numbered(shown.reply.text), 0);
+  assert.deepEqual(voids(shown.reply.buttons), []);
+  assert.match((await said(bot, 'warn', { member: discord.member, reason: 'now' })).text, /Moderation is turned off/);
+  const answer = await (await dashboard(bot)).post(`/warnings/${id(bot, 'earlier')}/void`);
+  assert.equal(answer.body.code, 'featureOff');
 });

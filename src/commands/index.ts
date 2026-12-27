@@ -396,7 +396,7 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
     discord, access, schedules, show, unchecked, fit, permissionList: list, timeZone: (guild) => settings.read(guild, 'general').config.timeZone,
   });
 
-  const moderate = moderationCommands({ discord, access, moderation, show, fit: (text) => fit(text, new Map()), unchecked, tryAgain, permissionList: list });
+  const moderate = moderationCommands({ discord, access, moderation, show, moderating: (guild) => settings.read(guild, 'moderation').enabled, unchecked, tryAgain, permissionList: list });
 
   discord.on('interaction', async (interaction) => {
     const actor: Actor = { guildId: interaction.guildId, userId: interaction.userId, via: 'command' };
