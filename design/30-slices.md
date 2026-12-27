@@ -10,7 +10,7 @@ One text channel there must hold messages more than 14 days old. Tests that dele
 "Invariant" numbers refer to the contract.
 
 ## S1 — Clear one text channel, old messages included
-Status: todo
+Status: done
 Delivers: Someone who may manage messages runs `/clear` in a text channel, sees what will happen, confirms, and the channel is emptied, however old the messages are.
 Touches: core, store, discord, access, clearing, commands, app
 Depends on: none
