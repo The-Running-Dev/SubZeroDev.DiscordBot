@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Access, AccessError } from '../access/index.ts';
 import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, ok, parseSnowflake, type Result } from '../core/index.ts';
 import type { DiscordClient } from '../discord/index.ts';
@@ -7,9 +8,19 @@ export type Feature = 'general' | 'clearing' | 'moderation';
 export interface FeatureConfig {
   general: { logChannelId: ChannelId | null; timeZone: string };
   clearing: Record<string, never>;
-  /** What warnings lead to; none yet. */
-  moderation: { rule: null };
+  moderation: { rule: WarningRule | null };
 }
+export type Punishment = { kind: 'timeout'; durationMs: number } | { kind: 'kick' } | { kind: 'ban'; durationMs: number | null };
+/** What a member gets when their active warnings reach the number; null is no rule. */
+export interface WarningRule { warnings: number; punishment: Punishment }
+
+const day = 86_400_000;
+/** What Discord takes for a timeout. */
+export const longestTimeoutMs = 28 * day;
+export const shortestBanMs = 60_000;
+/** 5 years, with a leap day. */
+export const longestBanMs = 1826 * day;
+export const mostWarnings = 50;
 export interface Setting<F extends Feature> { enabled: boolean; config: FeatureConfig[F]; revision: number }
 export type AllSettings = { [F in Feature]: Setting<F> };
 export type SettingsError = { module: 'settings' } & (
@@ -51,6 +62,28 @@ function isTimeZone(name: string): boolean {
   }
 }
 
+const whole = (value: unknown, least: number, most: number): value is number => typeof value === 'number' && Number.isInteger(value) && value >= least && value <= most;
+
+function readPunishment(value: unknown): Result<Punishment, Problem> {
+  const { kind, durationMs } = isFields(value) ? value : {} as Fields;
+  if (kind === 'kick') return ok({ kind });
+  if (kind === 'timeout') {
+    return whole(durationMs, 1, longestTimeoutMs) ? ok({ kind, durationMs }) : wrong('rule.durationMs', 'must be a timeout of at most 28 days');
+  }
+  if (kind !== 'ban') return wrong('rule.punishment', 'must be a timeout, a kick or a ban');
+  if (durationMs === null) return ok({ kind, durationMs });
+  return whole(durationMs, shortestBanMs, longestBanMs) ? ok({ kind, durationMs }) : wrong('rule.durationMs', 'must be a ban of 1 minute to 5 years, or for good');
+}
+
+function readRule(value: unknown): Result<WarningRule | null, Problem> {
+  if (value === null || value === undefined) return ok(null);
+  if (!isFields(value)) return wrong('rule', 'is not a rule');
+  const { warnings } = value;
+  if (!whole(warnings, 1, mostWarnings)) return wrong('rule.warnings', `must be a whole number from 1 to ${mostWarnings}`);
+  const punishment = readPunishment(value.punishment);
+  return punishment.ok ? ok({ warnings, punishment: punishment.value }) : punishment;
+}
+
 /** Each takes what a person or the database gave and answers the settings document, or what is wrong with it. */
 const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Problem> } = {
   general(value) {
@@ -62,7 +95,11 @@ const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Pr
     return ok({ logChannelId: channel as ChannelId | null, timeZone });
   },
   clearing: (value) => (isFields(value) ? ok({}) : wrong('config', 'is missing')),
-  moderation: (value) => (isFields(value) ? ok({ rule: null }) : wrong('config', 'is missing')),
+  moderation(value) {
+    if (!isFields(value)) return wrong('config', 'is missing');
+    const rule = readRule(value.rule);
+    return rule.ok ? ok({ rule: rule.value }) : rule;
+  },
 };
 
 export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {
@@ -91,6 +128,17 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
 
   const read = <F extends Feature>(guild: GuildId, feature: F): Setting<F> => parse(guild, feature, store.read((tx) => tx.settings.get(guild, feature)));
 
+  /** A rule hands out a kick or a ban, so it takes the right to do that to make, change or remove one. */
+  async function mayChangeRule(actor: Actor, from: WarningRule | null, to: WarningRule | null): Promise<Result<void, AccessError>> {
+    if (isDeepStrictEqual(from, to)) return ok(undefined);
+    for (const kind of [to?.punishment.kind, from?.punishment.kind]) {
+      if (kind !== 'kick' && kind !== 'ban') continue;
+      const may = await access.check(actor, kind);
+      if (!may.ok) return may;
+    }
+    return ok(undefined);
+  }
+
   return {
     read,
     async view(actor) {
@@ -107,6 +155,13 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
       const config = readers[feature](next.config);
       if (!config.ok) return config;
       const guild = actor.guildId;
+      if (feature === 'moderation') {
+        // Judged against the settings of the revision given: with any other, nothing is saved anyway.
+        const before = read(guild, 'moderation');
+        if (before.revision !== revision) return fail({ module: 'settings', code: 'outdated', current: before } as const);
+        const may = await mayChangeRule(actor, before.config.rule, (config.value as FeatureConfig['moderation']).rule);
+        if (!may.ok) return may;
+      }
       try {
         return store.transaction((tx) => {
           const now = discord.serverTime();

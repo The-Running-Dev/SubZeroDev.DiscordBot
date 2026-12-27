@@ -10,7 +10,8 @@ const idIn = (text) => /^\s*(?:<@!?)?(\d+)>?\s*$/.exec(text)?.[1];
 
 function lasting(ms) {
   const [size, unit] = [...units].reverse().find(([one]) => ms % Number(one) === 0) ?? ['1000', 'seconds'];
-  return `${ms / Number(size)} ${unit}`;
+  const count = ms / Number(size);
+  return `${count} ${count === 1 ? unit.slice(0, -1) : unit}`;
 }
 
 export function moderationSection({ element, ask, grouped, labelled, marks }, server, channels, may) {
@@ -120,8 +121,10 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
       for (const one of buttons) one.disabled = false;
     }
 
-    function record({ id, kind, member: whom, actor, automatic, reason: why, durationMs, state, at, voided }) {
-      const by = actor !== null ? `by ${actor}` : automatic ? 'by the bot, automatically' : `by ${erased}`;
+    function record({ id, kind, member: whom, actor, automatic, reason: why, durationMs, state, causedBy, at, voided }) {
+      // Nobody has decided about one that waits, or that was withdrawn without being dismissed.
+      const undecided = causedBy !== null && (state === 'due' || state === 'withdrawn');
+      const by = actor !== null ? `by ${actor}` : automatic ? 'by the bot, automatically' : undecided ? 'for too many warnings' : `by ${erased}`;
       const now = voided ? `voided by ${voided.by ?? erased} on ${new Date(voided.at).toLocaleString()}, no longer counts`
         : kind === 'warn' && state === 'applied' ? 'active' : states[state];
       const voids = kind === 'warn' && !voided && may.includes('warn') ? button('Void') : null;
@@ -130,6 +133,17 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
         ` ${kinds[kind]}${durationMs === null ? '' : ` for ${lasting(durationMs)}`} of ${whom} ${by} (${now})${why === '' ? '' : `: ${why}`} `,
         voids,
       ]);
+      // A punishment that waits is for someone who could give it directly.
+      if (state === 'due' && may.includes(kind)) {
+        for (const [what, text, done] of [['apply', 'Apply', 'Applied.'], ['dismiss', 'Dismiss', 'Dismissed.']]) {
+          const decide = button(text);
+          decide.addEventListener('click', async () => {
+            const after = await send(`punishments/${id}/${what}`, 'POST', {}, done);
+            if (after) item.replaceWith(record(after));
+          });
+          item.append(' ', decide);
+        }
+      }
       voids?.addEventListener('click', async () => {
         // Changed in place, so that older pages stay shown.
         const after = await send(`warnings/${id}/void`, 'POST', {}, 'Voided.');

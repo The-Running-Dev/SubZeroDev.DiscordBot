@@ -834,3 +834,216 @@ test('S17 the dashboard bans for good or for a time, with the same refusals', as
   await page.signIn(discord.moderator, [discord.guildId]);
   assert.ok(JSON.parse((await page.open(`/api/servers/${discord.guildId}`)).text).may.includes('ban'));
 });
+
+const inAnHour = { kind: 'timeout', durationMs: hour };
+const banForGood = { kind: 'ban', durationMs: null };
+/** One signed-in browser for each person: signing in over and over is turned away. */
+const signedIn = new WeakMap<Running, Map<Snowflake, ReturnType<typeof browser>>>();
+async function personOf(bot: Running, user: Snowflake) {
+  const known = signedIn.get(bot) ?? new Map<Snowflake, ReturnType<typeof browser>>();
+  signedIn.set(bot, known);
+  let page = known.get(user);
+  if (!page) {
+    page = browser(bot);
+    await page.signIn(user, [bot.discord.guildId]);
+    known.set(user, page);
+  }
+  return page;
+}
+/** Saves what warnings lead to, through the dashboard; the owner unless someone else is named. */
+async function rule(bot: Running, value: object | null, user: Snowflake = owner) {
+  const at = `/api/servers/${bot.discord.guildId}/settings`;
+  // Read by the owner, so that someone who may not change the settings still gets as far as trying.
+  const { revision } = (JSON.parse((await (await personOf(bot, owner)).open(at)).text) as { moderation: { revision: number } }).moderation;
+  const answer = await (await personOf(bot, user)).open(`${at}/moderation`, {
+    method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' }, body: { enabled: true, config: { rule: value }, revision },
+  });
+  return { status: answer.status, body: JSON.parse(answer.text) };
+}
+const punishments = (bot: Running) => query(bot, "SELECT id, kind, state, actor_id, automatic, caused_by FROM moderation_action WHERE kind <> 'warn' ORDER BY id")
+  .map((row) => ({ ...row }) as { id: string; kind: string; state: string; actor_id: string | null; automatic: number; caused_by: string | null });
+const states = (bot: Running) => punishments(bot).map((one) => `${one.kind} ${one.state}`);
+/** Takes a right from the moderators alone: the bot shares their role until it is given one of its own, with what they had. */
+function moderatorsLose(bot: Running, right: bigint) {
+  const { discord } = bot;
+  const had = discord.rolePermissions.get(discord.moderatorRole) ?? 0n;
+  discord.rolePermissions.set(discord.helperRole, had);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.helperRole, 'Helper', 2) });
+  discord.memberRoles.set(discord.botId, [discord.helperRole]);
+  discord.dispatch('GUILD_MEMBER_UPDATE', { guild_id: discord.guildId, user: { id: discord.botId }, roles: [discord.helperRole] });
+  moderatorsMay(bot, had & ~right);
+}
+const withoutBan = (bot: Running) => moderatorsLose(bot, banMembers);
+
+test('S18.1 the warning that reaches the number gives the punishment, and so does each one after it', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (const reason of ['a', 'b', 'c']) await warn(bot, reason);
+  assert.deepEqual(punishments(bot), [], 'no rule, nothing happens');
+  assert.deepEqual(sent(bot), []);
+  query(bot, 'DELETE FROM moderation_action');
+
+  assert.equal((await rule(bot, { warnings: 3, punishment: inAnHour })).status, 200);
+  await warn(bot, 'one');
+  await warn(bot, 'two');
+  assert.deepEqual(sent(bot), []);
+  assert.equal(await warn(bot, 'three'), `Warned <@${discord.member}>. They now have 3 active warnings. That called for a timeout for 1 hour, and it was done.`);
+  const [given] = punishments(bot);
+  assert.deepEqual([given?.kind, given?.state, given?.actor_id, given?.automatic, given?.caused_by], ['timeout', 'applied', null, 1, id(bot, 'three')]);
+  assert.equal(sent(bot).length, 1);
+  assert.ok(discord.timeouts.has(discord.member));
+  assert.equal(logged(bot, 'A member was timed out'), 1);
+
+  await warn(bot, 'four');
+  assert.deepEqual(states(bot), ['timeout applied', 'timeout applied']);
+  assert.equal(sent(bot).length, 2);
+  assert.match((await said(bot, 'history', { member: discord.member })).text, /Timeout for 1 hour of <@\d+> by me, automatically \(done\): 4 active warnings/);
+});
+
+test('S18.2 two warnings at the same moment cause one punishment', async (t) => {
+  const bot = await running(t);
+  await rule(bot, { warnings: 3, punishment: inAnHour });
+  await warn(bot, 'first');
+  // Each counts itself in, so only one of the two can be the third.
+  await Promise.all([warn(bot, 'one'), warn(bot, 'two')]);
+  assert.deepEqual(states(bot), ['timeout applied']);
+  assert.equal(sent(bot).length, 1);
+});
+
+test('S18.3 a ban is not sent for someone who may not ban: it waits, and the log asks for someone who may', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await rule(bot, { warnings: 3, punishment: banForGood });
+  withoutBan(bot);
+  await warn(bot, 'one');
+  await warn(bot, 'two');
+  assert.match(await warn(bot, 'three'), /They now have 3 active warnings\. A ban is now waiting: someone who may give it can apply or dismiss it from `\/history`\.$/);
+  assert.deepEqual(banSent(bot), []);
+  assert.equal(discord.bans.has(discord.member), false);
+  assert.deepEqual(states(bot), ['ban due']);
+  assert.equal(records(bot).filter((one) => one.kind === 'warn').length, 3);
+  assert.deepEqual(entries(bot).find((one) => one.summary.startsWith('A punishment is waiting'))?.details,
+    { member: discord.member, punishment: 'ban', needs: 'Ban Members, to apply or dismiss it from /history or the dashboard' });
+});
+
+test('S18.4 someone who may ban applies it and is recorded; someone who may not is refused', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await rule(bot, { warnings: 1, punishment: banForGood });
+  withoutBan(bot);
+  await warn(bot, 'once');
+  const waiting = String(punishments(bot)[0]?.id);
+
+  const mine = await said(bot, 'history', { member: discord.member });
+  assert.match(mine.text, /Ban of <@\d+> for too many warnings \(waiting\)/);
+  assert.deepEqual(mine.buttons.map((one) => one.label).filter((label) => /Apply|Dismiss/.test(label)), []);
+  const web = await dashboard(bot);
+  for (const what of ['apply', 'dismiss']) {
+    const refused = await web.post(`/punishments/${waiting}/${what}`);
+    assert.deepEqual([refused.status, refused.body.code], [403, 'actorMissing'], what);
+  }
+  assert.deepEqual(banSent(bot), []);
+
+  const listed = await bot.ask(owner, 'history', { member: discord.member });
+  const apply = listed.reply.buttons.find((b) => b.label === 'Apply 2');
+  assert.ok(apply, listed.reply.text);
+  discord.press(owner, apply.id, listed.token);
+  await until('the ban', () => discord.bans.has(discord.member), 10_000);
+  await until('the record', () => states(bot)[0] === 'ban applied');
+  assert.equal(punishments(bot)[0]?.actor_id, owner);
+
+  const again = await (await dashboard(bot, owner)).post(`/punishments/${waiting}/apply`);
+  assert.deepEqual([again.status, again.body.code], [409, 'notDue']);
+  assert.equal(banSent(bot).length, 1);
+});
+
+test('S18.4 it can be dismissed from the dashboard, and applied from there', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await rule(bot, { warnings: 1, punishment: { kind: 'kick' } });
+  moderatorsLose(bot, kickMembers);
+  await warn(bot, 'once');
+  const web = await dashboard(bot, owner);
+  const dismissed = await web.post(`/punishments/${punishments(bot)[0]?.id}/dismiss`);
+  assert.deepEqual([dismissed.status, dismissed.body.state, dismissed.body.actor], [200, 'withdrawn', owner]);
+  assert.deepEqual(sent(bot), []);
+  assert.equal(logged(bot, 'A waiting punishment was dismissed'), 1);
+
+  await warn(bot, 'twice');
+  const applied = await web.post(`/punishments/${punishments(bot)[1]?.id}/apply`);
+  assert.deepEqual([applied.status, applied.body.state, applied.body.actor, applied.body.kind], [200, 'applied', owner, 'kick']);
+  assert.equal(discord.memberRoles.has(discord.member), false);
+});
+
+test('S18.5 a member has one waiting punishment, withdrawn when voiding leaves too few warnings', async (t) => {
+  const bot = await running(t);
+  await rule(bot, { warnings: 3, punishment: banForGood });
+  withoutBan(bot);
+  for (const reason of ['one', 'two', 'three', 'four']) await warn(bot, reason);
+  assert.deepEqual(states(bot), ['ban due']);
+
+  const web = await dashboard(bot);
+  await web.post(`/warnings/${id(bot, 'four')}/void`);
+  assert.deepEqual(states(bot), ['ban due'], 'three are left, which still calls for it');
+  await web.post(`/warnings/${id(bot, 'three')}/void`);
+  assert.deepEqual(states(bot), ['ban withdrawn']);
+  assert.equal(logged(bot, 'A waiting punishment was withdrawn'), 1);
+});
+
+test('S18.5 a later warning by someone who may ban applies it in place of the waiting one', async (t) => {
+  const bot = await running(t);
+  await rule(bot, { warnings: 1, punishment: banForGood });
+  withoutBan(bot);
+  await warn(bot, 'once');
+  await warn(bot, 'twice', owner);
+  assert.deepEqual(states(bot), ['ban withdrawn', 'ban applied']);
+  assert.equal(banSent(bot).length, 1);
+  assert.equal(logged(bot, 'A waiting punishment was withdrawn'), 1);
+});
+
+test('S18.5 a warning by someone who could not dismiss the waiting ban leaves it waiting', async (t) => {
+  const bot = await running(t);
+  await rule(bot, { warnings: 1, punishment: banForGood });
+  withoutBan(bot);
+  await warn(bot, 'once');
+  await rule(bot, { warnings: 1, punishment: inAnHour });
+  await warn(bot, 'twice');
+  assert.deepEqual(states(bot), ['ban due', 'timeout applied']);
+});
+
+test('what warnings call for never brings the end of a ban forward', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await rule(bot, { warnings: 1, punishment: { kind: 'ban', durationMs: 86_400_000 } });
+  withoutBan(bot);
+  await warn(bot, 'once');
+  await ban(bot, {}, owner);
+  const web = await dashboard(bot, owner);
+  const applied = await web.post(`/punishments/${punishments(bot)[0]?.id}/apply`);
+  assert.deepEqual([applied.status, applied.body.state], [200, 'applied']);
+  assert.deepEqual(pending(bot), [], 'it stays for good');
+  assert.equal(discord.bans.has(discord.member), true);
+  assert.equal(banSent(bot).length, 1);
+});
+
+test('S18.6 a rule that bans takes Manage Server and Ban Members, to make it and to take it away', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const all = discord.rolePermissions.get(discord.moderatorRole) ?? 0n;
+  const bans = { warnings: 3, punishment: banForGood };
+
+  assert.equal((await rule(bot, bans, discord.moderator)).status, 403, 'no Manage Server');
+  moderatorsMay(bot, (all | manageServer) & ~banMembers);
+  const refused = await rule(bot, bans, discord.moderator);
+  assert.deepEqual([refused.status, refused.body.message], [403, 'A rule that bans can only be changed by someone with Ban Members. Nothing was changed.']);
+  assert.equal((await rule(bot, { warnings: 3, punishment: inAnHour }, discord.moderator)).status, 200);
+  assert.equal((await rule(bot, bans)).status, 200);
+  assert.equal((await rule(bot, null, discord.moderator)).status, 403, 'nor to take it away');
+  moderatorsMay(bot, all | manageServer);
+  assert.equal((await rule(bot, null, discord.moderator)).status, 200);
+  assert.equal((await rule(bot, bans, discord.moderator)).status, 200);
+
+  for (const wrong of [{ warnings: 0, punishment: banForGood }, { warnings: 51, punishment: banForGood }, { warnings: 3, punishment: { kind: 'timeout', durationMs: null } }, { warnings: 3, punishment: { kind: 'warn' } }]) {
+    assert.equal((await rule(bot, wrong)).status, 400, JSON.stringify(wrong));
+  }
+});

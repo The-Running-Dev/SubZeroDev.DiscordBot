@@ -20,6 +20,10 @@ export interface ModerationQueries {
   insert(action: ActionRow): void;
   /** Says what came of a request. */
   settle(id: EntityId, state: ActionState): void;
+  /** The member's punishment that waits for someone who may give it; there is never more than one. */
+  due(guild: GuildId, member: UserId): ActionRow | undefined;
+  /** Says what became of a waiting one, and who decided it; false when it no longer waits. */
+  takeUp(id: EntityId, state: 'requested' | 'withdrawn', by: UserId | null): boolean;
   /** Every one whose answer is not known yet, in every server, oldest first. */
   requested(): ActionRow[];
   /** Undefined when this server has no such record. */
@@ -47,6 +51,8 @@ export function moderationQueries(db: DatabaseSync): ModerationQueries {
   const insert = db.prepare(`INSERT INTO moderation_action (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const settle = db.prepare('UPDATE moderation_action SET state = ? WHERE id = ?');
   const requested = db.prepare(`SELECT ${columns} FROM moderation_action WHERE state = 'requested' ORDER BY id`);
+  const waiting = db.prepare(`SELECT ${columns} FROM moderation_action WHERE guild_id = ? AND member_id = ? AND state = 'due'`);
+  const takeUp = db.prepare("UPDATE moderation_action SET state = ?, actor_id = ? WHERE id = ? AND state = 'due'");
   const all = `${columns}, voided_at, voided_by`;
   const get = db.prepare(`SELECT ${all} FROM moderation_action WHERE guild_id = ? AND id = ?`);
   const ofAll = db.prepare(`SELECT ${all} FROM moderation_action WHERE guild_id = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?`);
@@ -71,6 +77,11 @@ export function moderationQueries(db: DatabaseSync): ModerationQueries {
     dueAt: row.due_at as Millis, attempts: row.attempts as number, nextAttemptAt: row.next_attempt_at as Millis,
   });
   return {
+    due: (guild, member) => {
+      const row = waiting.get(guild, member);
+      return row && action(row);
+    },
+    takeUp: (id, state, by) => Number(takeUp.run(state, by, id).changes) > 0,
     forget: (id) => {
       forget.run(id);
     },

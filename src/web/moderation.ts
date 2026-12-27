@@ -5,7 +5,7 @@ import type { GuildView } from '../discord/index.ts';
 import { longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
 import { list, only } from './schedules.ts';
 
-export type ModeratingDoor = Pick<Moderation, 'timeout' | 'removeTimeout' | 'kick' | 'ban' | 'setSlowMode' | 'warn' | 'voidWarning' | 'history'>;
+export type ModeratingDoor = Pick<Moderation, 'timeout' | 'removeTimeout' | 'kick' | 'ban' | 'setSlowMode' | 'warn' | 'voidWarning' | 'applyDue' | 'dismissDue' | 'history'>;
 
 /** What the routes need from the server they are part of. */
 export interface ModerationRoutesNeed<Call extends { request: IncomingMessage; url: URL }> {
@@ -23,7 +23,7 @@ const statuses: Record<(AccessError | ModerationError)['code'], number> = {
   invalidDuration: 400, reasonTooLong: 400, unsupportedChannel: 400,
   actorMissing: 403, actorOutranked: 403, protectedMember: 403,
   notFound: 404, notInServer: 404,
-  botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409, notWarning: 409, alreadyBanned: 409,
+  botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409, notWarning: 409, alreadyBanned: 409, notDue: 409,
   notApplied: 502,
   cannotCheck: 503, notWritable: 503,
 };
@@ -52,6 +52,7 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
       case 'notTimedOut': return 'That member has no timeout. Nothing was done.';
       case 'alreadyBanned': return 'That user is already banned, and not by the bot, so a ban of its own could later lift that one. Nothing was changed. Lift it in Discord first.';
       case 'notWarning': return 'Only a warning can be voided. Nothing was changed.';
+      case 'notDue': return 'No such punishment is waiting in this server. Nothing was done.';
       case 'unsupportedChannel': return 'Slow mode can be set on text, voice, stage, forum and media channels. Nothing was changed.';
       case 'notFound': return 'That member is not in this server. Nothing was done.';
       case 'notApplied': return error.cause.code === 'unavailable' && error.cause.mayHaveHappened
@@ -120,6 +121,13 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
         if (!voided.ok && voided.error.code === 'notFound') return refuse(call, 404, 'notFound', 'I cannot find that warning in this server. Nothing was changed.');
         reply(call, actor, guild, voided);
       }, 2);
+    },
+
+    /** `POST .../punishments/:id/apply` and `/dismiss`. */
+    async punishment(call: Call, server: string, id: string, what: 'apply' | 'dismiss'): Promise<void> {
+      if (only(await body(call)) === null) return refuse(call, 400, 'invalid', notARequest);
+      await inServer(call, server, async (actor, guild) => reply(call, actor, guild,
+        await (what === 'apply' ? moderation.applyDue(actor, id as EntityId) : moderation.dismissDue(actor, id as EntityId))), 2);
     },
 
     /** `PUT .../channels/:channel/slow-mode`. */

@@ -277,7 +277,7 @@ Acceptance:
 Out of scope: a command to lift a ban early (Discord's own does it), deleting the banned member's messages
 
 ## S18 — Punishment after a number of warnings
-Status: todo
+Status: done
 Delivers: Admins choose what happens after a number of warnings, and nobody can hand out through it what they could not give directly.
 Touches: settings, moderation, commands, web
 Depends on: S17

@@ -4,6 +4,21 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-28 — S18: A rule that kicks or bans is guarded both ways
+Context: Making such a rule needs the right to do what it does. The design does not say what changing or removing one needs.
+Chosen: Any change to the rule needs that right for the punishment before and after it. A save that leaves the rule as it was needs none.
+Rejected: **Only the new punishment** — someone who may not ban could switch a ban rule off.
+
+### 2026-12-28 — S18: With no rule, voiding withdraws a waiting punishment
+Context: A waiting punishment is withdrawn when voiding brings the count under the limit, and the rule may be gone by then.
+Chosen: A void with no rule set withdraws it.
+Rejected: **Leaving it** — nothing calls for it any more.
+
+### 2026-12-28 — S18: A warning never brings the end of a ban forward
+Context: A punishment can ban someone the bot has already banned for longer, or for good.
+Chosen: The longer end stays. `/ban` still sets whatever end it is given.
+Rejected: **Changing the end to the rule's** — a warning would lift a permanent ban that nobody asked to lift.
+
 ### 2026-12-28 — S17: Lifting does not listen for removed bans
 Context: A moderator can lift the bot's ban in Discord before it ends.
 Chosen: When the end comes, the bot reads the ban and lifts it only if the reason carries the saved reference. A ban lifted by hand is found then.

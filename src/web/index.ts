@@ -160,7 +160,9 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     switch (error.code) {
       case 'notInServer': notFound(call);
         return;
-      case 'actorMissing': refuse(call, 403, 'notAllowed', 'You may not do this here. Nothing was changed.');
+      case 'actorMissing': refuse(call, 403, 'notAllowed', error.capability === 'kick' || error.capability === 'ban'
+        ? `A rule that ${error.capability}s can only be changed by someone with ${error.capability === 'ban' ? 'Ban' : 'Kick'} Members. Nothing was changed.`
+        : 'You may not do this here. Nothing was changed.');
         return;
       case 'outdated': refuse(call, 409, 'outdated', 'Someone else saved first. These are their settings; yours were not saved.', { current: error.current });
         return;
@@ -259,6 +261,8 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     if (historyOf !== undefined && read) return moderated.history(call, historyOf);
     const [, voidOf, warning = ''] = /^\/api\/servers\/([^/]+)\/warnings\/([0-9a-z]+)\/void$/.exec(path) ?? [];
     if (voidOf !== undefined && method === 'POST') return moderated.voidWarning(call, voidOf, warning);
+    const [, punishedIn, punishment = '', decision] = /^\/api\/servers\/([^/]+)\/punishments\/([0-9a-z]+)\/(apply|dismiss)$/.exec(path) ?? [];
+    if (punishedIn !== undefined && method === 'POST') return moderated.punishment(call, punishedIn, punishment, decision as 'apply' | 'dismiss');
     const [, slowOf, slowChannel = ''] = /^\/api\/servers\/([^/]+)\/channels\/([^/]+)\/slow-mode$/.exec(path) ?? [];
     if (slowOf !== undefined && method === 'PUT') return moderated.slowMode(call, slowOf, slowChannel);
     const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log)(?:\/([^/]+))?)?$/.exec(path) ?? [];
