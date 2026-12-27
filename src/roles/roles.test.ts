@@ -175,6 +175,22 @@ test('S19.6 the same join delivered twice gives one welcome', async (t) => {
   await posted(bot, 2);
 });
 
+test('S19.2 a leave delivered twice gives one goodbye and counts one member less', async (t) => {
+  const { bot, discord, save } = await running(t);
+  await save('goodbye', { channelId: discord.channelId, text: '{member} left, {count} remain' });
+  discord.join(newcomer);
+  discord.leave(newcomer);
+  discord.leave(newcomer);
+  await posted(bot, 1);
+  await settle();
+  assert.deepEqual(posts(bot).map((one) => one.content), ['Newcomer left, 3 remain']);
+  // Having joined again, they can leave again.
+  discord.join(newcomer, { joinedAt: '2026-01-03T00:00:00.000Z' });
+  discord.leave(newcomer, { name: 'https://example.com/a discord.gg/b' });
+  await posted(bot, 2);
+  assert.equal(posts(bot)[1]?.content, 'https:\u200b/\u200b/example.com\u200b/a discord.gg\u200b/b left, 3 remain');
+});
+
 test('S19.7 when a role can no longer be given, the member is still welcomed and the log says it once', async (t) => {
   const { bot, discord, save, log } = await running(t);
   await save('welcome', { channelId: discord.channelId, text: 'hi {member}' });
@@ -235,4 +251,18 @@ test('S19.8 a text over 1,500 characters and an 11th role are refused', async (t
   assert.equal(refused.status, 400, refused.text);
   assert.match(refused.text, /at most 10/);
   assert.equal(bot.discord.requests.filter((r) => r.path.includes('/roles/')).length, 0);
+});
+
+test('/feature switches the three, and says what is missing', async (t) => {
+  const { bot, discord, save } = await running(t);
+  const feature = async (name: string, state: string) => (await bot.ask(owner, 'feature', { feature: name, state })).reply.text ?? '';
+  assert.match(await feature('welcome', 'on'), /channel and text on the dashboard first/);
+  await save('welcome', { channelId: discord.channelId, text: 'hi {member}' });
+  assert.match(await feature('welcome', 'off'), /The welcome is now off/);
+  assert.match(await feature('welcome', 'on'), /The welcome is now on/);
+  assert.match(await feature('goodbye', 'on'), /channel and text on the dashboard first/);
+  await save('goodbye', { channelId: discord.channelId, text: 'bye {member}' });
+  assert.match(await feature('goodbye', 'off'), /The goodbye is now off/);
+  assert.match(await feature('goodbye', 'on'), /The goodbye is now on/);
+  assert.match(await feature('autoRoles', 'on'), /Automatic roles are now on/);
 });

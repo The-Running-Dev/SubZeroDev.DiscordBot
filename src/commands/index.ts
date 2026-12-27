@@ -23,13 +23,19 @@ export const definitions: CommandDefinition[] = [
   {
     name: 'feature', description: 'Turn a feature of the bot on or off in this server.', neededPermissions: manageServer,
     options: [
-      { name: 'feature', kind: 'text', description: 'Which feature', choices: [{ name: 'clearing', value: 'clearing' }, { name: 'moderation', value: 'moderation' }] },
+      { name: 'feature', kind: 'text', description: 'Which feature', choices: [
+        { name: 'clearing', value: 'clearing' }, { name: 'moderation', value: 'moderation' }, { name: 'welcome', value: 'welcome' },
+        { name: 'goodbye', value: 'goodbye' }, { name: 'automatic roles', value: 'autoRoles' },
+      ] },
       { name: 'state', kind: 'text', description: 'On or off', choices: [{ name: 'on', value: 'on' }, { name: 'off', value: 'off' }] },
     ],
   },
   { name: 'settings', description: 'Open the settings of this server on the dashboard.', neededPermissions: manageServer },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
+
+const switchable = ['clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles'] as const;
+const switchedNames = { moderation: 'Moderation is', welcome: 'The welcome is', goodbye: 'The goodbye is', autoRoles: 'Automatic roles are' };
 
 /** As many as surely fit in one message. */
 const clearsShown = 8;
@@ -276,7 +282,12 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
 
   function settingsRefusal(error: AccessError | SettingsError): string {
     switch (error.code) {
-      case 'actorMissing': return 'You need **Manage Server** to change settings. Nothing was changed.';
+      case 'actorMissing': return `You need **${error.capability === 'grantRoles' ? 'Manage Roles' : 'Manage Server'}** to change settings. Nothing was changed.`;
+      case 'botMissing': return error.capability === 'grantRoles' ? 'I need **Manage Roles** to give roles. Nothing was changed.' : 'I lack a permission for that. Nothing was changed.';
+      case 'actorOutranked':
+      case 'botOutranked':
+      case 'roleNotGrantable': return 'One of the chosen roles cannot be given. Change the roles on the dashboard (`/settings`). Nothing was changed.';
+      case 'invalid': return error.field === 'channelId' || error.field === 'text' ? 'Choose its channel and text on the dashboard first (`/settings`). Nothing was changed.' : 'That cannot be changed. Nothing was changed.';
       case 'notInServer': return 'You are not in this server. Nothing was changed.';
       case 'cannotCheck': return `${unchecked(error.until)} Nothing was changed. ${tryAgain(error.until)}`;
       case 'outdated': return 'Someone else changed this just now. Nothing was changed. Try again if you still want to.';
@@ -288,12 +299,13 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
   async function feature(interaction: InteractionView, actor: Actor, given: ReadonlyMap<string, string | number | boolean>): Promise<void> {
     const name = given.get('feature');
     const state = given.get('state');
-    if ((name !== 'clearing' && name !== 'moderation') || (state !== 'on' && state !== 'off')) return show(interaction, 'Choose both `feature` and `state`. Nothing was changed.');
-    const current = settings.read(actor.guildId, name);
+    const chosen = switchable.find((one) => one === name);
+    if (chosen === undefined || (state !== 'on' && state !== 'off')) return show(interaction, 'Choose both `feature` and `state`. Nothing was changed.');
+    const current = settings.read(actor.guildId, chosen);
     // Only the switch changes; what else the feature is set to stays.
-    const changed = await settings.change(actor, name, { enabled: state === 'on', config: current.config }, current.revision);
+    const changed = await settings.change(actor, chosen, { enabled: state === 'on', config: current.config }, current.revision);
     if (!changed.ok) return show(interaction, settingsRefusal(changed.error));
-    if (name === 'moderation') return show(interaction, `Moderation is now ${state} in this server.`);
+    if (chosen !== 'clearing') return show(interaction, `${switchedNames[chosen]} now ${state} in this server.`);
     await show(interaction, state === 'on'
       ? 'Clearing is now on in this server.'
       : 'Clearing is now off in this server. Clears that were running are being stopped; a channel that is already being replaced is finished.');

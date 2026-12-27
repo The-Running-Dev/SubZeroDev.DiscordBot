@@ -178,7 +178,10 @@ const repeatWindow = 10 * 60_000;
 
 /** Discord can deliver an event twice, for one when a dropped connection resumes. Answers true for the first time only. */
 function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) => boolean {
-  /** Interactions, and joins, which are told apart by the moment of joining: joining again is a new one. */
+  /**
+   * Interactions; joins, which are told apart by the moment of joining, so that joining again is a new one;
+   * and leaves, which carry no moment, so that they are remembered until the same person joins.
+   */
   const seen = new Map<string, number>();
   const last = new Map<number, number>();
   return (event, shard) => {
@@ -186,7 +189,8 @@ function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) =>
     if (event.t !== GatewayDispatchEvents.Ready && event.s <= (last.get(shard) ?? 0)) return false;
     last.set(shard, event.s);
     const id = event.t === GatewayDispatchEvents.InteractionCreate ? event.d.id
-      : event.t === GatewayDispatchEvents.GuildMemberAdd ? `${event.d.guild_id} ${event.d.user.id} ${event.d.joined_at}` : null;
+      : event.t === GatewayDispatchEvents.GuildMemberAdd ? `${event.d.guild_id} ${event.d.user.id} ${event.d.joined_at}`
+      : event.t === GatewayDispatchEvents.GuildMemberRemove ? `left ${event.d.guild_id} ${event.d.user.id}` : null;
     if (id === null) return true;
     const now = performance.now();
     for (const [known, at] of seen) {
@@ -195,6 +199,7 @@ function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) =>
     }
     if (seen.has(id)) return false;
     seen.set(id, now);
+    if (event.t === GatewayDispatchEvents.GuildMemberAdd) seen.delete(`left ${event.d.guild_id} ${event.d.user.id}`);
     return true;
   };
 }

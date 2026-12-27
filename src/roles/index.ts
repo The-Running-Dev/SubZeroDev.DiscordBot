@@ -25,7 +25,9 @@ const summaries: Record<Feature, string> = {
 /** Filled in at once, so that nothing in a name is taken for a placeholder. */
 const fill = (text: string, values: Record<string, string>): string => text.replace(/\{(member|server|count)\}/g, (_, name: string) => values[name]!);
 /** A name as Discord shows it, with nothing in it read as formatting, a link or a mention. */
-const asWritten = (name: string): string => name.replace(/[\\`*_~|<>[\]#]/g, '\\$&');
+const asWritten = (name: string): string => name.replace(/[\\`*_~|<>[\]#]/g, '\\$&')
+  // An invisible break before each slash keeps an address or an invite from becoming a link.
+  .replace(/\//g, '\u200b/');
 
 function cannotPost(error: DiscordError): string {
   if (error.code === 'forbidden') return 'I may not post in that channel';
