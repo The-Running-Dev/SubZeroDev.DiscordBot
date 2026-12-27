@@ -33,7 +33,7 @@ Manage Threads. The confirmation says roughly how many messages there are. To de
 | `last` | the newest N that match the other options |
 | `user` | messages from one person or bot |
 | `from` | messages from bots (with apps and webhooks), or from people |
-| `before`, `after` | messages sent before or after a moment, such as `2026-12-31` or `2026-12-31 18:00`, in UTC |
+| `before`, `after` | messages sent before or after a moment, such as `2026-12-31` or `2026-12-31 18:00`, in UTC; a date alone means 00:00 |
 
 With `keep-pinned`, pinned messages stay. `/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop
 goes on at the next start.
