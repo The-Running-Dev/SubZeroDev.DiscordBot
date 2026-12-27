@@ -6,7 +6,7 @@ Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldes
 
 ### 2026-12-27 — S10: The dashboard limits how much its requests may ask of Discord
 Context: Commands and the dashboard go before clears at Discord. Anyone can send a sign-in's return address with a made-up cookie, and each one asked Discord once, so a few hundred at a time stopped all clears and real sign-ins. Someone signed in could do the same by reloading.
-Chosen: Two limits for the whole dashboard. Sign-ins: four under way, 20 in a burst, then one a second. Lists and server pages: eight under way, a burst worth 100 servers, then ten servers a second. What is over is answered 429 at once and waits nowhere. A flood can still use up the sign-ins, so that a real person has to try again, but it no longer holds up clears or commands.
+Chosen: Two limits for the whole dashboard. Sign-ins: four under way, 20 in a burst, then one a second. Lists and server pages: eight under way, a burst worth 100 servers, then ten servers a second. What is over is answered 429 at once and waits nowhere. A flood of even ten a second uses up the sign-ins, and real people are turned away for as long as it lasts, but it no longer holds up clears or commands.
 Rejected: **A limit for each address** — behind a reverse proxy every request has the proxy's address, and believing what a header says needs a setting. **A queue** — the waiting requests are what stopped the clears.
 
 ### 2026-12-27 — S10: The dashboard asks Discord only about servers the person was in at sign-in
