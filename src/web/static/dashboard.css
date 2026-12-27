@@ -7,3 +7,8 @@ button, .button { font: inherit; display: inline-block; padding: 0.4rem 0.9rem; 
 label { display: block; }
 [hidden] { display: none !important; }
 input[type=text], select { font: inherit; }
+fieldset { max-height: 20rem; overflow: auto; }
+dialog { max-width: 36rem; border: 1px solid; border-radius: 0.4rem; }
+dialog::backdrop { background: rgb(0 0 0 / 50%); }
+.inside { margin-left: 1.5rem; }
+.clear { border-top: 1px solid GrayText; }

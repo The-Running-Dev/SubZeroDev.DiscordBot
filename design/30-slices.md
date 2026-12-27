@@ -189,7 +189,7 @@ Acceptance:
 Out of scope: settings of features that do not exist yet
 
 ## S12 — Clear from the dashboard
-Status: todo
+Status: done
 Delivers: Everything `/clear` does can be done on the dashboard, with live progress, and holding Shift skips the confirmation.
 Touches: clearing, web
 Depends on: S11

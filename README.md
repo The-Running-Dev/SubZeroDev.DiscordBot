@@ -63,8 +63,12 @@ goes on at the next start.
 ## The dashboard
 
 At the web address, people sign in with Discord and see the servers that they and the bot are both in, with the channels they
-can see there, the roles, and what they may do. Nothing can be changed from it yet. A sign-in lasts 7 days; a server you join
-later appears after signing in again.
+can see there, the roles, and what they may do. Admins can change settings there and read what the bot has done. A sign-in
+lasts 7 days; a server you join later appears after signing in again.
+
+Channels can be cleared there too, with what `/clear` offers and under the same rights: choose the channels, or a category,
+and press Clear. The bot shows what it is about to do and waits for a yes. **Holding Shift while pressing Clear starts at once,
+without asking.** The count rises on the page while it works, and Cancel stops it.
 
 To reach it from elsewhere, put a proxy with https in front of it and set `PUBLIC_URL` to the address people use. If that
 address has a path, the proxy has to take the path off before passing a request on.

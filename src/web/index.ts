@@ -5,6 +5,7 @@ import { type Actor, type GuildId, type Log, parseSnowflake } from '../core/inde
 import type { DiscordClient, GuildView } from '../discord/index.ts';
 import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
 import type { Journal } from '../journal/index.ts';
+import { type ClearingDoor, createClearRoutes } from './clears.ts';
 import { type Feature, features, type Settings, type SettingsError } from '../settings/index.ts';
 import { createGate } from './gate.ts';
 
@@ -13,6 +14,7 @@ export interface WebNeeds {
   access: Access;
   settings: Pick<Settings, 'view' | 'change'>;
   journal: Pick<Journal, 'list'>;
+  clearing: ClearingDoor;
   discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
   log: Log;
   publicUrl: string;
@@ -28,14 +30,14 @@ const signInFailed = "Sign-in didn't work, try again";
 /** What a person may do in a server as a whole. */
 const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel'];
 
-/** More than any settings document needs. */
-const longestBody = 4096;
+/** More than a request naming every channel a server can have. */
+const longestBody = 16 * 1024;
 
 const file = (name: string): string => readFileSync(new URL(`static/${name}`, import.meta.url), 'utf8');
 const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Answers everything on the dashboard's port but the health address. */
-export function createWeb({ identity, access, settings, journal, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+export function createWeb({ identity, access, settings, journal, clearing, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
   const own = new URL(publicUrl);
   const base = `${own.pathname.replace(/\/$/, '')}/`;
   const secure = own.protocol === 'https:';
@@ -45,6 +47,7 @@ export function createWeb({ identity, access, settings, journal, discord, log, p
   const template = file('page.html');
   const assets: Record<string, { type: string; body: string }> = {
     '/dashboard.js': { type: 'text/javascript', body: file('dashboard.js') },
+    '/clear.js': { type: 'text/javascript', body: file('clear.js') },
     '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
   };
 
@@ -135,7 +138,7 @@ export function createWeb({ identity, access, settings, journal, discord, log, p
   }
 
   /** Runs `work` for a signed-in person on a server they were in at sign-in; anything else is answered here. */
-  async function inServer(call: Call, id: string, work: (actor: Actor, guild: GuildView) => Promise<void>): Promise<void> {
+  async function inServer(call: Call, id: string, work: (actor: Actor, guild: GuildView) => Promise<void>, cost = 1): Promise<void> {
     const session = signedIn(call);
     if (!session) return;
     if (discord.status() !== 'ready') return unavailable(call);
@@ -144,7 +147,7 @@ export function createWeb({ identity, access, settings, journal, discord, log, p
     // Discord is asked only about servers the person was in at sign-in, so nobody can make the bot ask about others.
     if (guildId === null || !guild || !session.guildIds.includes(guildId)) return notFound(call);
     const actor = { guildId, userId: session.userId, via: 'dashboard' } as const;
-    if (!(await questions(1, () => work(actor, guild)))) tooMany(call);
+    if (!(await questions(cost, () => work(actor, guild)))) tooMany(call);
   }
 
   function refused(call: Call, error: AccessError | SettingsError): void {
@@ -200,6 +203,8 @@ export function createWeb({ identity, access, settings, journal, discord, log, p
     json(call, 200, page.value);
   }
 
+  const clears = createClearRoutes<Call>({ clearing, access, json, refuse, notFound, body, inServer });
+
   async function showServer(call: Call, actor: Actor, guild: GuildView): Promise<void> {
     const { id: guildId } = guild;
     const channels = [...guild.channels.values()].sort((a, b) => a.position - b.position);
@@ -229,6 +234,11 @@ export function createWeb({ identity, access, settings, journal, discord, log, p
     if (!read && call.request.headers.origin !== own.origin) return refuse(call, 403, 'wrongOrigin', 'Changes are taken only from this dashboard.');
     const path = call.url.pathname;
     if (path === '/auth/sign-out' && method === 'POST') return signOut(call);
+    const [, clearsOf, clearsPath = ''] = /^\/api\/servers\/([^/]+)\/clears(\/.*)?$/.exec(path) ?? [];
+    if (clearsOf !== undefined) {
+      if (!(await clears(call, clearsOf, clearsPath))) notFound(call);
+      return;
+    }
     const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log)(?:\/([^/]+))?)?$/.exec(path) ?? [];
     if (method === 'PUT' && server !== undefined && section === 'settings') {
       const feature = features.find((one) => one === part);
