@@ -5,7 +5,13 @@ export interface OverwriteView { id: Snowflake; subject: 'role' | 'member'; allo
 export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind | 'category' | 'other'; parentId: ChannelId | null; position: number; overwrites: OverwriteView[] }
 export interface RoleView { id: RoleId; name: string; position: number; permissions: bigint; managed: boolean }
 export interface MemberView { userId: UserId; roleIds: RoleId[]; timedOutUntil: Millis | null }
-export interface MessageView { id: MessageId; deletable: boolean }
+/** `starter` is the line at the top of a thread that shows the message it began with. */
+export interface MessageView { id: MessageId; pinned: boolean; deletable: boolean; starter: boolean }
+export interface ThreadView {
+  id: ChannelId; parentId: ChannelId; createdAt: Millis; archived: boolean; locked: boolean;
+  /** Discord may name a message here that was deleted since. */
+  newestMessageId: MessageId | null;
+}
 export interface GuildView {
   id: GuildId; ownerId: UserId; available: boolean;
   channels: ReadonlyMap<ChannelId, ChannelView>; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView;

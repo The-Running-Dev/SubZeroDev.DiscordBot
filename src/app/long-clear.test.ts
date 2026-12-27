@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import { begin, goodSettings, until } from '../testing/bot.ts';
+import { begin, program, until } from '../testing/bot.ts';
 
 const quick = { saving: 20, firstRetry: 10, longestRetry: 100, privateProgress: 0, publicProgress: 0 };
 const isBulk = (r: { path: string }) => r.path.endsWith('/bulk-delete');
@@ -20,25 +19,19 @@ test('S2.1: killed while clearing 1,000 messages, the bot finishes after a resta
   const { discord, folder, ask, stop, start, text } = await begin(t);
   discord.post(1000);
   await stop();
-  const program = `import { startBot } from './src/app/index.ts'; await startBot(${JSON.stringify(goodSettings(discord, folder.path))}, () => {}, ${JSON.stringify({ api: discord.api })});`;
-  discord.requests.length = 0;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', program], { stdio: 'inherit' });
-  folder.closeFirst(() => void child.kill('SIGKILL'));
-  const gone = new Promise((resolve) => child.once('exit', resolve));
-  await until('the program', () => discord.requests.some((r) => r.method === 'PUT'), 20_000);
+  const running = await program(discord, folder);
 
   let kept: string[] = [];
   discord.intercept = async () => {
-    if (discord.requests.filter(isBulk).length < 4 || child.killed) return null;
+    if (discord.requests.filter(isBulk).length < 4 || running.killed()) return null;
     // The fourth page is deleted, but the program dies before it hears so.
     kept = discord.post(2);
-    child.kill('SIGKILL');
-    await gone;
+    await running.kill();
     return null;
   };
   const { token, confirm } = await ask();
   discord.press(discord.moderator, confirm, token);
-  await gone;
+  await running.gone;
   discord.intercept = () => null;
   await until('the fourth page', () => discord.messages.length === 602);
 

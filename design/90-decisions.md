@@ -4,6 +4,16 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S4: Only a thread that is archived and locked is opened to be cleared
+Context: The design asks whether messages in an archived or locked thread can be deleted without opening it. Discord's documentation says that messages in an archived thread can still be deleted, and that a locked one allows it only while it is active.
+Chosen: A thread that stays is opened only when it is both. The bot saves that before it opens the thread, and archives it again when it is done, cancelled or failed, and after a restart. If Discord refuses for a missing permission, invariant 54 stops all requests, so the thread stays open and the log says so. Any other thread that Discord reports as archived while its messages are being deleted is opened the same way.
+Rejected: **Opening every archived thread** — it moves old threads back into everyone's channel list for nothing. **One more request after a "forbidden"** — repeated refusals can get the machine blocked by Discord.
+
+### 2026-12-27 — S4: Threads promised to stay do stay
+Context: Permissions are checked at the preview and again at Confirm. Someone without Manage Threads can be given it in between.
+Chosen: What the preview said about threads holds. Threads are deleted only if the person could delete them at both times.
+Rejected: **Going by the permission at Confirm alone** — threads would be deleted that the person was told would stay.
+
 ### 2026-12-27 — S3: `backUp` is a function of its own, with its own errors
 Context: The contract has `backup(path)` on `Store`. A `Store` holds the data folder for itself, and the `backup` command runs as a second program while the bot runs.
 Chosen: `backUp(dataDirectory, path)` opens the database only for reading and takes no lock. Its errors are `noDatabase`, `fileExists`, `damaged` and `notWritable`. It writes beside the target and renames at the end, so an unfinished backup never looks like a finished one.

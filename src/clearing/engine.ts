@@ -1,22 +1,32 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import type { AccessError } from '../access/index.ts';
-import type { ChannelId, EntityId, MessageId } from '../core/index.ts';
-import { timeOf } from '../core/index.ts';
-import type { DiscordError, DiscordRequests, MessageView } from '../discord/index.ts';
+import type { AccessError, Capability } from '../access/index.ts';
+import { type ChannelId, compareSnowflakes, type EntityId, type MessageId, type Result, timeOf } from '../core/index.ts';
+import type { DiscordError, DiscordRequests, MessageView, ThreadSet } from '../discord/index.ts';
 import { type ClearRow, isNotWritable, type StoredFailure, type TargetRow, type Tx } from '../store/index.ts';
 import type { ClearingParts, ProgressPlace } from './index.ts';
 import { createReporter, type Reporter, waitAfter } from './progress.ts';
 
 const pageSize = 100;
+const unknownChannel = 10003;
 const unknownMessage = 10008;
+const archivedThread = 50083;
 /** Discord refuses to delete older messages in bulk after 14 days; the hour covers clocks and waiting. */
 const bulkAge = 14 * 24 * 3_600_000 - 3_600_000;
 
+/** Active threads are asked for again at the end, for those opened while the archived ones were being read. */
+const threadSets: ThreadSet[] = ['active', 'archivedPublic', 'archivedPrivate', 'active'];
+
+type ClearCapability = Extract<Capability, 'clearInPlace' | 'deleteThreads'>;
 type Step = { kind: 'next' } | { kind: 'later'; mayHaveHappened: boolean } | { kind: 'failed'; failure: StoredFailure } | { kind: 'stopped' };
 const next: Step = { kind: 'next' };
 
-/** `saved` answers false when the clear was told to stop before its count could be saved. */
-interface Work { clear: ClearRow; target: TargetRow; requests: DiscordRequests; reason: string; halt: AbortSignal; saved(): Promise<boolean> }
+interface Work {
+  clear: ClearRow; target: TargetRow; requests: DiscordRequests; reason: string; halt: AbortSignal;
+  /** Messages on the current page that cannot be deleted. Kept while a page is read again, so none is counted twice. */
+  refused: Set<MessageId>;
+  /** Answers false when the clear was told to stop before its count could be saved. */
+  saved(): Promise<boolean>;
+}
 interface Job { place: ProgressPlace | undefined; cancel: AbortController; ended: PromiseWithResolvers<void> }
 
 export interface Engine {
@@ -48,23 +58,31 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
 
   const later = (error: DiscordError): Step => ({ kind: 'later', mayHaveHappened: error.code === 'unavailable' && error.mayHaveHappened });
 
-  /** What an error means when it is about the whole channel; null when it is only about the request. */
-  function channelProblem(error: DiscordError): Step | null {
-    if (error.code === 'forbidden') return { kind: 'failed', failure: { code: 'forbidden', capability: 'clearInPlace' } };
+  const rejected = (discordCode: number): Step => ({ kind: 'failed', failure: { code: 'rejected', discordCode } });
+  const isRejected = (step: Step | 'done', discordCode: number): boolean =>
+    step !== 'done' && step.kind === 'failed' && step.failure.code === 'rejected' && step.failure.discordCode === discordCode;
+
+  /** What an error means when it is about the whole channel or thread; null when it is only about the request. */
+  function placeProblem(error: DiscordError, capability: ClearCapability = 'clearInPlace'): Step | null {
+    if (error.code === 'forbidden') return { kind: 'failed', failure: { code: 'forbidden', capability } };
     if (error.code === 'unavailable' || error.code === 'badToken') return later(error);
     // Anything but the message being gone means the channel or the server is.
-    if (error.code === 'notFound' && error.discordCode !== unknownMessage) return { kind: 'failed', failure: { code: 'rejected', discordCode: error.discordCode } };
-    return null;
+    if (error.code === 'notFound' && error.discordCode !== unknownMessage) return rejected(error.discordCode);
+    return error.code === 'rejected' && error.discordCode === archivedThread ? rejected(archivedThread) : null;
+  }
+  const problemOf = (error: DiscordError, capability?: ClearCapability): Step => placeProblem(error, capability) ?? rejected('discordCode' in error ? error.discordCode : 0);
+
+  /** Null when the bot may. */
+  function accessProblem(checked: Result<void, AccessError>, capability: ClearCapability = 'clearInPlace'): Step | null {
+    if (checked.ok) return null;
+    return checked.error.code === 'botMissing' ? { kind: 'failed', failure: { code: 'forbidden', capability } } : { kind: 'later', mayHaveHappened: false };
   }
 
-  const accessProblem = (error: AccessError): Step =>
-    error.code === 'botMissing' ? { kind: 'failed', failure: { code: 'forbidden', capability: 'clearInPlace' } } : { kind: 'later', mayHaveHappened: false };
-
-  async function deleteSingly({ target, requests, reason, halt, saved }: Work, ids: MessageId[], refused: Set<MessageId>): Promise<Step> {
+  async function deleteSingly({ target, requests, reason, halt, refused, saved }: Work, place: ChannelId, ids: MessageId[]): Promise<Step> {
     for (const id of ids) {
       if (halt.aborted) return { kind: 'stopped' };
-      const done = await requests.deleteMessage(target.channelId, id, reason, halt);
-      const problem = done.ok ? null : channelProblem(done.error);
+      const done = await requests.deleteMessage(place, id, reason, halt);
+      const problem = done.ok ? null : placeProblem(done.error);
       if (problem) return problem;
       if (!done.ok && done.error.code !== 'notFound') {
         refused.add(id);
@@ -76,60 +94,174 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return next;
   }
 
-  async function deletePage(work: Work, page: MessageView[], refused: Set<MessageId>): Promise<Step> {
-    const { target, requests, reason, halt, saved } = work;
-    for (const m of page) if (!m.deletable) refused.add(m.id);
+  async function deletePage(work: Work, place: ChannelId, page: MessageView[]): Promise<Step> {
+    const { clear, target, requests, reason, halt, refused, saved } = work;
+    // The first line of a thread belongs to the thread, and what is pinned stays when asked: neither counts as a failure.
+    const meant = page.filter((m) => !m.starter && !(clear.filter.keepPinned && m.pinned));
+    for (const m of meant) if (!m.deletable) refused.add(m.id);
     const youngest = discord.serverTime() - bulkAge;
-    const wanted = page.filter((m) => !refused.has(m.id)).map((m) => m.id);
+    const wanted = meant.filter((m) => !refused.has(m.id)).map((m) => m.id);
     const young = wanted.filter((id) => timeOf(id) > youngest);
     let singly = wanted;
     if (young.length >= 2) {
       if (halt.aborted) return { kind: 'stopped' };
-      const done = await requests.bulkDelete(target.channelId, young, reason, halt);
+      const done = await requests.bulkDelete(place, young, reason, halt);
       if (done.ok) {
         target.deleted += young.length;
         singly = wanted.filter((id) => timeOf(id) <= youngest);
         if (!(await saved())) return { kind: 'stopped' };
       } else {
-        const problem = channelProblem(done.error);
+        const problem = placeProblem(done.error);
         if (problem) return problem;
         // Refused as a batch, over age or anything else: each message still gets its own try.
       }
     }
-    return deleteSingly(work, singly, refused);
+    return deleteSingly(work, place, singly);
   }
 
-  /** Works back from the cutoff, page by page, until nothing older is left. */
-  async function clearChannel(work: Work): Promise<StoredFailure | 'done' | 'stopped'> {
-    const { clear, target, requests, halt, saved } = work;
-    /** Messages on the current page that stay. Kept while a page is read again, so none is counted twice. */
-    let refused = new Set<MessageId>();
-    let failures = 0;
+  /** Works back from the cutoff, one page at a time, until nothing older is left. `place` is the channel or a thread in it. */
+  async function clearPage(work: Work, place: ChannelId): Promise<Step | 'done'> {
+    const { clear, target, requests, refused, saved } = work;
+    const page = await requests.listMessages(place, target.cursorId ?? clear.cutoffId, pageSize);
+    if (!page.ok) return problemOf(page.error);
+    const oldest = page.value.at(-1);
+    // Without Read Message History, Discord shows an empty channel instead of an error.
+    if (oldest === undefined) return accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId)) ?? 'done';
+    const result = await deletePage(work, place, page.value);
+    if (result.kind !== 'next') return result;
+    target.cursorId = oldest.id;
+    target.undeletable += refused.size;
+    refused.clear();
+    return (await saved()) ? next : { kind: 'stopped' };
+  }
 
-    async function step(channel: ChannelId): Promise<Step | 'done'> {
-      const possible = access.checkBot(clear.guildId, 'clearInPlace', channel);
-      if (!possible.ok) return accessProblem(possible.error);
-      const page = await requests.listMessages(channel, target.cursorId ?? clear.cutoffId, pageSize);
-      if (!page.ok) {
-        const code = 'discordCode' in page.error ? page.error.discordCode : 0;
-        return channelProblem(page.error) ?? { kind: 'failed', failure: { code: 'rejected', discordCode: code } };
+  /** Deals with the threads that existed at the cutoff, newest first. Each call does one step; the last one moves on to the messages. */
+  function threadSteps({ clear, target, requests, reason, halt, refused, saved }: Work, clearInside: (thread: ChannelId) => Promise<Step | 'done'>): () => Promise<Step> {
+    let left: ChannelId[] | null = null;
+    /** What `deleted` was when this run opened the thread it is in. */
+    let openedAt: number | null = null;
+    const save = async (): Promise<Step> => ((await saved()) ? next : { kind: 'stopped' });
+
+    async function list(): Promise<Step | ChannelId[]> {
+      const found = new Set<ChannelId>();
+      for (const set of threadSets) {
+        for (let before: string | null = null; ;) {
+          if (halt.aborted) return { kind: 'stopped' };
+          const page: Awaited<ReturnType<DiscordRequests['listThreads']>> = await requests.listThreads(target.channelId, set, before);
+          if (!page.ok) return problemOf(page.error, 'deleteThreads');
+          for (const thread of page.value.items) {
+            // A thread has the ID of the message it began with, so one made after the cutoff can have an older ID.
+            const existed = compareSnowflakes(thread.id, clear.cutoffId) < 0 && thread.createdAt < timeOf(clear.cutoffId);
+            if (existed && (target.cursorId === null || compareSnowflakes(thread.id, target.cursorId) < 0)) found.add(thread.id);
+          }
+          before = page.value.next;
+          if (before === null) break;
+        }
       }
-      const oldest = page.value.at(-1);
-      if (oldest === undefined) {
-        // Without Read Message History, Discord shows an empty channel instead of an error.
-        const readable = await access.checkBotFresh(clear.guildId, 'clearInPlace', channel);
-        return readable.ok ? 'done' : accessProblem(readable.error);
-      }
-      const result = await deletePage(work, page.value, refused);
-      if (result.kind !== 'next') return result;
-      target.cursorId = oldest.id;
-      target.undeletable += refused.size;
-      refused = new Set();
-      return (await saved()) ? next : { kind: 'stopped' };
+      return [...found].sort((a, b) => compareSnowflakes(b, a));
     }
 
+    function leave(thread: ChannelId): Promise<Step> {
+      target.threadId = null;
+      target.threadReopened = false;
+      target.cursorId = thread;
+      openedAt = null;
+      return save();
+    }
+    function gone(thread: ChannelId): Promise<Step> {
+      target.threadsDeleted += 1;
+      return leave(thread);
+    }
+
+    async function decide(id: ChannelId): Promise<Step> {
+      let stays = false;
+      if (clear.filter.keepPinned) {
+        const pins = await requests.hasPins(id);
+        const problem = pins.ok ? null : problemOf(pins.error);
+        if (problem) return isRejected(problem, unknownChannel) ? gone(id) : problem;
+        stays = pins.ok && pins.value;
+        // Without Read Message History, Discord shows no pins instead of an error.
+        const unreadable = stays ? null : accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId));
+        if (unreadable) return unreadable;
+      }
+      // Asked last: pinning posts a message too, so this also shows a pin that was set since.
+      const thread = await requests.getThread(id);
+      if (!thread.ok) {
+        const problem = problemOf(thread.error, 'deleteThreads');
+        return isRejected(problem, unknownChannel) ? gone(id) : problem;
+      }
+      const { newestMessageId, archived, locked } = thread.value;
+      stays ||= newestMessageId !== null && compareSnowflakes(newestMessageId, clear.cutoffId) >= 0;
+      if (halt.aborted) return { kind: 'stopped' };
+      if (stays) {
+        target.threadId = id;
+        target.cursorId = null;
+        // Discord lets messages be deleted in an archived thread, unless it is locked too.
+        target.threadReopened = archived && locked;
+        target.threadsKept += 1;
+        return save();
+      }
+      const done = await requests.deleteChannel(id, reason);
+      const problem = done.ok ? null : problemOf(done.error, 'deleteThreads');
+      return problem === null || isRejected(problem, unknownChannel) ? gone(id) : problem;
+    }
+
+    /** One step in a thread that stays. */
+    async function inside(id: ChannelId): Promise<Step> {
+      if (target.threadReopened && openedAt === null) {
+        const opened = await requests.setThreadArchived(id, false, reason);
+        const problem = opened.ok ? null : problemOf(opened.error, 'deleteThreads');
+        if (problem && !isRejected(problem, unknownChannel)) return problem;
+        openedAt = target.deleted;
+      }
+      let result = await clearInside(id);
+      if (isRejected(result, archivedThread) && openedAt !== target.deleted) {
+        // Discord archives a quiet thread by itself, also while its messages are being deleted.
+        target.threadReopened = true;
+        openedAt = null;
+        return save();
+      }
+      if (result === 'done' && target.threadReopened) {
+        const closed = await requests.setThreadArchived(id, true, reason);
+        if (!closed.ok) result = problemOf(closed.error, 'deleteThreads');
+      }
+      if (isRejected(result, unknownChannel)) {
+        refused.clear();
+        target.threadsKept -= 1;
+        return gone(id);
+      }
+      return result === 'done' ? leave(id) : result;
+    }
+
+    return async () => {
+      const possible = accessProblem(access.checkBot(clear.guildId, 'deleteThreads', target.channelId), 'deleteThreads');
+      if (possible) return possible;
+      if (target.threadId !== null) return inside(target.threadId);
+      if (left === null) {
+        const listed = await list();
+        if (!Array.isArray(listed)) return listed;
+        left = listed;
+      }
+      const thread = left[0];
+      if (thread === undefined) {
+        target.phase = 'messages';
+        target.cursorId = null;
+        return save();
+      }
+      const result = await decide(thread);
+      if (result.kind === 'next') left.shift();
+      return result;
+    };
+  }
+
+  /** Threads first, then the messages of the channel itself. */
+  async function clearChannel(work: Work): Promise<StoredFailure | 'done' | 'stopped'> {
+    const { clear, target, halt, refused, saved } = work;
+    const threadStep = threadSteps(work, (thread) => clearPage(work, thread));
+    let failures = 0;
     while (!halt.aborted) {
-      const result = await step(target.channelId);
+      const possible = accessProblem(access.checkBot(clear.guildId, 'clearInPlace', target.channelId));
+      const result = possible ?? (target.phase === 'threads' ? await threadStep() : await clearPage(work, target.channelId));
       if (result === 'done') return 'done';
       if (result.kind === 'later') {
         target.countIsMinimum ||= result.mayHaveHappened;
@@ -160,9 +292,17 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     if (!saved) return false;
     log('info', 'clear.ended', {
       clearId: clear.id, guildId: clear.guildId, channelId: target.channelId, state, deleted: target.deleted, undeletable: target.undeletable,
-      failure: failure?.code ?? null,
+      threadsDeleted: target.threadsDeleted, threadsKept: target.threadsKept, failure: failure?.code ?? null,
     });
     return true;
+  }
+
+  /** Archives a thread again that the clear opened and could not finish. After a "forbidden" it stays open, because no more is asked of Discord then. */
+  async function closeThread({ clear, target, requests, reason }: Work, forbidden: boolean): Promise<void> {
+    if (target.threadId === null || !target.threadReopened) return;
+    const closed = forbidden ? null : await requests.setThreadArchived(target.threadId, true, reason);
+    if (closed?.ok) target.threadReopened = false;
+    else log('warn', 'clear.threadLeftOpen', { clearId: clear.id, threadId: target.threadId, code: closed?.error.code ?? 'forbidden' });
   }
 
   async function load(id: EntityId, signal: AbortSignal): Promise<{ clear: ClearRow; target: TargetRow } | null> {
@@ -178,7 +318,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     save: async (change) => (await save(change, signal)) !== null,
   });
 
-  async function work(id: EntityId, job: Job, signal: AbortSignal): Promise<void> {
+  async function perform(id: EntityId, job: Job, signal: AbortSignal): Promise<void> {
     const loaded = await load(id, signal);
     if (!loaded) return;
     const { clear, target } = loaded;
@@ -190,6 +330,15 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       target.countIsMinimum = true;
       log('info', 'clear.resumed', { clearId: id, deleted: target.deleted });
     }
+    const work: Work = {
+      clear, target, halt, refused: new Set(), requests: discord.requests(clear.guildId, 'interactive', 'clearing'),
+      reason: `Clear ${id}${clear.requestedBy === null ? '' : ` requested by ${clear.requestedBy}`}`,
+      async saved() {
+        const done = await save((tx) => tx.clears.saveTarget(target), halt);
+        if (done) reporter.update();
+        return done !== null;
+      },
+    };
     let ended: boolean;
     try {
       clear.status = 'running';
@@ -198,15 +347,8 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         tx.clears.saveTarget(target);
         tx.clears.setStatus(id, clear.status, null);
       }, halt);
-      const result = await clearChannel({
-        clear, target, halt, requests: discord.requests(clear.guildId, 'interactive', 'clearing'),
-        reason: `Clear ${id}${clear.requestedBy === null ? '' : ` requested by ${clear.requestedBy}`}`,
-        async saved() {
-          const done = await save((tx) => tx.clears.saveTarget(target), halt);
-          if (done) reporter.update();
-          return done !== null;
-        },
-      });
+      const result = await clearChannel(work);
+      if (!signal.aborted) await closeThread(work, typeof result === 'object' && result.code === 'forbidden');
       if (result === 'stopped' && signal.aborted) ended = false;
       else if (result === 'stopped') ended = await end(clear, target, 'cancelled', null, signal);
       else if (result === 'done') ended = await end(clear, target, 'done', null, signal);
@@ -214,6 +356,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     } catch (problem) {
       log('error', 'clear.broke', { clearId: id, problem: describe(problem) });
       target.countIsMinimum = true;
+      if (!signal.aborted) await closeThread(work, false);
       ended = await end(clear, target, 'failed', null, signal);
     }
     job.ended.resolve();
@@ -239,7 +382,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
           .finally(() => working.delete(tracked));
         working.add(tracked);
       };
-      const start = (id: EntityId, job: Job): void => track(id, work(id, job, signal).finally(() => {
+      const start = (id: EntityId, job: Job): void => track(id, perform(id, job, signal).finally(() => {
         job.ended.resolve();
         jobs.delete(id);
       }));

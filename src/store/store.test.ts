@@ -6,6 +6,7 @@ import { type TestContext, test } from 'node:test';
 import type { EntityId, Millis, Snowflake } from '../core/index.ts';
 import { dataFolder } from '../testing/data-folder.ts';
 import { type ClearRow, isNotWritable, openStore, type Store, type TargetRow } from './index.ts';
+import { upgrades } from './schema.ts';
 
 const large = '9007199254740993' as Snowflake;
 const at = 1_798_000_000_000 as Millis;
@@ -25,8 +26,8 @@ const clear = (id: string): ClearRow => ({
   cutoffId: large, confirmation: 'confirmed', status: 'queued', createdAt: at, cancelRequestedAt: null, finishedAt: null, progressChannelId: null, progressMessageId: null,
 });
 const target = (id: string): TargetRow => ({
-  clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', cursorId: large,
-  deleted: 0, undeletable: 0, countIsMinimum: false, failure: null,
+  clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', phase: 'threads', includeThreads: true, cursorId: large,
+  threadId: large, threadReopened: true, deleted: 0, threadsDeleted: 1, threadsKept: 2, undeletable: 0, countIsMinimum: false, failure: null,
 });
 
 test('S1.10 an ID too large for an ordinary number is stored and read back without change', (t) => {
@@ -43,6 +44,23 @@ test('S1.10 an ID too large for an ordinary number is stored and read back witho
   assert.deepEqual(found, { clear: clear('a'), targets: [target('a')] });
   assert.equal(found?.targets[0]?.channelId, '9007199254740993');
   assert.equal(store.transaction((tx) => tx.clears.holding(large)), 'a');
+});
+
+test('a clear begun by the first version, which left threads alone, still does after the upgrade', (t) => {
+  const folder = dataFolder(t);
+  let store = open(folder.path);
+  store.transaction((tx) => {
+    tx.guilds.ensure(large, at);
+    tx.clears.insert(clear('a'), [{ ...target('a'), includeThreads: false }]);
+  });
+  store.close();
+  const old = new DatabaseSync(join(folder.path, 'bot.sqlite'));
+  old.exec('ALTER TABLE clear_target DROP COLUMN thread_reopened; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
+  old.close();
+  store = open(folder.path);
+  folder.closeFirst(() => store.close());
+  const found = store.transaction((tx) => tx.clears.get('a' as EntityId))?.targets[0];
+  assert.deepEqual(found, { ...target('a'), includeThreads: false, phase: 'messages', threadId: null, threadReopened: false });
 });
 
 test('a transaction that fails leaves nothing behind', (t) => {
@@ -105,7 +123,7 @@ test('a database from a newer version, or a file that is not one, is refused', (
   db.exec('PRAGMA user_version = 999');
   db.close();
   const refused = openStore(newer);
-  assert.deepEqual(refused, { ok: false, error: { module: 'store', code: 'newerSchema', found: 999, supported: 1 } });
+  assert.deepEqual(refused, { ok: false, error: { module: 'store', code: 'newerSchema', found: 999, supported: upgrades.length } });
 
   const broken = dataFolder(t).path;
   writeFileSync(join(broken, 'bot.sqlite'), 'this is not a database, and it is long enough to be read as one'.repeat(20));

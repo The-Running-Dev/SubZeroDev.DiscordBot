@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import type { TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { startBot } from '../app/index.ts';
@@ -24,6 +25,23 @@ export const goodSettings = (discord: FakeDiscord, dataDirectory: string): Setti
   token: discord.token, clientSecret: 'secret-client-secret', publicUrl: 'http://localhost:8080', dataDirectory, port: 0, sourceUrl: 'https://example.com/source',
 });
 
+/** The bot as a program of its own, so that it can be killed. Resolves once it has registered its commands. */
+export async function program(discord: FakeDiscord, folder: ReturnType<typeof dataFolder>): Promise<{ killed: () => boolean; kill: () => Promise<void>; gone: Promise<unknown> }> {
+  const code = `import { startBot } from './src/app/index.ts'; await startBot(${JSON.stringify(goodSettings(discord, folder.path))}, () => {}, ${JSON.stringify({ api: discord.api })});`;
+  discord.requests.length = 0;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: 'inherit' });
+  const gone = new Promise((resolve) => child.once('exit', resolve));
+  folder.closeFirst(() => void child.kill('SIGKILL'));
+  await until('the program', () => discord.requests.some((r) => r.method === 'PUT'), 20_000);
+  return {
+    killed: () => child.killed, gone,
+    async kill() {
+      child.kill('SIGKILL');
+      await gone;
+    },
+  };
+}
+
 /** The whole bot, connected to a stand-in for Discord. */
 export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
   const discord = new FakeDiscord();
@@ -47,17 +65,17 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
 
   const text = (token: string, at = 0) => discord.replies.get(token)?.[at]?.text;
   /** Uses the command and waits for the answer. */
-  const ask = async (user = discord.moderator, command = 'clear') => {
-    const token = discord.command(user, command);
+  const ask = async (user = discord.moderator, command = 'clear', options: Record<string, boolean> = {}) => {
+    const token = discord.command(user, command, options);
     await until('an answer to the command', () => text(token));
     const reply = discord.replies.get(token)?.[0];
     assert.ok(reply);
     return { token, reply, confirm: reply.buttons.find((b) => b.label === 'Confirm')?.id ?? '' };
   };
   const report = (token: string) => until('the report', () => /^Deleted /.test(text(token) ?? '') && text(token), 20_000);
-  const clear = async () => {
-    const { token, confirm } = await ask();
-    return report(discord.press(discord.moderator, confirm, token));
+  const clear = async (user = discord.moderator, options: Record<string, boolean> = {}) => {
+    const { token, confirm } = await ask(user, 'clear', options);
+    return report(discord.press(user, confirm, token));
   };
   /** Confirms a clear and answers its token once it runs. */
   const confirmed = async () => {
