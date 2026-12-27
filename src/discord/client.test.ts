@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { type TestContext, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import type { GuildId, Snowflake } from '../core/index.ts';
 import { until } from '../testing/bot.ts';
 import { FakeDiscord } from '../testing/discord.ts';
 import { createDiscord, type DiscordError } from './index.ts';
@@ -59,6 +60,54 @@ test('S3.2 a token replaced while the bot runs is refused the same way', async (
   const before = asked(discord);
   await wait(1200);
   assert.deepEqual(asked(discord), before);
+});
+
+test('S9.5 S9.6 being removed is told apart from an outage, and the end of an outage from being invited', async (t) => {
+  const { discord, client } = await connecting(t);
+  const heard: string[] = [];
+  client.on('ready', async ({ guildIds }) => void heard.push(`ready ${guildIds.join(' ')}`));
+  client.on('guildJoined', async ({ guildId }) => void heard.push(`joined ${guildId}`));
+  client.on('guildRemoved', async ({ guildId }) => void heard.push(`removed ${guildId}`));
+  const other = '700' as Snowflake;
+  discord.servers.add(other);
+  discord.outage.add(other);
+  assert.ok((await client.connect()).ok);
+  discord.endOutage(other);
+  discord.beginOutage(other);
+  discord.endOutage(other);
+  discord.removeBot(other);
+  discord.invite(other);
+  discord.beginOutage(other);
+  discord.removeBot(other);
+  await until('the last of them', () => heard.length >= 4);
+  assert.deepEqual(heard, [`ready ${discord.guildId} 700`, 'removed 700', 'joined 700', 'removed 700']);
+});
+
+test('S9.4 the bot leaves a server, and one it is not in is "not found"', async (t) => {
+  const { discord, client } = await connecting(t);
+  assert.ok((await client.connect()).ok);
+  assert.ok((await client.leave(discord.guildId as GuildId)).ok);
+  assert.deepEqual([...discord.servers], []);
+  const again = await client.leave(discord.guildId as GuildId);
+  assert.equal(!again.ok && again.error.code, 'notFound');
+});
+
+test('the clock is that of Discord: of its first answer, then of each interaction', async (t) => {
+  const hour = 60 * 60 * 1000;
+  const near = (time: number, expected: number) => assert.ok(Math.abs(time - expected) < 5000, `${(time - expected) / hour} hours off`);
+  const { discord, client } = await connecting(t, (d) => d.advance(1000 * hour));
+  assert.ok((await client.connect()).ok);
+  near(client.serverTime(), discord.now());
+  const before = discord.now();
+  discord.advance(5 * hour);
+  // The time in an answer is less exact, so a later one changes nothing.
+  assert.ok((await client.registerCommands([])).ok);
+  near(client.serverTime(), before);
+  const seen = Promise.withResolvers<void>();
+  client.on('interaction', async () => seen.resolve());
+  discord.command(discord.moderator, 'about');
+  await seen.promise;
+  near(client.serverTime(), discord.now());
 });
 
 test('a lost connection shows until it is back', async (t) => {

@@ -1,5 +1,5 @@
-import { type Actor, type ChannelId, fail, type GuildId, ok, type Result } from '../core/index.ts';
-import type { ChannelView, DiscordClient, DiscordError, GuildView, MemberView } from '../discord/index.ts';
+import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type Result } from '../core/index.ts';
+import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings';
 export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer';
@@ -7,12 +7,12 @@ export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'notInServer' }
-  /** Discord could not be asked, so the answer is not known. */
-  | { code: 'cannotCheck' });
+  /** Discord could not be asked, so the answer is not known. Before `until`, asking again does not help. */
+  | { code: 'cannotCheck'; until?: Millis });
 
 export interface Access {
-  /** Asks Discord for the person's roles during the call. */
-  check(actor: Actor, cap: Capability, channel?: ChannelId): Promise<Result<void, AccessError>>;
+  /** Asks Discord for the person's roles during the call. Work that nobody is waiting for gives its own `lane`. */
+  check(actor: Actor, cap: Capability, channel?: ChannelId, lane?: Lane): Promise<Result<void, AccessError>>;
   checkBot(guild: GuildId, cap: Capability, channel?: ChannelId): Result<void, AccessError>;
   botLacks(guild: GuildId, cap: Capability, channel?: ChannelId): DiscordPermission[];
   /**
@@ -21,7 +21,7 @@ export interface Access {
    */
   canCopyRules(guild: GuildId, channel: ChannelId): 'yes' | 'lacksPermissions' | 'needsAdministrator';
   /** Asks Discord, because what the bot remembers can be a moment behind. */
-  checkBotFresh(guild: GuildId, cap: Capability, channel: ChannelId): Promise<Result<void, AccessError>>;
+  checkBotFresh(guild: GuildId, cap: Capability, channel: ChannelId, lane?: Lane): Promise<Result<void, AccessError>>;
 }
 
 const administrator = 1n << 3n;
@@ -69,6 +69,8 @@ export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>
   return held;
 }
 
+const cannotCheck = (error?: DiscordError) => fail({ module: 'access', code: 'cannotCheck', ...(error?.code === 'refusalsPaused' ? { until: error.until } : {}) } as const);
+
 export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember' | 'freshChannel' | 'serverTime'>): Access {
   const missing = (cap: Capability, channel: ChannelView | null, held: bigint): DiscordPermission[] => needed(cap, channel?.kind).filter((p) => (held & bits[p]) === 0n);
 
@@ -80,28 +82,28 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
   }
   const asked = new Map<string, Promise<Result<MemberView, DiscordError>>>();
   /** Checks made at the same moment, as for a list of channels, share one question to Discord. */
-  function memberNow({ guildId, userId }: Actor): Promise<Result<MemberView, DiscordError>> {
-    const key = `${guildId}:${userId}`;
+  function memberNow({ guildId, userId }: Actor, lane: Lane | undefined): Promise<Result<MemberView, DiscordError>> {
+    const key = `${guildId}:${userId}:${lane}`;
     const known = asked.get(key);
     if (known) return known;
-    const answer = discord.fetchMember(guildId, userId);
+    const answer = discord.fetchMember(guildId, userId, lane);
     asked.set(key, answer);
     setImmediate(() => asked.delete(key));
     return answer;
   }
 
   const access: Access = {
-    async check(actor, cap, channelId) {
-      const member = await memberNow(actor);
-      if (!member.ok) return fail({ module: 'access', code: member.error.code === 'notFound' ? 'notInServer' : 'cannotCheck' });
+    async check(actor, cap, channelId, lane) {
+      const member = await memberNow(actor, lane);
+      if (!member.ok) return member.error.code === 'notFound' ? fail({ module: 'access', code: 'notInServer' }) : cannotCheck(member.error);
       // Read after the wait, so a role changed meanwhile is seen.
       const guild = discord.guild(actor.guildId);
-      if (!guild?.available) return fail({ module: 'access', code: 'cannotCheck' });
+      if (!guild?.available) return cannotCheck();
       if (lacks(guild, member.value, cap, channelId).length === 0) return ok(undefined);
       return fail({ module: 'access', code: 'actorMissing', capability: cap, ...(channelId === undefined ? {} : { channelId }) });
     },
     checkBot(guildId, cap, channelId) {
-      if (!discord.guild(guildId)?.available) return fail({ module: 'access', code: 'cannotCheck' });
+      if (!discord.guild(guildId)?.available) return cannotCheck();
       if (access.botLacks(guildId, cap, channelId).length === 0) return ok(undefined);
       return fail({ module: 'access', code: 'botMissing', capability: cap, ...(channelId === undefined ? {} : { channelId }) });
     },
@@ -119,12 +121,12 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
       if (named & managePermissions) return 'needsAdministrator';
       return (named & ~held) === 0n ? 'yes' : 'lacksPermissions';
     },
-    async checkBotFresh(guildId, cap, channelId) {
-      const fresh = await discord.freshChannel(guildId, channelId);
+    async checkBotFresh(guildId, cap, channelId, lane) {
+      const fresh = await discord.freshChannel(guildId, channelId, lane);
       const botMissing = fail({ module: 'access', code: 'botMissing', capability: cap, channelId } as const);
-      if (!fresh.ok) return fresh.error.code === 'forbidden' ? botMissing : fail({ module: 'access', code: 'cannotCheck' });
+      if (!fresh.ok) return fresh.error.code === 'forbidden' ? botMissing : cannotCheck(fresh.error);
       const guild = discord.guild(guildId);
-      if (!guild?.available) return fail({ module: 'access', code: 'cannotCheck' });
+      if (!guild?.available) return cannotCheck();
       const { channel, roles, self } = fresh.value;
       const held = permissionsOf({ id: guildId, ownerId: guild.ownerId, roles }, self, channel, discord.serverTime());
       return missing(cap, channel, held).length === 0 ? ok(undefined) : botMissing;

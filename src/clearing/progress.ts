@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { ChannelId, Log, Result } from '../core/index.ts';
-import type { DiscordError, DiscordRequests } from '../discord/index.ts';
+import { type DiscordError, type DiscordRequests, isPassing } from '../discord/index.ts';
 import type { ClearRow, TargetRow, Tx } from '../store/index.ts';
 import { type Pace, type ProgressPlace, viewOf } from './index.ts';
 
@@ -78,7 +78,7 @@ export function createReporter({ clear, targets, place, requests, pace, log, sig
       done = await requests.edit(channel, clear.progressMessageId, message);
     }
     if (done.ok || clear.progressChannelId !== channel) return null;
-    if (done.error.code !== 'unavailable') publicly = false;
+    if (!isPassing(done.error)) publicly = false;
     if (publicly) return done.error;
     log('warn', 'clear.progressNotShown', { clearId: clear.id, reason: done.error.code });
     return null;
@@ -111,7 +111,7 @@ export function createReporter({ clear, targets, place, requests, pace, log, sig
           if (!shown || clear.progressMessageId !== null) problem = await showPublicly(true);
         } else if (clear.progressChannelId !== null && clear.progressMessageId !== null) {
           const removed = await requests.deleteMessage(clear.progressChannelId, clear.progressMessageId, `Clear ${clear.id} is done`);
-          if (!removed.ok && removed.error.code === 'unavailable') problem = removed.error;
+          if (!removed.ok && isPassing(removed.error)) problem = removed.error;
           else if (!removed.ok && removed.error.code !== 'notFound') log('warn', 'clear.progressNotRemoved', { clearId: clear.id, reason: removed.error.code });
         }
         if (problem === null) {

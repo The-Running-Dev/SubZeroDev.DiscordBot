@@ -1,21 +1,22 @@
-import { setTimeout as wait } from 'node:timers/promises';
 import { createAccess } from '../access/index.ts';
 import { createClearing, type Pace, usualPace } from '../clearing/index.ts';
 import { definitions, registerCommands } from '../commands/index.ts';
-import { fail, type GuildId, type Log, type Millis, ok, type Result } from '../core/index.ts';
-import { createDiscord, type DiscordClient } from '../discord/index.ts';
-import { isNotWritable, newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
+import { fail, type Log, type Millis, ok, type Result } from '../core/index.ts';
+import { createDiscord, type DiscordClient, type Limits } from '../discord/index.ts';
+import { createServers } from '../servers/index.ts';
+import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
 import { explain, type StartError } from './explain.ts';
 import { type Health, type HealthServer, serveHealth } from './health.ts';
 import { type Settings, version } from './settings.ts';
 
 /** Only tests change where Discord is and wait less. */
-export interface Special { api?: string; pace?: Partial<Pace> }
+export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits> }
 export interface Bot { port: number; stop(): Promise<void> }
 
 /** With these the program stays up, so that its health address keeps naming the problem and nothing starts it over and over. */
 const staysUp = new Set<StoreError['code']>(['newerSchema', 'damaged', 'upgradeFailed']);
-const day = 24 * 60 * 60 * 1000;
+const hour = 60 * 60 * 1000;
+const day = 24 * hour;
 /** Anyone may ask for the health, and each look is a real save, so an answer holds for a while. */
 const lookAgain = 5000;
 
@@ -44,8 +45,8 @@ export async function startBot(settings: Settings, log: Log, special: Special = 
   return served.ok ? ok({ port: served.value.port, stop: () => served.value.close() }) : served;
 }
 
-async function runBot(settings: Settings, log: Log, { api, pace: changed }: Special, store: Store): Promise<Result<Bot, StartError>> {
-  const discord = createDiscord({ token: settings.token, log, ...(api === undefined ? {} : { api }) });
+async function runBot(settings: Settings, log: Log, { api, pace: changed, limits }: Special, store: Store): Promise<Result<Bot, StartError>> {
+  const discord = createDiscord({ token: settings.token, log, ...(api === undefined ? {} : { api }), ...(limits === undefined ? {} : { limits }) });
   const access = createAccess(discord);
   const pace = { ...usualPace, ...changed };
   const clearing = createClearing({
@@ -63,20 +64,10 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed }: Spec
     return served;
   }
 
-  async function remember(guildIds: GuildId[]): Promise<void> {
-    const at = discord.serverTime();
-    while (!stopping.signal.aborted) {
-      try {
-        store.transaction((tx) => {
-          for (const id of guildIds) tx.guilds.ensure(id, at);
-        });
-        return;
-      } catch (problem) {
-        if (!isNotWritable(problem)) throw problem;
-      }
-      log('warn', 'guilds.cannotSave');
-      await wait(pace.saving, undefined, { signal: stopping.signal }).catch(() => undefined);
-    }
+  const servers = createServers({ store, clearing, discord, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
+  /** Only while connected: otherwise the bot may have been invited back without knowing it. */
+  function forgetServers(): void {
+    if (discord.status() === 'ready') servers.tick(discord.serverTime());
   }
   function removeOldCopies(): void {
     try {
@@ -87,8 +78,12 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed }: Spec
   }
 
   registerCommands({ discord, access, clearing, log, about: { version, sourceUrl: settings.sourceUrl } });
-  discord.on('ready', ({ guildIds }) => remember(guildIds));
-  discord.on('guildJoined', ({ guildId }) => remember([guildId]));
+  discord.on('ready', async ({ guildIds }) => {
+    await servers.onReady(guildIds, discord.serverTime());
+    forgetServers();
+  });
+  discord.on('guildJoined', ({ guildId }) => servers.onJoined(guildId, discord.serverTime()));
+  discord.on('guildRemoved', ({ guildId }) => servers.onRemoved(guildId, discord.serverTime()));
   discord.on('ready', async () => {
     const registered = await discord.registerCommands(definitions);
     if (!registered.ok) log('error', 'commands.notRegistered', { reason: registered.error.code });
@@ -102,10 +97,10 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed }: Spec
   });
 
   removeOldCopies();
-  const cleaning = setInterval(removeOldCopies, day);
+  const cleaning = [setInterval(removeOldCopies, day), setInterval(forgetServers, hour)];
   const engine = clearing.run(stopping.signal);
   const bot = stoppable(served.value, async () => {
-    clearInterval(cleaning);
+    for (const timer of cleaning) clearInterval(timer);
     const disconnected = discord.disconnect();
     stopping.abort();
     await disconnected;

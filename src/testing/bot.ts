@@ -6,6 +6,7 @@ import { startBot } from '../app/index.ts';
 import type { Settings } from '../app/settings.ts';
 import type { Pace } from '../clearing/index.ts';
 import type { Log } from '../core/index.ts';
+import type { Limits } from '../discord/index.ts';
 import { dataFolder } from './data-folder.ts';
 import { FakeDiscord, type GivenOptions } from './discord.ts';
 
@@ -22,7 +23,7 @@ export async function until<T>(what: string, look: () => T | undefined | false |
 
 /** Settings that work; `port` 0 takes any free one. */
 export const goodSettings = (discord: FakeDiscord, dataDirectory: string): Settings => ({
-  token: discord.token, clientSecret: 'secret-client-secret', publicUrl: 'http://localhost:8080', dataDirectory, port: 0, sourceUrl: 'https://example.com/source',
+  token: discord.token, clientSecret: 'secret-client-secret', publicUrl: 'http://localhost:8080', dataDirectory, port: 0, sourceUrl: 'https://example.com/source', blockedGuildIds: [],
 });
 
 /** The bot as a program of its own, so that it can be killed. Resolves once it has registered its commands. */
@@ -42,21 +43,21 @@ export async function program(discord: FakeDiscord, folder: ReturnType<typeof da
   };
 }
 
-/** The whole bot, connected to a stand-in for Discord. */
-export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
+/** The whole bot, connected to a stand-in for Discord. Unless `limits` says otherwise, "a second" is so short that nothing waits for its turn. */
+export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Partial<Limits> = { second: 5 }, settings: Partial<Settings> = {}) {
   const discord = new FakeDiscord();
   const folder = dataFolder(t);
   const logged: string[] = [];
   const log: Log = (level, event, fields) => logged.push(JSON.stringify({ level, event, ...fields }));
   await discord.start();
   folder.closeFirst(() => discord.stop());
-  const run = async () => {
-    const started = await startBot(goodSettings(discord, folder.path), log, { api: discord.api, pace });
+  const run = async (changes: Partial<Settings>) => {
+    const started = await startBot({ ...goodSettings(discord, folder.path), ...changes }, log, { api: discord.api, pace, limits });
     assert.ok(started.ok);
     await until('commands to be registered', () => discord.requests.some((r) => r.method === 'PUT'));
     return started.value;
   };
-  let bot: Awaited<ReturnType<typeof run>> | null = await run();
+  let bot: Awaited<ReturnType<typeof run>> | null = await run(settings);
   const stop = async () => {
     await bot?.stop();
     bot = null;
@@ -83,9 +84,9 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
     discord.press(discord.moderator, confirm, token);
     return token;
   };
-  const start = async () => {
+  const start = async (changes = settings) => {
     discord.requests.length = 0;
-    bot = await run();
+    bot = await run(changes);
   };
   return { discord, folder, logged, text, ask, report, clear, confirmed, stop, start };
 }

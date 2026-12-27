@@ -176,17 +176,54 @@ test('what a recreate has to remember is read back without change, and the new c
   });
 });
 
+test('what has ended is never changed again', (t) => {
+  const store = openTemporary(t);
+  store.transaction((tx) => {
+    tx.guilds.ensure(clear('A').guildId, at);
+    tx.clears.insert(clear('A'), [target('A'), { ...target('A'), position: 1, channelId: '5' as Snowflake, state: 'done' }]);
+    tx.clears.saveTarget({ ...target('A'), state: 'cancelled', failure: { code: 'botRemoved' } });
+    tx.clears.setStatus('A' as EntityId, 'cancelled', at);
+    const ended = tx.clears.get('A' as EntityId);
+    assert.deepEqual(ended?.targets.map((one) => one.state), ['cancelled', 'done']);
+    tx.clears.saveTarget({ ...target('A'), state: 'running', deleted: 7 });
+    tx.clears.setStatus('A' as EntityId, 'running', null);
+    assert.deepEqual(tx.clears.get('A' as EntityId), ended);
+  });
+});
+
+test('a server that is only made sure of stays removed, and one that is joined again is not', (t) => {
+  const store = openTemporary(t);
+  const after = (ms: number) => (at + ms) as Millis;
+  store.transaction((tx) => {
+    const { guilds } = tx;
+    guilds.markRemoved(large, at);
+    assert.deepEqual([guilds.present(), guilds.deleteRemoved(after(9))], [[], []]);
+    guilds.joined(large, at);
+    assert.deepEqual([guilds.present(), guilds.deleteRemoved(after(9))], [[large], []]);
+    guilds.markRemoved(large, after(1));
+    guilds.markRemoved(large, after(5));
+    guilds.ensure(large, after(6));
+    assert.deepEqual([guilds.present(), guilds.deleteRemoved(at)], [[], []]);
+    guilds.joined(large, after(7));
+    assert.deepEqual([guilds.present(), guilds.deleteRemoved(after(9))], [[large], []]);
+    guilds.markRemoved(large, after(8));
+    guilds.markRemoved(large, after(9));
+    assert.deepEqual([guilds.deleteRemoved(after(8)), guilds.deleteRemoved(after(8))], [[large], []]);
+  });
+});
+
 test('each way a recreate can fail is read back without change', (t) => {
   const store = openTemporary(t);
   store.transaction((tx) => {
     tx.guilds.ensure(clear('A').guildId, at);
-    tx.clears.insert(clear('A'), [target('A')]);
-    for (const failure of [
+    for (const [i, failure] of ([
       { code: 'channelLimit' }, { code: 'protectedChannel' }, { code: 'replacementGone' }, { code: 'spareChannelLeft', channelId: large }, { code: 'temporaryNameLeft', channelId: large },
-      { code: 'severalReplacements', channelIds: [large, '5' as Snowflake] }, { code: 'forbidden', capability: 'recreateChannel' },
-    ] satisfies TargetRow['failure'][]) {
-      tx.clears.saveTarget({ ...target('A'), state: 'failed', failure });
-      assert.deepEqual(tx.clears.get('A' as EntityId)?.targets[0]?.failure, failure);
+      { code: 'severalReplacements', channelIds: [large, '5' as Snowflake] }, { code: 'forbidden', capability: 'recreateChannel' }, { code: 'botRemoved' },
+    ] satisfies TargetRow['failure'][]).entries()) {
+      const id = `A${i}`;
+      tx.clears.insert(clear(id), [target(id)]);
+      tx.clears.saveTarget({ ...target(id), state: 'failed', failure });
+      assert.deepEqual(tx.clears.get(id as EntityId)?.targets[0]?.failure, failure);
     }
   });
 });

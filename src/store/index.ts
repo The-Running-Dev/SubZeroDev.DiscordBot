@@ -15,8 +15,16 @@ export type StoreError = { module: 'store' } & (
 
 export interface Tx {
   guilds: {
-    /** Records a server the bot is in; keeps the first time it was seen. */
+    /** Makes sure there is a row that others can refer to; changes nothing about one that is there. */
     ensure(id: GuildId, at: Millis): void;
+    /** Records a server the bot is in. One that had been removed gets its data back. */
+    joined(id: GuildId, at: Millis): void;
+    /** Keeps the moment of an earlier removal. A server that is not recorded stays so. */
+    markRemoved(id: GuildId, at: Millis): void;
+    /** All that are recorded and not removed. */
+    present(): GuildId[];
+    /** Deletes the servers removed at this moment or before it, with everything that belongs to them. Answers which. */
+    deleteRemoved(before: Millis): GuildId[];
   };
   clears: ClearQueries;
 }
@@ -83,11 +91,24 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
   const database = db;
 
   const guildInsert = database.prepare('INSERT INTO guild (id, joined_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING');
+  const guildReturn = database.prepare('UPDATE guild SET removed_at = NULL WHERE id = ? AND removed_at IS NOT NULL');
+  const guildRemove = database.prepare('UPDATE guild SET removed_at = ? WHERE id = ? AND removed_at IS NULL');
+  const guildsPresent = database.prepare('SELECT id FROM guild WHERE removed_at IS NULL');
+  const guildsDelete = database.prepare('DELETE FROM guild WHERE removed_at <= ? RETURNING id');
   const tx: Tx = {
     guilds: {
       ensure(id, at) {
         guildInsert.run(id, at);
       },
+      joined(id, at) {
+        guildInsert.run(id, at);
+        guildReturn.run(id);
+      },
+      markRemoved(id, at) {
+        guildRemove.run(at, id);
+      },
+      present: () => guildsPresent.all().map((row) => row.id as GuildId),
+      deleteRemoved: (before) => guildsDelete.all(before).map((row) => row.id as GuildId),
     },
     clears: clearQueries(database),
   };

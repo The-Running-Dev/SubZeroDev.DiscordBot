@@ -1,16 +1,31 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
-import { DiscordAPIError, HTTPError, RateLimitError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
-import { fail, type Log, ok, type Result } from '../core/index.ts';
+import { DefaultRestOptions, DiscordAPIError, HTTPError, RateLimitError, REST, type RESTOptions, type RequestData, type RouteLike } from '@discordjs/rest';
+import { fail, type Log, type Millis, ok, type Result } from '../core/index.ts';
+import { createTurns, type Turn } from './lanes.ts';
+import { type Origin, Refusals } from './refusals.ts';
 import type { DiscordError } from './views.ts';
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
-/** Once `halt` aborts, a failed request is not sent again. With `once` it never is, not even after a wait for its turn. */
-interface Repeating { repeatable?: boolean; once?: boolean; halt?: AbortSignal | undefined }
-export type Send = <T>(method: Method, route: RouteLike, options?: RequestData & Repeating) => Promise<Result<T, DiscordError>>;
+/**
+ * Once `halt` aborts, a request neither waits for its turn nor is sent again. With `once` it is never sent again, not even when
+ * Discord asked to wait. Without an `origin` it is the bot's own, such as the one that opens the connection.
+ */
+interface Sending { repeatable?: boolean; once?: boolean; halt?: AbortSignal | undefined; origin?: Origin }
+export type Send = <T>(method: Method, route: RouteLike, options?: RequestData & Sending) => Promise<Result<T, DiscordError>>;
+/** Only tests wait less. `second` is a little more than one, because requests do not all take equally long to reach Discord. */
+export interface Limits { second: number; refusals: number }
+export const usualLimits: Limits = { second: 1050, refusals: 10 * 60_000 };
 
 const missingAccess = 50001;
 const missingPermissions = 50013;
 const attempts = 3;
+const own: Origin = { guild: null, lane: 'interactive' };
+
+/** Thrown in place of sending a request that has become pointless or forbidden while it waited. */
+class HeldBack extends Error {}
+/** A 429 marked as shared is not this bot's doing. */
+const isRefusal = (status: number, scope: string | null): boolean => status === 401 || status === 403 || (status === 429 && scope !== 'shared');
 
 function networkFailure(problem: unknown): boolean {
   // A SyntaxError is an answer cut short on the way.
@@ -43,49 +58,101 @@ export interface Requests {
   stop(): void;
 }
 
-export function createRest({ token, api, log, onBadToken = () => {} }: { token: string; api?: string | undefined; log: Log; onBadToken?: () => void }): Requests {
+export interface RestParts {
+  token: string; api?: string | undefined; log: Log; limits?: Partial<Limits> | undefined;
+  onBadToken?: () => void;
+  /** Called with the time of Discord's clock, to the second, for every answer that tells it. */
+  onTime?: (time: number) => void;
+  serverTime?: () => number;
+  /** How a request goes out; only tests give another way. */
+  makeRequest?: RESTOptions['makeRequest'];
+}
+
+export function createRest({ token, api, log, limits, onBadToken = () => {}, onTime = () => {}, serverTime = Date.now, makeRequest = DefaultRestOptions.makeRequest }: RestParts): Requests {
+  const { second, refusals: refusalWindow } = { ...usualLimits, ...limits };
+  let refused = false;
+  const takeTurn = createTurns(second);
+  const refusals = new Refusals(refusalWindow);
+  /** A request can wait inside the library behind another. This tells whose it is once it really goes out. */
+  const current = new AsyncLocalStorage<{ turn: Turn; origin: Origin }>();
   const rest = new REST({
     version: '10',
     // The library repeats nothing, because a repeated post could appear twice; reads and deletes are repeated here.
     retries: 0,
     // Its waits on "too many requests" cannot be ended early, so they are done here too. It alone asks for this one address.
     rejectOnRateLimit: ({ route }) => route !== '/gateway/bot',
+    async makeRequest(url, init) {
+      const { turn, origin } = current.getStore() ?? { turn: null, origin: own };
+      if (turn !== null && (refused || refusals.pausedUntil(origin, performance.now()) !== null)) throw new HeldBack();
+      turn?.sent();
+      const answering = makeRequest(url, init);
+      // Up to 50 requests are let go together. The last of them really goes out later than the first, and only then does its second begin.
+      setImmediate(() => turn?.sent());
+      const answer = await answering;
+      const time = Date.parse(answer.headers.get('date') ?? '');
+      if (!Number.isNaN(time)) onTime(time);
+      if (isRefusal(answer.status, answer.headers.get('x-ratelimit-scope')) && refusals.count(origin, performance.now())) {
+        log('warn', 'discord.refusalsPaused', { guildId: origin.guild, minutes: refusalWindow / 60_000 });
+      }
+      return answer;
+    },
     ...(api === undefined ? {} : { api }),
   }).setToken(token);
   const stopped = new AbortController();
   const underWay = new Set<AbortController>();
-  let refused = false;
 
-  /** Answers false when there is no point in going on, because the bot stops or `halt` aborted. */
-  async function pause(ms: number, halt: AbortSignal | undefined): Promise<boolean> {
-    if (stopped.signal.aborted || halt?.aborted) return false;
-    const own = new AbortController();
-    const end = (): void => own.abort();
+  /** The signal it passes on is aborted when there is no point in going on, because the bot stops or `halt` aborted. */
+  async function whileWanted<T>(halt: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const either = new AbortController();
+    const end = (): void => either.abort();
+    if (stopped.signal.aborted || halt?.aborted) end();
     stopped.signal.addEventListener('abort', end);
     halt?.addEventListener('abort', end);
-    await wait(ms, undefined, { signal: own.signal }).catch(() => undefined);
-    stopped.signal.removeEventListener('abort', end);
-    halt?.removeEventListener('abort', end);
-    return !own.signal.aborted;
-  }
-  /** The library never lets go of the signal it is given, so each request gets one of its own. */
-  async function request(method: Method, route: RouteLike, options: RequestData): Promise<unknown> {
-    const own = new AbortController();
-    underWay.add(own);
     try {
-      return await rest[method](route, { ...options, signal: own.signal });
+      return await work(either.signal);
     } finally {
-      underWay.delete(own);
+      stopped.signal.removeEventListener('abort', end);
+      halt?.removeEventListener('abort', end);
+    }
+  }
+  /** Answers false when there is no point in going on. */
+  const pause = (ms: number, halt: AbortSignal | undefined): Promise<boolean> => whileWanted(halt, async (signal) => {
+    await wait(ms, undefined, { signal }).catch(() => undefined);
+    return !signal.aborted;
+  });
+  /** The library never lets go of the signal it is given, so each request gets one of its own. */
+  async function request(turn: Turn, origin: Origin, method: Method, route: RouteLike, options: RequestData): Promise<unknown> {
+    const ending = new AbortController();
+    underWay.add(ending);
+    try {
+      return await current.run({ turn, origin }, () => rest[method](route, { ...options, signal: ending.signal }));
+    } finally {
+      underWay.delete(ending);
+      turn.done();
     }
   }
 
-  const send: Send = async <T>(method: Method, route: RouteLike, { once = false, repeatable = !once && (method === 'get' || method === 'delete'), halt, ...options }: RequestData & Repeating = {}) => {
+  const send: Send = async <T>(method: Method, route: RouteLike, { once = false, repeatable = !once && (method === 'get' || method === 'delete'), halt, origin = own, ...options }: RequestData & Sending = {}) => {
     let mayHaveHappened = false;
+    /** Null when this request may go out. */
+    function whyPaused(): DiscordError | null {
+      const now = performance.now();
+      const until = refusals.pausedUntil(origin, now);
+      if (until === null) return null;
+      if (mayHaveHappened) return { module: 'discord', code: 'unavailable', mayHaveHappened };
+      return { module: 'discord', code: 'refusalsPaused', until: Math.ceil(serverTime() + until - now) as Millis };
+    }
     for (let attempt = 1; ;) {
       if (refused) return fail({ module: 'discord', code: 'badToken' });
+      const paused = whyPaused();
+      if (paused) return fail(paused);
+      const turn = await whileWanted(halt, (signal) => takeTurn(origin.guild, origin.lane, signal));
+      if (typeof turn === 'string') return fail(turn === 'tooBusy' ? { module: 'discord', code: 'tooBusy' } : { module: 'discord', code: 'unavailable', mayHaveHappened });
       try {
-        return ok((await request(method, route, options)) as T);
+        return ok((await request(turn, origin, method, route, options)) as T);
       } catch (problem) {
+        // The next round says why.
+        if (problem instanceof HeldBack) continue;
         if (problem instanceof RateLimitError) {
           // Discord did nothing with this request, so it can always be sent again and counts as no attempt.
           const waitMs = Math.max(problem.timeToReset, problem.retryAfter, problem.sublimitTimeout);
@@ -111,7 +178,7 @@ export function createRest({ token, api, log, onBadToken = () => {} }: { token: 
       if (stopped.signal.aborted) return;
       stopped.abort();
       setTimeout(() => {
-        for (const own of underWay) own.abort();
+        for (const ending of underWay) ending.abort();
       }, grace).unref();
       rest.clearHashSweeper();
       rest.clearHandlerSweeper();

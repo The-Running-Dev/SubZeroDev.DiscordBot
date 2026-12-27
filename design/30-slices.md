@@ -140,7 +140,7 @@ Acceptance:
 Out of scope: copying messages, webhooks or invites
 
 ## S9 — Many servers side by side
-Status: todo
+Status: done
 Delivers: One server's work never holds up another's, the operator can block a server, and a server's data goes 30 days after the bot is removed.
 Touches: store, discord, clearing, servers, app
 Depends on: S3, S8

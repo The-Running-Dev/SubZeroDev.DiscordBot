@@ -52,6 +52,7 @@ function whyNot(target: Target, lacking: Lacking): string {
     case 'spareChannelLeft': return `The old channel is unchanged, but I could not remove the new one. Please delete <#${failure.channelId}>.`;
     case 'severalReplacements': return `I found more than one new channel for it: ${and(failure.channelIds)}. Nothing was deleted. Please delete them and try again.`;
     case 'replacementGone': return 'The new channel was deleted before it could take the place. Nothing else was changed.';
+    case 'botRemoved': return 'I was removed from the server. Check whether the channel is still there, and whether there is one whose name starts with `clearing-`.';
     default: return target.state === 'cancelled'
       ? 'Cancelled. Nothing was changed.'
       : 'Stopped by a problem inside the bot. Check whether the channel is still there, and whether there is one whose name starts with `clearing-`.';
@@ -69,6 +70,7 @@ export function recreateText(view: ClearView, t: Target, lacking: Lacking): stri
       ? `Replaced: <#${t.replacementId}> is new and empty.`
       : `The old channel is gone, and <#${t.replacementId}> is the new one. A problem inside the bot kept me from finishing: please check its name, **${t.name}**.`;
     case 'replacementGone': return `**${t.name}** was deleted as asked, but the new channel was deleted too.`;
+    case 'botRemoved': return `Cleared, but please rename <#${t.replacementId}> to **${t.name}**: I was removed from the server before I could.`;
     default: return `Cleared, but please rename <#${t.replacementId}> to **${t.name}**: Discord did not let me do it.`;
   }
 }
