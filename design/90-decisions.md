@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S10: The dashboard asks Discord only about servers the person was in at sign-in
+Context: A session holds the servers the person was in when signing in. Asking for one server by its ID could also be checked with Discord for any server the bot is in, so that anyone signed in could make the bot ask about any server.
+Chosen: A server outside the session's list answers like one that does not exist, without asking Discord. A server joined later appears after the next sign-in, in the list and by its ID alike. Membership and rights in the listed servers are still asked anew at each request.
+Rejected: **Asking Discord for any server ID** — strangers could spend the bot's requests, and the list and the single server would disagree.
+
 ### 2026-12-27 — S9: A command in a paused server is still answered
 Context: After 50 refused requests from one server the contract stops every request for it. An answer to a command is such a request too, and the design also asks that commands say why nothing happens.
 Chosen: Answers to a command or a button still go out, and say when to try again. They use the command's own token, so the server's permissions cannot make Discord refuse them. If one is refused all the same, answers stop as well until the pause ends.

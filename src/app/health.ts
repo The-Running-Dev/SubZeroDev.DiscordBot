@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fail, ok, type Result } from '../core/index.ts';
 import type { ConnectionStatus } from '../discord/index.ts';
@@ -15,7 +15,8 @@ export interface Health {
 
 export interface HealthServer { port: number; close(): Promise<void> }
 
-export function serveHealth(port: number, health: () => Health): Promise<Result<HealthServer, { module: 'app'; code: 'portNotFree' }>> {
+/** `others` answers every path but the health address; without it there is nothing else. */
+export function serveHealth(port: number, health: () => Health, others?: RequestListener): Promise<Result<HealthServer, { module: 'app'; code: 'portNotFree' }>> {
   const server = createServer((request, response) => {
     // Whoever asks has nothing to send; a body would otherwise stay unread on the connection.
     request.resume();
@@ -24,7 +25,7 @@ export function serveHealth(port: number, health: () => Health): Promise<Result<
       response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       response.end(JSON.stringify(body));
     };
-    if (path !== '/healthz') return send(404, { error: 'notFound' });
+    if (path !== '/healthz') return others ? others(request, response) : send(404, { error: 'notFound' });
     if (request.method !== 'GET' && request.method !== 'HEAD') return send(405, { error: 'methodNotAllowed' });
     const now = health();
     send(now.healthy ? 200 : 503, now);

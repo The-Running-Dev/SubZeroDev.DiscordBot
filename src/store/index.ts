@@ -4,10 +4,12 @@ import { fail, type GuildId, type Millis, ok, type Result } from '../core/index.
 import { type ClearQueries, clearQueries } from './clears.ts';
 import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
 import { upgrades } from './schema.ts';
+import { type SessionQueries, sessionQueries } from './sessions.ts';
 
 export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot, TargetRow, TargetState } from './clears.ts';
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
+export type { SessionRow } from './sessions.ts';
 
 export type StoreError = { module: 'store' } & (
   | { code: 'alreadyOpen' } | { code: 'newerSchema'; found: number; supported: number }
@@ -27,6 +29,7 @@ export interface Tx {
     deleteRemoved(before: Millis): GuildId[];
   };
   clears: ClearQueries;
+  sessions: SessionQueries;
 }
 
 export interface Store {
@@ -111,6 +114,7 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
       deleteRemoved: (before) => guildsDelete.all(before).map((row) => row.id as GuildId),
     },
     clears: clearQueries(database),
+    sessions: sessionQueries(database),
   };
   const transaction = <T>(work: () => T): T => {
     database.exec('BEGIN IMMEDIATE');

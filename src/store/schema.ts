@@ -57,4 +57,5 @@ CREATE TABLE clear_target (
 CREATE UNIQUE INDEX one_clear_per_channel ON clear_target(channel_id) WHERE state IN ('pending','running');
 `,
   'ALTER TABLE clear_target ADD COLUMN thread_reopened INTEGER NOT NULL DEFAULT 0;',
+  'CREATE TABLE dashboard_session (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, guild_ids TEXT NOT NULL, expires_at INTEGER NOT NULL);',
 ];

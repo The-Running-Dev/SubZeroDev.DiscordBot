@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import { startBot } from '../app/index.ts';
+import { type Special, startBot } from '../app/index.ts';
 import type { Settings } from '../app/settings.ts';
 import type { Pace } from '../clearing/index.ts';
 import type { Log } from '../core/index.ts';
@@ -44,7 +44,7 @@ export async function program(discord: FakeDiscord, folder: ReturnType<typeof da
 }
 
 /** The whole bot, connected to a stand-in for Discord. Unless `limits` says otherwise, "a second" is so short that nothing waits for its turn. */
-export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Partial<Limits> = { second: 5 }, settings: Partial<Settings> = {}) {
+export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Partial<Limits> = { second: 5 }, settings: Partial<Settings> = {}, special: Pick<Special, 'now'> = {}) {
   const discord = new FakeDiscord();
   const folder = dataFolder(t);
   const logged: string[] = [];
@@ -52,7 +52,7 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Pa
   await discord.start();
   folder.closeFirst(() => discord.stop());
   const run = async (changes: Partial<Settings>) => {
-    const started = await startBot({ ...goodSettings(discord, folder.path), ...changes }, log, { api: discord.api, pace, limits });
+    const started = await startBot({ ...goodSettings(discord, folder.path), ...changes }, log, { api: discord.api, pace, limits, ...special });
     assert.ok(started.ok);
     await until('commands to be registered', () => discord.requests.some((r) => r.method === 'PUT'));
     return started.value;
@@ -88,5 +88,7 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Pa
     discord.requests.length = 0;
     bot = await run(changes);
   };
-  return { discord, folder, logged, text, ask, report, clear, confirmed, stop, start };
+  /** Where the dashboard and the health address answer. */
+  const address = () => `http://127.0.0.1:${bot?.port}`;
+  return { discord, folder, address, logged, text, ask, report, clear, confirmed, stop, start };
 }

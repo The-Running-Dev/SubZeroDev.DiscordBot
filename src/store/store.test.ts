@@ -56,7 +56,7 @@ test('a clear begun by the first version, which left threads alone, still does a
   });
   store.close();
   const old = new DatabaseSync(join(folder.path, 'bot.sqlite'));
-  old.exec('ALTER TABLE clear_target DROP COLUMN thread_reopened; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
+  old.exec('DROP TABLE dashboard_session; ALTER TABLE clear_target DROP COLUMN thread_reopened; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
   old.close();
   store = open(folder.path);
   folder.closeFirst(() => store.close());
@@ -243,3 +243,27 @@ for (const [name, change] of Object.entries({
     }), /snapshot does not match its schema|Discord ID is not valid/);
   });
 }
+
+test('a dashboard session is found until it ends or is removed, and one that makes no sense is not found', (t) => {
+  const folder = dataFolder(t);
+  const store = open(folder.path);
+  folder.closeFirst(() => store.close());
+  const row = (userId: Snowflake, ends: number) => ({ userId, guildIds: [large], expiresAt: ends as Millis });
+  const found = (hash: string) => store.transaction((tx) => tx.sessions.find(hash));
+  store.transaction((tx) => {
+    tx.sessions.add('ended', row(large, at));
+    tx.sessions.add('running', row(large, at + 1));
+    tx.sessions.add('theirs', row('5' as Snowflake, at + 1));
+  });
+  assert.deepEqual(found('ended'), row(large, at));
+  store.transaction((tx) => tx.sessions.removeExpired(at));
+  assert.deepEqual([found('ended'), found('running')], [null, row(large, at + 1)]);
+  store.transaction((tx) => tx.sessions.removeUser(large));
+  assert.deepEqual([found('running'), found('theirs')], [null, row('5' as Snowflake, at + 1)]);
+  const database = new DatabaseSync(join(folder.path, 'bot.sqlite'));
+  for (const bad of ['[1]', '["a"]', '{}', 'not json']) {
+    database.prepare('UPDATE dashboard_session SET guild_ids = ?').run(bad);
+    assert.equal(found('theirs'), null, bad);
+  }
+  database.close();
+});

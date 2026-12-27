@@ -54,7 +54,7 @@ export class Picture {
     const id = data.id as GuildId;
     const self = data.members.find((m) => m.user.id === this.#self);
     this.#guilds.set(id, {
-      id, ownerId: data.owner_id as UserId, available: true, ...namedChannels(data),
+      id, name: data.name, ownerId: data.owner_id as UserId, available: true, ...namedChannels(data),
       channels: new Map(data.channels.map((c) => [c.id as ChannelId, channelView(c)])),
       roles: rolesView(data.roles),
       self: memberView(this.#self, self ?? { roles: [] }),
@@ -74,6 +74,7 @@ export class Picture {
       case GatewayDispatchEvents.GuildUpdate: {
         const guild = this.#guilds.get(event.d.id as GuildId);
         if (!guild) return;
+        guild.name = event.d.name;
         guild.ownerId = event.d.owner_id as UserId;
         guild.roles = rolesView(event.d.roles);
         Object.assign(guild, namedChannels(event.d));

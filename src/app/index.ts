@@ -3,14 +3,16 @@ import { createClearing, type Pace, usualPace } from '../clearing/index.ts';
 import { definitions, registerCommands } from '../commands/index.ts';
 import { fail, type Log, type Millis, ok, type Result } from '../core/index.ts';
 import { createDiscord, type DiscordClient, type Limits } from '../discord/index.ts';
+import { createIdentity } from '../identity/index.ts';
 import { createServers } from '../servers/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
+import { createWeb } from '../web/index.ts';
 import { explain, type StartError } from './explain.ts';
 import { type Health, type HealthServer, serveHealth } from './health.ts';
 import { type Settings, version } from './settings.ts';
 
 /** Only tests change where Discord is and wait less. */
-export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits> }
+export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits>; now?: () => Millis }
 export interface Bot { port: number; stop(): Promise<void> }
 
 /** With these the program stays up, so that its health address keeps naming the problem and nothing starts it over and over. */
@@ -45,7 +47,7 @@ export async function startBot(settings: Settings, log: Log, special: Special = 
   return served.ok ? ok({ port: served.value.port, stop: () => served.value.close() }) : served;
 }
 
-async function runBot(settings: Settings, log: Log, { api, pace: changed, limits }: Special, store: Store): Promise<Result<Bot, StartError>> {
+async function runBot(settings: Settings, log: Log, { api, pace: changed, limits, now = () => Date.now() as Millis }: Special, store: Store): Promise<Result<Bot, StartError>> {
   const discord = createDiscord({ token: settings.token, log, ...(api === undefined ? {} : { api }), ...(limits === undefined ? {} : { limits }) });
   const access = createAccess(discord);
   const pace = { ...usualPace, ...changed };
@@ -57,7 +59,10 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   const stopping = new AbortController();
   let wrong: string | null = null;
 
-  const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong));
+  const { publicUrl, clientSecret, sourceUrl } = settings;
+  const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
+  const web = createWeb({ identity, access, discord, log, publicUrl, sourceUrl, version });
+  const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
     store.close();

@@ -7,6 +7,7 @@ const day = 24 * 3_600_000;
 const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
+export interface SignedIn { userId: Snowflake; guildIds: Snowflake[] }
 export interface Seen { method: string; path: string; body: unknown; at: number; file: { name: string; text: string } | null }
 interface Answer { status: number; body?: unknown; headers?: Record<string, string> }
 interface Event { op: 0; s: number; t: string; d: unknown }
@@ -51,6 +52,12 @@ export class FakeDiscord {
   };
   onboarding = { enabled: false, default_channel_ids: [] as Snowflake[], prompts: [] as { options: { channel_ids: Snowflake[] }[] }[] };
   readonly botId = '300' as Snowflake;
+  clientSecret = 'secret-client-secret';
+  /** Who a sign-in code stands for. Each works once. */
+  readonly signIns = new Map<string, SignedIn>();
+  /** The tokens given for sign-in codes, oldest first. */
+  readonly signInTokens: string[] = [];
+  readonly #signedIn = new Map<string, SignedIn>();
   readonly moderator = '400' as Snowflake;
   readonly member = '500' as Snowflake;
   readonly moderatorRole = '600' as Snowflake;
@@ -102,7 +109,7 @@ export class FakeDiscord {
     void this.#read(request).then(async (seen) => {
       this.requests.push(seen);
       const allowed = /^\/(interactions|webhooks)\//.test(seen.path) || request.headers.authorization === `Bot ${this.token}`;
-      const answer = (await this.intercept(seen)) ?? (allowed ? this.#answer(seen) : this.#refuse(401, 0));
+      const answer = (await this.intercept(seen)) ?? this.#oauth(seen, request.headers.authorization) ?? (allowed ? this.#answer(seen) : this.#refuse(401, 0));
       response.setHeader('date', new Date(this.now()).toUTCString());
       response.writeHead(answer.status, answer.status === 204 ? {} : { 'content-type': 'application/json', ...answer.headers });
       response.end(answer.status === 204 ? undefined : JSON.stringify(answer.body ?? {}));
@@ -370,11 +377,33 @@ export class FakeDiscord {
       const attached = form.get('files[0]');
       if (attached instanceof File) file = { name: attached.name, text: await attached.text() };
     }
-    return { method: request.method ?? '', path: (request.url ?? '').replace('/api/v10', ''), body: text === '' ? null : JSON.parse(text), at: performance.now(), file };
+    const body = text === '' ? null : type.startsWith('application/x-www-form-urlencoded') ? Object.fromEntries(new URLSearchParams(text)) : JSON.parse(text);
+    return { method: request.method ?? '', path: (request.url ?? '').replace('/api/v10', ''), body, at: performance.now(), file };
   }
 
   #refuse(status: number, code: number): Answer {
     return { status, body: { code, message: 'refused' } };
+  }
+
+  /** What Discord answers while someone signs in: those requests carry no bot token. Null for all others. */
+  #oauth({ path, body }: Seen, authorization = ''): Answer | null {
+    if (path === '/oauth2/token') {
+      const form = body as Record<string, string>;
+      if (form.client_secret !== this.clientSecret || form.client_id !== '900') return { status: 401, body: { error: 'invalid_client' } };
+      const who = this.signIns.get(form.code ?? '');
+      this.signIns.delete(form.code ?? '');
+      if (!who || form.grant_type !== 'authorization_code') return { status: 400, body: { error: 'invalid_grant' } };
+      const token = `sign-in-token-${this.signInTokens.length + 1}`;
+      this.signInTokens.push(token);
+      this.#signedIn.set(token, who);
+      return { status: 200, body: { access_token: token, token_type: 'Bearer', expires_in: 604800, refresh_token: `again-${token}`, scope: 'identify guilds' } };
+    }
+    if (!authorization.startsWith('Bearer ')) return null;
+    const who = this.#signedIn.get(authorization.slice('Bearer '.length));
+    if (!who) return this.#refuse(401, 0);
+    if (path === '/users/@me') return { status: 200, body: { id: who.userId, username: 'Secret Name' } };
+    if (path === '/users/@me/guilds') return { status: 200, body: who.guildIds.map((id) => ({ id, name: 'Server' })) };
+    return this.#refuse(401, 0);
   }
 
   #answer({ method, path, body, file }: Seen): Answer {

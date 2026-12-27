@@ -1,7 +1,8 @@
-import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type Result } from '../core/index.ts';
+import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type Result, type UserId } from '../core/index.ts';
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings';
+/** `viewServer` is being a member; for a channel, being able to see it. */
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewServer';
 export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
@@ -22,7 +23,12 @@ export interface Access {
   canCopyRules(guild: GuildId, channel: ChannelId): 'yes' | 'lacksPermissions' | 'needsAdministrator';
   /** Asks Discord, because what the bot remembers can be a moment behind. */
   checkBotFresh(guild: GuildId, cap: Capability, channel: ChannelId, lane?: Lane): Promise<Result<void, AccessError>>;
+  /** Those of the candidates where the bot is and the person is a member, as far as Discord can be asked. */
+  visibleGuilds(user: UserId, candidates: GuildId[]): Promise<GuildId[]>;
 }
+
+/** Everything the bot asks to be allowed when it is invited: what clearing needs, and sending messages. */
+export const invitePermissions = 17180994576n;
 
 const administrator = 1n << 3n;
 /** For a whole server, the same permission is called Manage Roles. */
@@ -37,10 +43,15 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   deleteThreads: ['manageThreads'],
   recreateChannel: ['viewChannel', 'manageChannels'],
   manageSettings: ['manageServer'],
+  viewServer: [],
 };
 /** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
 export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPermission[] =>
-  [...needs[cap], ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : [])];
+  [
+    ...needs[cap],
+    ...(kind !== undefined && cap === 'viewServer' ? (['viewChannel'] as const) : []),
+    ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : []),
+  ];
 
 /** The permissions a command needs before Discord shows it to someone. */
 export const manageMessages = bits.manageMessages;
@@ -77,7 +88,7 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
   /** A channel that is not in the picture is treated as one where nothing is allowed. */
   function lacks(guild: GuildView, member: MemberView, cap: Capability, channelId: ChannelId | undefined): DiscordPermission[] {
     const channel = channelId === undefined ? null : guild.channels.get(channelId);
-    if (channel === undefined) return needed(cap);
+    if (channel === undefined) return needed(cap, 'other');
     return missing(cap, channel, permissionsOf(guild, member, channel, discord.serverTime()));
   }
   const asked = new Map<string, Promise<Result<MemberView, DiscordError>>>();
@@ -93,6 +104,10 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
   }
 
   const access: Access = {
+    async visibleGuilds(userId, candidates) {
+      const member = await Promise.all(candidates.map(async (guildId) => discord.guild(guildId) !== null && (await access.check({ guildId, userId, via: 'dashboard' }, 'viewServer')).ok));
+      return candidates.filter((_, at) => member[at]);
+    },
     async check(actor, cap, channelId, lane) {
       const member = await memberNow(actor, lane);
       if (!member.ok) return member.error.code === 'notFound' ? fail({ module: 'access', code: 'notInServer' }) : cannotCheck(member.error);

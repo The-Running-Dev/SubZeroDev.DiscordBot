@@ -23,7 +23,7 @@ export interface ThreadView {
   newestMessageId: MessageId | null;
 }
 export interface GuildView {
-  id: GuildId; ownerId: UserId; available: boolean;
+  id: GuildId; name: string; ownerId: UserId; available: boolean;
   channels: ReadonlyMap<ChannelId, ChannelView>; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView;
   /** Where people who fall silent in a voice channel are moved, and where Discord posts its own messages. */
   afkChannelId: ChannelId | null; systemChannelId: ChannelId | null;

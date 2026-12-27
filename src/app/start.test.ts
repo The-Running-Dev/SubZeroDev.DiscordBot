@@ -45,7 +45,7 @@ test('S3.1 /healthz reports a connected bot, and nothing about servers', async (
   assert.ok(started.ok);
   const { port } = started.value;
   assert.deepEqual(await health(port), { status: 200, body: { healthy: true, version, connection: 'ready', database: 'writable', wrong: null } });
-  assert.equal((await health(port, '/')).status, 404);
+  assert.equal((await health(port, '/nothing')).status, 404);
   assert.equal((await health(port, '/healthz', 'POST')).status, 405);
   discord.offline = true;
   await until('the loss to show', async () => (await health(port)).body.connection === 'reconnecting');

@@ -15,7 +15,7 @@ const member = (userId: Snowflake, roleIds: Snowflake[], timedOutUntil: number |
 const rule = (ruleId: Snowflake, subject: 'role' | 'member', allow: bigint, deny: bigint): OverwriteView => ({ id: ruleId, subject, allow, deny });
 const channel = (...overwrites: OverwriteView[]): ChannelView => ({ id: room, name: 'general', kind: 'text', parentId: null, position: 0, overwrites });
 const guild = (c: ChannelView, extra: ReturnType<typeof role>[] = []): GuildView => ({
-  id: server, ownerId: owner, available: true, afkChannelId: null, systemChannelId: null, rulesChannelId: null, updatesChannelId: null, channels: new Map([[room, c]]), self: member(bot, [moderator]),
+  id: server, name: 'Server', ownerId: owner, available: true, afkChannelId: null, systemChannelId: null, rulesChannelId: null, updatesChannelId: null, channels: new Map([[room, c]]), self: member(bot, [moderator]),
   roles: new Map([role(server, view | history), role(moderator, manage), role(muted, 0n), ...extra]),
 });
 const held = (g: GuildView, m: MemberView): bigint => permissionsOf(g, m, g.channels.get(room) ?? null, 1000);
@@ -53,6 +53,8 @@ test('when Discord cannot be asked, the answer is "cannot check", never "allowed
   assert.deepEqual(await access.checkBotFresh(server, 'clearInPlace', room), { ok: false, error: { module: 'access', code: 'cannotCheck' } });
   assert.equal(outage.checkBot(server, 'clearInPlace', room).ok, false);
   assert.deepEqual(access.botLacks(server, 'clearInPlace', id('999')), ['manageMessages', 'viewChannel', 'readMessageHistory']);
+  // A channel the bot does not know of is one nobody can be said to see, the owner included in what the bot lacks.
+  assert.deepEqual(access.botLacks(server, 'viewServer', id('999')), ['viewChannel']);
 });
 
 test('the fresh check goes by what Discord says now, not by what the bot remembers', async () => {
