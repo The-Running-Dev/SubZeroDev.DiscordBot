@@ -1,0 +1,11 @@
+node_modules/
+.claude/
+coverage/
+
+# Settings and data of a running copy. The token must never be committed.
+.env
+.env.*
+!.env.example
+/data/
+*.db
+*.db-*

@@ -1,0 +1,16 @@
+{
+  "files": { "includes": ["src/**/*.ts", "tools/**/*.ts"] },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "suspicious": { "noConsole": "error" },
+      "style": {
+        "noNonNullAssertion": "off",
+        "useImportType": "error",
+        "useNodejsImportProtocol": "error"
+      }
+    }
+  },
+  "formatter": { "enabled": false }
+}

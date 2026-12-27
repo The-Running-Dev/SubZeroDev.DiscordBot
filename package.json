@@ -1,0 +1,24 @@
+{
+  "name": "subzerodev-discordbot",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Free, open-source Discord bot that can empty a channel, old messages included.",
+  "license": "AGPL-3.0-only",
+  "repository": "github:The-Running-Dev/SubZeroDev.DiscordBot",
+  "type": "module",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "check": "npm run typecheck && npm run lint && npm run check:boundaries && npm test",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint --error-on-warnings",
+    "check:boundaries": "node tools/check-boundaries.ts",
+    "test": "node --test \"src/**/*.test.ts\" \"tools/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  }
+}
