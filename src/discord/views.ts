@@ -6,7 +6,13 @@ export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind 
 export interface RoleView { id: RoleId; name: string; position: number; permissions: bigint; managed: boolean }
 export interface MemberView { userId: UserId; roleIds: RoleId[]; timedOutUntil: Millis | null }
 /** `starter` is the line at the top of a thread that shows the message it began with. */
-export interface MessageView { id: MessageId; pinned: boolean; deletable: boolean; starter: boolean }
+export interface MessageView {
+  id: MessageId; pinned: boolean; deletable: boolean; starter: boolean;
+  /** For a webhook, the webhook's ID. */
+  authorId: UserId;
+  /** A bot account, an app or a webhook. */
+  fromBot: boolean;
+}
 export interface ThreadView {
   id: ChannelId; parentId: ChannelId; createdAt: Millis; archived: boolean; locked: boolean;
   /** Discord may name a message here that was deleted since. */

@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S5: Dates in `before` and `after` are read as UTC, and only in one form
+Context: Discord has no option type for a date, so it arrives as text. A server's time zone becomes a setting only in a later slice, and a misread date deletes the wrong messages.
+Chosen: `2026-12-31` or `2026-12-31 18:00`, in UTC; the option and the README say so. Anything else is refused. The preview shows the moment in the reader's own time zone, so a wrong one is noticed before Confirm.
+Rejected: **Also reading "2 days ago" or 31/12/2026** — more forms, and some mean different days to different people. **The computer's own time zone** — nobody in the server can see what it is.
+
 ### 2026-12-27 — S4: With `keep-pinned`, what is pinned is looked up again every five seconds
 Context: Invariant 5 says no pinned message is deleted. The bot sees what is pinned when it reads a page of up to 100 messages. Those over 14 days old go one at a time, so a page can take minutes, and a message on it may be pinned meanwhile.
 Chosen: A page older than five seconds is read again before the next single deletion. A message pinned in the last seconds before its deletion can still be lost.

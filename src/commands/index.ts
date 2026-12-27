@@ -1,13 +1,13 @@
 import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, needed } from '../access/index.ts';
-import type { Clearing, ClearingError, ClearPreview, ClearView } from '../clearing/index.ts';
+import { type Clearing, type ClearingError, type ClearPreview, type ClearView, isWipe, type RoughCount } from '../clearing/index.ts';
 import type { Actor, ChannelId, EntityId, Log } from '../core/index.ts';
 import type { CommandDefinition, DiscordClient, InteractionView } from '../discord/index.ts';
+import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 
-const keepPinned = 'keep-pinned';
 export const definitions: CommandDefinition[] = [
   {
-    name: 'clear', description: 'Delete every message in this channel. Shows what will happen first.', neededPermissions: manageMessages,
-    switches: [{ name: keepPinned, description: 'Pinned messages stay, and so do threads that have one.' }],
+    name: 'clear', description: 'Delete all messages in this channel, or only some. Shows what will happen first.', neededPermissions: manageMessages,
+    options: filterOptions,
   },
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
@@ -24,14 +24,21 @@ const list = (permissions: readonly DiscordPermission[]): string => permissions.
 const counted = (count: number, one: string): string => `${count.toLocaleString('en-US')} ${one}${count === 1 ? '' : 's'}`;
 const messages = (count: number): string => counted(count, 'message');
 
+function countText(count: RoughCount | null): string {
+  if (count === null) return 'I could not count them in time.';
+  if (count.items > 0) return `Right now that is ${count.atLeast ? 'at least ' : ''}${messages(count.items)}.`;
+  return count.atLeast ? 'I found none among the newest messages, and did not look further back yet.' : 'Right now there are none.';
+}
+
 function previewText(preview: ClearPreview): string {
   const pinned = preview.filter.keepPinned;
   const where = preview.channels.map((c) => `<#${c.id}>`).join(', ');
   const threads = preview.channels.filter((c) => c.kind !== 'voice');
   return [
-    `Delete every message in ${where}, ${pinned ? 'except pinned ones' : 'pinned ones included'}?`,
+    `Delete ${describe(preview.filter, where)}?`,
+    [...preview.channels.map((c) => countText(c.count)), ...(threads.length === 0 ? [] : ['Messages in threads are not counted.'])].join(' '),
     'Method: in place. The channel stays, and its messages are deleted. Those older than 14 days go one at a time, which is slow.',
-    ...(threads.length === 0 ? [] : [threads.some((c) => c.threadsKept)
+    ...(threads.length === 0 ? [] : [!isWipe(preview.filter) ? 'Threads and what is in them stay.' : threads.some((c) => c.threadsKept)
       ? 'Threads stay as they are, because you do not have **Manage Threads**.'
       : `Threads are deleted too. One with something ${pinned ? 'pinned or ' : ''}posted after you confirm stays, with only that.`]),
     'Anything posted after you confirm stays. **Deleted messages cannot be brought back.**',
@@ -54,7 +61,8 @@ function clearText(view: ClearView, lacks: Lacks): string {
     } else if (t.failure?.code === 'rejected') lines.push(`Stopped: Discord refused with code ${t.failure.discordCode}.`);
     else if (t.state === 'failed') lines.push('Stopped by a problem inside the bot. Use `/clear` to delete the rest.');
     if (t.state === 'cancelled') lines.push('Cancelled before the end.');
-    if (view.clean) {
+    if (view.clean && !isWipe(view.filter)) lines.push('Everything else was left alone.');
+    else if (view.clean) {
       const left = [
         ...(view.filter.keepPinned ? ['Pinned messages'] : []),
         ...(t.kind !== 'voice' && !t.includeThreads ? ['Threads'] : []),
@@ -80,6 +88,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       case 'notInServer': return 'You are not in this server. Nothing was deleted.';
       case 'cannotCheck': return 'Discord is not answering, so I could not check your permissions. Nothing was deleted. Try again shortly.';
       case 'unsupportedChannel': return 'I can only clear text and announcement channels and the chat of voice channels for now. Nothing was deleted.';
+      case 'invalidFilter': return invalidText(error.field);
       case 'channelBusy': return 'This channel is already being cleared. Use `/clears` to see how far it is, or to stop it.';
       case 'previewExpired': return 'This confirmation was already used or is too old. Use `/clear` again.';
       case 'notFound': return 'Only the person who used `/clear` can confirm it.';
@@ -88,8 +97,10 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
     }
   }
 
-  async function preview(interaction: InteractionView, actor: Actor, pinnedStay: boolean): Promise<void> {
-    const made = await clearing.preview(actor, { targets: [interaction.channelId], method: 'inPlace', filter: { keepPinned: pinnedStay } });
+  async function preview(interaction: InteractionView, actor: Actor, given: Parameters<typeof readFilter>[0]): Promise<void> {
+    const filter = readFilter(given);
+    if (typeof filter === 'string') return show(interaction, filter);
+    const made = await clearing.preview(actor, { targets: [interaction.channelId], method: 'inPlace', filter }, true);
     if (!made.ok) return show(interaction, refusalText(made.error, actor, interaction.channelId));
     await show(interaction, previewText(made.value), [
       { id: `clear:confirm:${made.value.id}`, label: 'Confirm', danger: true },
@@ -170,7 +181,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       if (previewId !== null) await confirm(interaction, actor, previewId);
       else if (clearId !== null) await cancel(interaction, actor, clearId);
       else if (older !== null) await clears(interaction, actor, older);
-      else if (command?.name === 'clear') await preview(interaction, actor, command.options.has(keepPinned));
+      else if (command?.name === 'clear') await preview(interaction, actor, command.options);
       else if (command?.name === 'clears' || choice === 'clears:refresh') await clears(interaction, actor);
       else if (command?.name === 'about') await show(interaction, `Version ${about.version}, free software under the AGPL-3.0 licence.\nSource: <${about.sourceUrl}>`);
       else if (choice === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');

@@ -7,7 +7,7 @@ import type { Settings } from '../app/settings.ts';
 import type { Pace } from '../clearing/index.ts';
 import type { Log } from '../core/index.ts';
 import { dataFolder } from './data-folder.ts';
-import { FakeDiscord } from './discord.ts';
+import { FakeDiscord, type GivenOptions } from './discord.ts';
 
 /** Looks again every few milliseconds until there is something. */
 export async function until<T>(what: string, look: () => T | undefined | false | Promise<T | undefined | false>, limit = 5000): Promise<T> {
@@ -65,21 +65,21 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
 
   const text = (token: string, at = 0) => discord.replies.get(token)?.[at]?.text;
   /** Uses the command and waits for the answer. */
-  const ask = async (user = discord.moderator, command = 'clear', options: Record<string, boolean> = {}) => {
+  const ask = async (user = discord.moderator, command = 'clear', options: GivenOptions = {}) => {
     const token = discord.command(user, command, options);
-    await until('an answer to the command', () => text(token));
+    await until('an answer to the command', () => text(token), 10_000);
     const reply = discord.replies.get(token)?.[0];
     assert.ok(reply);
     return { token, reply, confirm: reply.buttons.find((b) => b.label === 'Confirm')?.id ?? '' };
   };
   const report = (token: string) => until('the report', () => /^Deleted /.test(text(token) ?? '') && text(token), 20_000);
-  const clear = async (user = discord.moderator, options: Record<string, boolean> = {}) => {
+  const clear = async (user = discord.moderator, options: GivenOptions = {}) => {
     const { token, confirm } = await ask(user, 'clear', options);
     return report(discord.press(user, confirm, token));
   };
   /** Confirms a clear and answers its token once it runs. */
-  const confirmed = async () => {
-    const { token, confirm } = await ask();
+  const confirmed = async (options: GivenOptions = {}) => {
+    const { token, confirm } = await ask(discord.moderator, 'clear', options);
     discord.press(discord.moderator, confirm, token);
     return token;
   };

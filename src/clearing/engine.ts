@@ -3,10 +3,10 @@ import type { AccessError, Capability } from '../access/index.ts';
 import { type ChannelId, compareSnowflakes, type EntityId, type MessageId, type Result, timeOf } from '../core/index.ts';
 import type { DiscordError, DiscordRequests, MessageView, ThreadSet } from '../discord/index.ts';
 import { type ClearRow, isNotWritable, type StoredFailure, type TargetRow, type Tx } from '../store/index.ts';
+import { isLast, matches, pageSize, startOf } from './filter.ts';
 import type { ClearingParts, ProgressPlace } from './index.ts';
 import { createReporter, type Reporter, waitAfter } from './progress.ts';
 
-const pageSize = 100;
 const unknownChannel = 10003;
 const unknownMessage = 10008;
 const archivedThread = 50083;
@@ -102,8 +102,9 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
 
   async function deletePage(work: Work, place: ChannelId, page: MessageView[], readAt: number): Promise<Step | typeof readAgain> {
     const { clear, target, requests, reason, halt, refused, saved } = work;
-    // The first line of a thread belongs to the thread, and what is pinned stays when asked: neither counts as a failure.
-    const meant = page.filter((m) => !m.starter && !(clear.filter.keepPinned && m.pinned));
+    const isBelowFloor = (id: MessageId): boolean => target.floorId !== null && compareSnowflakes(id, target.floorId) < 0;
+    // The first line of a thread belongs to the thread; like what the filter leaves out, it does not count as a failure.
+    const meant = page.filter((m) => !m.starter && matches(clear.filter, m) && !isBelowFloor(m.id));
     for (const m of meant) if (!m.deletable) refused.add(m.id);
     const youngest = discord.serverTime() - bulkAge;
     const wanted = meant.filter((m) => !refused.has(m.id)).map((m) => m.id);
@@ -126,22 +127,54 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return deleteSingly(work, place, singly, () => clear.filter.keepPinned && performance.now() - readAt >= pace.pinsTrusted);
   }
 
-  /** Works back from the cutoff, one page at a time, until nothing older is left. `place` is the channel or a thread in it. */
+  /** The channel looks empty. Without Read Message History, Discord shows that instead of an error. */
+  const emptyProblem = async ({ clear, target }: Work): Promise<Step | null> => accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId));
+
+  /**
+   * For "the newest N": walks back to the Nth message that matches and saves it, before anything is deleted. Then the clear
+   * covers the same messages however often it is taken up again. Each call reads one page.
+   */
+  function floorSteps(work: Work): () => Promise<Step | 'done'> {
+    const { clear: { filter, cutoffId }, target, requests, saved } = work;
+    let before = startOf(filter, cutoffId);
+    let left = filter.lastN ?? 0;
+    let lowest: MessageId | null = null;
+    return async () => {
+      const page = await requests.listMessages(target.channelId, before, pageSize);
+      if (!page.ok) return problemOf(page.error);
+      const oldest = page.value.at(-1);
+      const problem = oldest === undefined ? await emptyProblem(work) : null;
+      if (problem) return problem;
+      const found = page.value.filter((m) => matches(filter, m)).slice(0, left);
+      left -= found.length;
+      lowest = found.at(-1)?.id ?? lowest;
+      if (oldest !== undefined && left > 0 && !isLast(filter, oldest.id)) {
+        before = oldest.id;
+        return next;
+      }
+      if (lowest === null) return 'done';
+      target.floorId = lowest;
+      target.phase = 'messages';
+      return (await saved()) ? next : { kind: 'stopped' };
+    };
+  }
+
+  /** Works back from the cutoff, one page at a time, until nothing older is meant. `place` is the channel or a thread in it. */
   async function clearPage(work: Work, place: ChannelId): Promise<Step | 'done'> {
-    const { clear, target, requests, refused, saved } = work;
+    const { clear: { filter, cutoffId }, target, requests, refused, saved } = work;
     const readAt = performance.now();
-    const page = await requests.listMessages(place, target.cursorId ?? clear.cutoffId, pageSize);
+    const page = await requests.listMessages(place, target.cursorId ?? startOf(filter, cutoffId), pageSize);
     if (!page.ok) return problemOf(page.error);
     const oldest = page.value.at(-1);
-    // Without Read Message History, Discord shows an empty channel instead of an error.
-    if (oldest === undefined) return accessProblem(await access.checkBotFresh(clear.guildId, 'clearInPlace', target.channelId)) ?? 'done';
+    if (oldest === undefined) return (await emptyProblem(work)) ?? 'done';
     const result = await deletePage(work, place, page.value, readAt);
     if (result === readAgain) return next;
     if (result.kind !== 'next') return result;
     target.cursorId = oldest.id;
     target.undeletable += refused.size;
     refused.clear();
-    return (await saved()) ? next : { kind: 'stopped' };
+    if (!(await saved())) return { kind: 'stopped' };
+    return isLast(filter, oldest.id) || (target.floorId !== null && compareSnowflakes(oldest.id, target.floorId) <= 0) ? 'done' : next;
   }
 
   /** Deals with the threads that existed at the cutoff, newest first. Each call does one step; the last one moves on to the messages. */
@@ -263,14 +296,15 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     };
   }
 
-  /** Threads first, then the messages of the channel itself. */
+  /** What comes first differs: the floor for "the newest N", the threads for a wipe. The messages of the channel itself come last. */
   async function clearChannel(work: Work): Promise<StoredFailure | 'done' | 'stopped'> {
     const { clear, target, halt, refused, saved } = work;
     const threadStep = threadSteps(work, (thread) => clearPage(work, thread));
+    const steps = { floor: floorSteps(work), threads: threadStep, messages: () => clearPage(work, target.channelId) };
     let failures = 0;
     while (!halt.aborted) {
       const possible = accessProblem(access.checkBot(clear.guildId, 'clearInPlace', target.channelId));
-      const result = possible ?? (target.phase === 'threads' ? await threadStep() : await clearPage(work, target.channelId));
+      const result = possible ?? await steps[target.phase]();
       if (result === 'done') return 'done';
       if (result.kind === 'later') {
         target.countIsMinimum ||= result.mayHaveHappened;
@@ -355,7 +389,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       log('info', 'clear.resumed', { clearId: id, deleted: target.deleted });
     }
     const work: Work = {
-      clear, target, halt, refused: new Set(), requests: discord.requests(clear.guildId, 'interactive', 'clearing'),
+      clear, target, halt, refused: new Set(), requests: discord.requests(clear.guildId, 'background', 'clearing'),
       reason: `Clear ${id}${clear.requestedBy === null ? '' : ` requested by ${clear.requestedBy}`}`,
       async saved() {
         const done = await save((tx) => tx.clears.saveTarget(target), halt);

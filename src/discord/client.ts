@@ -38,16 +38,18 @@ export interface DiscordRequests {
 /** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
 export interface InteractionView {
   id: Snowflake; guildId: GuildId; channelId: ChannelId; userId: UserId;
-  /** `options` are the names of those switched on. */
-  what: { kind: 'command'; name: string; options: ReadonlySet<string> } | { kind: 'choice'; id: string };
+  /** `options` holds only those that were given. A person is given as their ID. */
+  what: { kind: 'command'; name: string; options: ReadonlyMap<string, string | number | boolean> } | { kind: 'choice'; id: string };
   /** Sets the private reply; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
   update(message: OutgoingMessage): Answer<void>;
   /** Sends one more private message and leaves the first as it is. */
   tell(message: OutgoingMessage): Answer<void>;
 }
 
+/** Discord refuses a number below `minimum` and a text that is not one of the `choices`. */
+export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text'; minimum?: number; choices?: { name: string; value: string }[] }
 /** Without `neededPermissions`, Discord shows the command to everyone. */
-export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null; switches?: { name: string; description: string }[] }
+export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[] }
 
 export interface DiscordEvents {
   /** Discord will not let the bot in, and trying again would not help. Comes once; the bot makes no further attempt. */
@@ -78,6 +80,10 @@ export interface DiscordClient {
   requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests;
 }
 
+const optionTypes = {
+  switch: ApplicationCommandOptionType.Boolean, number: ApplicationCommandOptionType.Integer,
+  person: ApplicationCommandOptionType.User, text: ApplicationCommandOptionType.String,
+} as const;
 const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
   MessageType.ThreadStarterMessage,
@@ -183,8 +189,8 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     if (data.guild_id === undefined || data.member === undefined || data.channel === undefined) return null;
     let what: InteractionView['what'];
     if (data.type === InteractionType.ApplicationCommand && data.data.type === ApplicationCommandType.ChatInput) {
-      const on = (data.data.options ?? []).filter((o) => o.type === ApplicationCommandOptionType.Boolean && o.value);
-      what = { kind: 'command', name: data.data.name, options: new Set(on.map((o) => o.name)) };
+      const given = (data.data.options ?? []).flatMap((o) => ('value' in o ? [[o.name, o.value] as const] : []));
+      what = { kind: 'command', name: data.data.name, options: new Map(given) };
     }
     else if (data.type === InteractionType.MessageComponent) what = { kind: 'choice', id: data.data.custom_id };
     else return null;
@@ -249,6 +255,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       const found = await send<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
       return found.ok ? ok(found.value.map((m): MessageView => ({
         id: m.id as MessageId, pinned: m.pinned, deletable: !undeletable.has(m.type), starter: m.type === MessageType.ThreadStarterMessage,
+        authorId: m.author.id as UserId, fromBot: m.author.bot === true || m.webhook_id !== undefined,
       }))) : found;
     },
     async bulkDelete(c, ids, reason, halt) {
@@ -333,7 +340,10 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
         body: commands.map((c) => ({
           type: ApplicationCommandType.ChatInput, name: c.name, description: c.description,
           default_member_permissions: c.neededPermissions?.toString() ?? null,
-          options: (c.switches ?? []).map((o) => ({ type: ApplicationCommandOptionType.Boolean, ...o })),
+          options: (c.options ?? []).map((o) => ({
+            type: optionTypes[o.kind], name: o.name, description: o.description,
+            ...(o.minimum === undefined ? {} : { min_value: o.minimum }), ...(o.choices ? { choices: o.choices } : {}),
+          })),
           contexts: [InteractionContextType.Guild], integration_types: [ApplicationIntegrationType.GuildInstall],
         })),
       }));

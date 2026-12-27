@@ -1,7 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { type ChannelId, type EntityId, type GuildId, type MessageId, type Millis, parseSnowflake, type Snowflake, type UserId } from '../core/index.ts';
 
-export interface StoredFilter { keepPinned: boolean }
+/** Only messages that match all that is given are deleted. `before` and `after` leave out a message sent at exactly that moment. */
+export interface StoredFilter {
+  /** The newest that match the rest. */
+  lastN?: number;
+  authorId?: UserId; authorKind?: 'bots' | 'people'; before?: Millis; after?: Millis; keepPinned: boolean;
+}
 export type StoredFailure = { code: 'forbidden'; capability: 'clearInPlace' | 'deleteThreads' } | { code: 'rejected'; discordCode: number };
 export type ClearStatus = 'queued' | 'running' | 'finished' | 'cancelled';
 export type TargetState = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
@@ -15,7 +20,9 @@ export interface ClearRow {
 }
 export interface TargetRow {
   clearId: EntityId; position: number; channelId: ChannelId; channelName: string; kind: 'text' | 'announcement' | 'forum' | 'voice';
-  state: TargetState; phase: 'threads' | 'messages'; includeThreads: boolean;
+  state: TargetState; phase: 'floor' | 'threads' | 'messages'; includeThreads: boolean;
+  /** For "the newest N": the oldest message that may be deleted. Null while it is not known yet, and for every other clear. */
+  floorId: MessageId | null;
   /** In the phase `threads` without a `threadId`, the last thread that was dealt with. Otherwise the last message. */
   cursorId: Snowflake | null;
   /** The thread that stays and whose messages are being deleted. */
@@ -42,12 +49,20 @@ export interface ClearQueries {
   requestCancel(id: EntityId, at: Millis): void;
 }
 
+const filterParts: Record<keyof StoredFilter, (value: unknown) => boolean> = {
+  lastN: (value) => Number.isSafeInteger(value) && (value as number) >= 1,
+  authorId: (value) => typeof value === 'string' && parseSnowflake(value) !== null,
+  authorKind: (value) => value === 'bots' || value === 'people',
+  before: Number.isSafeInteger, after: Number.isSafeInteger,
+  keepPinned: (value) => typeof value === 'boolean',
+};
+/** Anything unknown is an error, because leaving it out would delete more than was asked for. */
 function readFilter(text: string): StoredFilter {
   const value: unknown = JSON.parse(text);
-  if (typeof value === 'object' && value !== null && Object.keys(value).length === 1 && 'keepPinned' in value && typeof value.keepPinned === 'boolean') {
-    return { keepPinned: value.keepPinned };
-  }
-  throw new Error('clear.filter does not match its schema');
+  const valid = typeof value === 'object' && value !== null && 'keepPinned' in value
+    && Object.entries(value).every(([key, part]) => Object.hasOwn(filterParts, key) && filterParts[key as keyof StoredFilter](part));
+  if (!valid) throw new Error('clear.filter does not match its schema');
+  return value as StoredFilter;
 }
 
 function readFailure(text: string): StoredFailure {
@@ -84,7 +99,7 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
   const selectUnfinished = db.prepare(`SELECT id FROM clear WHERE status IN ('queued','running') ORDER BY id`);
   const selectUnreported = db.prepare('SELECT id FROM clear WHERE finished_at IS NOT NULL AND progress_message_id IS NOT NULL ORDER BY id');
   const selectList = db.prepare('SELECT id FROM clear WHERE guild_id = ? AND (finished_at IS NOT NULL) = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?');
-  const updateTarget = db.prepare(`UPDATE clear_target SET state = ?, phase = ?, cursor_id = ?, thread_id = ?, thread_reopened = ?, deleted = ?, threads_deleted = ?,
+  const updateTarget = db.prepare(`UPDATE clear_target SET state = ?, phase = ?, floor_id = ?, cursor_id = ?, thread_id = ?, thread_reopened = ?, deleted = ?, threads_deleted = ?,
     threads_kept = ?, undeletable = ?, count_is_minimum = ?, failure = ? WHERE clear_id = ? AND position = ?`);
   const updateStatus = db.prepare('UPDATE clear SET status = ?, finished_at = ? WHERE id = ?');
   const updateProgress = db.prepare('UPDATE clear SET progress_channel_id = ?, progress_message_id = ? WHERE id = ?');
@@ -92,7 +107,7 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
   const failureText = (failure: StoredFailure | null): string | null => (failure === null ? null : write(failure, readFailure));
 
   const saveTarget = (t: TargetRow): void => {
-    updateTarget.run(t.state, t.phase, t.cursorId, t.threadId, t.threadReopened ? 1 : 0, t.deleted, t.threadsDeleted, t.threadsKept, t.undeletable,
+    updateTarget.run(t.state, t.phase, t.floorId, t.cursorId, t.threadId, t.threadReopened ? 1 : 0, t.deleted, t.threadsDeleted, t.threadsKept, t.undeletable,
       t.countIsMinimum ? 1 : 0, failureText(t.failure), t.clearId, t.position);
   };
 
@@ -122,6 +137,7 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
         clearId: id, position: t.position as number, channelId: readId(t.channel_id), channelName: t.channel_name as string, kind: t.kind as TargetRow['kind'],
         // Without a phase it was made by a version that left threads alone.
         state: t.state as TargetState, phase: (t.phase ?? 'messages') as TargetRow['phase'], includeThreads: t.include_threads === 1,
+        floorId: t.floor_id === null ? null : readId(t.floor_id),
         cursorId: t.cursor_id === null ? null : readId(t.cursor_id), threadId: t.thread_id === null ? null : readId(t.thread_id),
         threadReopened: t.thread_reopened === 1, deleted: t.deleted as number, threadsDeleted: t.threads_deleted as number, threadsKept: t.threads_kept as number,
         undeletable: t.undeletable as number, countIsMinimum: t.count_is_minimum === 1, failure: t.failure === null ? null : readFailure(t.failure as string),

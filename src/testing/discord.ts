@@ -11,7 +11,9 @@ export interface Seen { method: string; path: string; body: unknown; at: number 
 interface Answer { status: number; body?: unknown; headers?: Record<string, string> }
 interface Event { op: 0; s: number; t: string; d: unknown }
 interface Reply { text: string; buttons: { id: string; label: string }[]; private: boolean }
-interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean }
+interface FakeAuthor { id: Snowflake; bot?: true; webhook?: true }
+interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor }
+export type GivenOptions = Record<string, boolean | number | string>;
 export interface FakeThread {
   id: Snowflake; parentId: Snowflake; private: boolean; locked: boolean; archived: boolean; createdAt: number; archivedAt: number;
   /** Newest last. */
@@ -154,10 +156,11 @@ export class FakeDiscord {
     this.#offset += ms;
   }
 
-  post(count: number, { daysOld = 0, type = 0, content = 'hello', pinned = false, to = this }: {
-    daysOld?: number; type?: number; content?: string; pinned?: boolean; to?: { messages: FakeMessage[] };
+  /** `at` is the exact moment, instead of `daysOld`. */
+  post(count: number, { daysOld = 0, at, type = 0, content = 'hello', pinned = false, by = { id: this.member }, to = this }: {
+    daysOld?: number; at?: number; type?: number; content?: string; pinned?: boolean; by?: FakeAuthor; to?: { messages: FakeMessage[] };
   } = {}): Snowflake[] {
-    const made = Array.from({ length: count }, () => ({ id: this.#id(this.now() - daysOld * day), type, content, pinned }));
+    const made = Array.from({ length: count }, () => ({ id: this.#id(at ?? this.now() - daysOld * day), type, content, pinned, author: by }));
     to.messages = [...to.messages, ...made].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
     const thread = this.threads.find((one) => one === to);
     if (thread) thread.newest = thread.messages.at(-1)?.id ?? null;
@@ -190,8 +193,9 @@ export class FakeDiscord {
     if (last) this.dispatch(last.t, last.d);
   }
 
-  command(user: Snowflake, name = 'clear', options: Record<string, boolean> = {}): string {
-    const given = Object.entries(options).map(([option, value]) => ({ name: option, type: 5, value }));
+  command(user: Snowflake, name = 'clear', options: GivenOptions = {}): string {
+    const typeOf = (name: string, value: GivenOptions[string]): number => (typeof value === 'boolean' ? 5 : typeof value === 'number' ? 4 : name === 'user' ? 6 : 3);
+    const given = Object.entries(options).map(([option, value]) => ({ name: option, type: typeOf(option, value), value }));
     return this.#interact(user, { type: 2, data: { id: '1', name, type: 1, ...(given.length > 0 ? { options: given } : {}) } });
   }
   press(user: Snowflake, button: string, on: string): string {
@@ -311,7 +315,7 @@ export class FakeDiscord {
     if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages, place);
     if (kind === 'channels' && what === 'messages' && (method === 'POST' || method === 'PATCH')) {
       const { content } = body as { content: string };
-      if (method === 'POST') return { status: 200, body: { id: this.post(1, { content })[0] } };
+      if (method === 'POST') return { status: 200, body: { id: this.post(1, { content, by: { id: this.botId, bot: true } })[0] } };
       const found = this.messages.find((m) => m.id === last);
       if (!found) return this.#refuse(404, 10008);
       found.content = content;
@@ -324,7 +328,9 @@ export class FakeDiscord {
       if (hidden) return { status: 200, body: [] };
       const before = BigInt(url.searchParams.get('before') ?? 2n ** 64n);
       const page = place.messages.filter((m) => BigInt(m.id) < before).slice(-Number(url.searchParams.get('limit') ?? 50));
-      return { status: 200, body: page.reverse().map((m) => ({ ...m, channel_id: id, author: { id: this.member, username: 'Secret Name' } })) };
+      return { status: 200, body: page.reverse().map(({ author: { webhook, ...author }, ...m }) => ({
+        ...m, channel_id: id, author: { ...author, username: 'Secret Name' }, ...(webhook ? { webhook_id: author.id } : {}),
+      })) };
     }
     if (kind === 'channels' && method === 'DELETE') {
       const found = place.messages.find((m) => m.id === last);
