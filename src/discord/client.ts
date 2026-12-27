@@ -1,13 +1,13 @@
 import { WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
-  type APIGuildMember, type APIInteraction, type APIMessage, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType,
+  type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType,
   GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
   MessageFlags, MessageType, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
-import { memberView, Picture } from './picture.ts';
+import { channelView, memberView, Picture, rolesView } from './picture.ts';
 import { createRest } from './rest.ts';
-import type { DiscordError, GuildView, MemberView, MessageView, OutgoingMessage } from './views.ts';
+import type { DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage } from './views.ts';
 
 export type Lane = 'interactive' | 'events' | 'background';
 export type Purpose = 'clearing';
@@ -48,6 +48,8 @@ export interface DiscordClient {
   guild(id: GuildId): GuildView | null;
   /** Asks Discord, not memory. */
   fetchMember(guild: GuildId, user: UserId): Answer<MemberView>;
+  /** Asks Discord, not memory. */
+  freshChannel(guild: GuildId, channel: ChannelId): Answer<FreshChannel>;
   registerCommands(commands: CommandDefinition[]): Answer<void>;
   /** The handler is entered before anything else happens, so `serverTime()` read at its start is the moment of the event. */
   on<K extends keyof DiscordEvents>(event: K, handler: (e: DiscordEvents[K]) => Promise<void>): void;
@@ -178,6 +180,17 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     async fetchMember(guild, user) {
       const found = await send<APIGuildMember>('get', Routes.guildMember(guild, user));
       return found.ok ? ok(memberView(user, found.value)) : found;
+    },
+    async freshChannel(guild, id) {
+      const self = picture.guild(guild)?.self.userId;
+      if (self === undefined) return fail({ module: 'discord', code: 'unavailable', mayHaveHappened: false });
+      const [channel, roles, member] = await Promise.all([
+        send<APIChannel>('get', Routes.channel(id)), send<APIRole[]>('get', Routes.guildRoles(guild)), send<APIGuildMember>('get', Routes.guildMember(guild, self)),
+      ]);
+      if (!channel.ok) return channel;
+      if (!roles.ok) return roles;
+      if (!member.ok) return member;
+      return ok({ channel: channelView(channel.value), roles: rolesView(roles.value), self: memberView(self, member.value) });
     },
     async registerCommands(commands) {
       return nothing(await send('put', Routes.applicationCommands(applicationId), {

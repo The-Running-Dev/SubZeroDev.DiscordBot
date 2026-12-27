@@ -1,4 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import type { AccessError } from '../access/index.ts';
 import type { ChannelId, EntityId, MessageId, Millis } from '../core/index.ts';
 import { timeOf } from '../core/index.ts';
 import type { DiscordError, DiscordRequests, MessageView } from '../discord/index.ts';
@@ -6,7 +7,7 @@ import type { ClearRow, StoredFailure, TargetRow } from '../store/index.ts';
 import { type ClearingParts, type ProgressPlace, viewOf } from './index.ts';
 
 const pageSize = 100;
-const unknownChannel = 10003;
+const unknownMessage = 10008;
 /** Discord refuses to delete older messages in bulk after 14 days; the hour covers clocks and waiting. */
 const bulkAge = 14 * 24 * 3_600_000 - 3_600_000;
 const longestWait = 60_000;
@@ -27,19 +28,22 @@ export function createEngine({ discord, access, store, log }: ClearingParts): En
   function channelProblem(error: DiscordError): Step | null {
     if (error.code === 'forbidden') return { kind: 'failed', failure: { code: 'forbidden', capability: 'clearInPlace' } };
     if (error.code === 'unavailable' || error.code === 'badToken') return later(error);
+    // Anything but the message being gone means the channel or the server is.
+    if (error.code === 'notFound' && error.discordCode !== unknownMessage) return { kind: 'failed', failure: { code: 'rejected', discordCode: error.discordCode } };
     return null;
   }
+
+  const accessProblem = (error: AccessError): Step =>
+    error.code === 'botMissing' ? { kind: 'failed', failure: { code: 'forbidden', capability: 'clearInPlace' } } : { kind: 'later', mayHaveHappened: false };
 
   async function deleteSingly(target: TargetRow, ids: MessageId[], refused: Set<MessageId>, requests: DiscordRequests, reason: string, signal: AbortSignal): Promise<Step> {
     for (const id of ids) {
       if (signal.aborted) return { kind: 'stopped' };
       const done = await requests.deleteMessage(target.channelId, id, reason);
+      const problem = done.ok ? null : channelProblem(done.error);
+      if (problem) return problem;
       if (done.ok || done.error.code === 'notFound') target.deleted += 1;
-      else {
-        const problem = channelProblem(done.error);
-        if (problem) return problem;
-        refused.add(id);
-      }
+      else refused.add(id);
     }
     return next;
   }
@@ -75,18 +79,17 @@ export function createEngine({ discord, access, store, log }: ClearingParts): En
 
     async function step(channel: ChannelId): Promise<Step | 'done'> {
       const possible = access.checkBot(clear.guildId, 'clearInPlace', channel);
-      if (!possible.ok) {
-        return possible.error.code === 'botMissing' ? { kind: 'failed', failure: { code: 'forbidden', capability: 'clearInPlace' } } : { kind: 'later', mayHaveHappened: false };
-      }
+      if (!possible.ok) return accessProblem(possible.error);
       const page = await requests.listMessages(channel, target.cursorId ?? clear.cutoffId, pageSize);
       if (!page.ok) {
-        const code = page.error.code === 'rejected' ? page.error.discordCode : unknownChannel;
+        const code = 'discordCode' in page.error ? page.error.discordCode : 0;
         return channelProblem(page.error) ?? { kind: 'failed', failure: { code: 'rejected', discordCode: code } };
       }
       const oldest = page.value.at(-1);
       if (oldest === undefined) {
         // Without Read Message History, Discord shows an empty channel instead of an error.
-        return access.checkBot(clear.guildId, 'clearInPlace', channel).ok ? 'done' : next;
+        const readable = await access.checkBotFresh(clear.guildId, 'clearInPlace', channel);
+        return readable.ok ? 'done' : accessProblem(readable.error);
       }
       const result = await deletePage(target, page.value, refused, requests, reason, signal);
       if (result.kind !== 'next') return result;

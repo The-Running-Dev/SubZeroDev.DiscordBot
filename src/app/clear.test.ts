@@ -211,6 +211,27 @@ test('losing the permission on the way stops at the first refusal and says so', 
   assert.deepEqual(discord.deleteSizes(), [1]);
 });
 
+test('losing Read Message History on the way is not taken for a clean channel, even before Discord announces it', async (t) => {
+  const { discord, clear } = await begin(t);
+  discord.post(150);
+  discord.intercept = (r) => {
+    if (r.path.endsWith('/bulk-delete')) discord.overwrites = [{ id: discord.guildId, type: 0, allow: '0', deny: String(1n << 16n) }];
+    return null;
+  };
+  assert.match(await clear(), /^Deleted 100 messages from <#200>\. Stopped: I no longer have .*Read Message History/);
+  assert.equal(discord.messages.length, 50);
+});
+
+for (const [age, daysOld, sizes] of [['recent', 0, [3]], ['old', 20, [1]]] as const) {
+  test(`when the channel is gone, ${age} messages are not counted as deleted`, async (t) => {
+    const { discord, clear } = await begin(t);
+    discord.post(3, { daysOld });
+    discord.intercept = (r) => (discord.deletes().includes(r) ? { status: 404, body: { code: 10003, message: 'Unknown Channel' } } : null);
+    assert.equal(await clear(), 'Deleted 0 messages from <#200>. Stopped: Discord refused with code 10003.');
+    assert.deepEqual(discord.deleteSizes(), sizes);
+  });
+}
+
 test('server errors are waited out, and skipped messages are not counted twice', async (t) => {
   const { discord, clear } = await begin(t);
   discord.post(2, { daysOld: 20 });

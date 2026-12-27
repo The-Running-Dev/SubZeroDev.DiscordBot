@@ -28,6 +28,8 @@ export class FakeDiscord {
   /** Replies by interaction: the first is the private original, the rest came after it. */
   readonly replies = new Map<string, Reply[]>();
   channelType = 0;
+  /** The channel's own rules. Changing them tells the bot nothing until an event is dispatched. */
+  overwrites: { id: Snowflake; type: 0 | 1; allow: string; deny: string }[] = [];
   /** Looked at before the ordinary answer; null means "answer as usual". */
   intercept: (request: Seen) => Answer | null = () => null;
   #offset = 0;
@@ -134,16 +136,20 @@ export class FakeDiscord {
   #guild(): object {
     return {
       id: this.guildId, name: 'Server', owner_id: '700', member_count: 3,
-      roles: [
-        { id: this.guildId, name: '@everyone', position: 0, permissions: String(bits.view | bits.history), managed: false },
-        { id: this.moderatorRole, name: 'Moderator', position: 1, permissions: String(bits.manage), managed: false },
-      ],
+      roles: this.#roles(),
       channels: [this.channel()], members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
   }
 
-  channel(overwrites: { id: Snowflake; type: 0 | 1; allow: string; deny: string }[] = []): object {
-    return { id: this.channelId, guild_id: this.guildId, name: 'general', type: this.channelType, position: 0, permission_overwrites: overwrites };
+  #roles(): object[] {
+    return [
+      { id: this.guildId, name: '@everyone', position: 0, permissions: String(bits.view | bits.history), managed: false },
+      { id: this.moderatorRole, name: 'Moderator', position: 1, permissions: String(bits.manage), managed: false },
+    ];
+  }
+
+  channel(): object {
+    return { id: this.channelId, guild_id: this.guildId, name: 'general', type: this.channelType, position: 0, permission_overwrites: this.overwrites };
   }
 
   async #read(request: IncomingMessage): Promise<Seen> {
@@ -181,8 +187,12 @@ export class FakeDiscord {
       const roles = this.memberRoles.get(last as Snowflake);
       return roles ? { status: 200, body: { user: { id: last }, roles } } : this.#refuse(404, 10007);
     }
+    if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles() };
+    if (kind === 'channels' && what === undefined) return { status: 200, body: this.channel() };
     if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages);
     if (kind === 'channels' && method === 'GET') {
+      // Discord shows an empty channel, not an error, to whoever may not read its history.
+      if (this.overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n)) return { status: 200, body: [] };
       const before = BigInt(url.searchParams.get('before') ?? 2n ** 64n);
       const page = this.messages.filter((m) => BigInt(m.id) < before).slice(-Number(url.searchParams.get('limit') ?? 50));
       return { status: 200, body: page.reverse().map((m) => ({ ...m, channel_id: this.channelId, author: { id: this.member, username: 'Secret Name' } })) };

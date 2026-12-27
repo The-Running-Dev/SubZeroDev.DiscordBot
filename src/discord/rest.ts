@@ -15,7 +15,7 @@ function networkFailure(problem: unknown): boolean {
   if (problem instanceof HTTPError || problem instanceof SyntaxError) return true;
   if (!(problem instanceof Error)) return false;
   const code = 'code' in problem && typeof problem.code === 'string' ? problem.code : '';
-  return problem.name === 'AbortError' || problem.name === 'TimeoutError' || /^(UND_ERR_|E[A-Z]+$)/.test(code);
+  return problem.name === 'AbortError' || problem.name === 'TimeoutError' || /^(UND_ERR_|EAI_|E[A-Z]+$)/.test(code);
 }
 
 /** Never passes on the library's own error: it holds the address, which for an interaction contains a secret. */
@@ -24,7 +24,7 @@ function describe(problem: unknown, method: Method): DiscordError {
     const code = typeof problem.code === 'number' ? problem.code : 0;
     if (problem.status === 401) return { module: 'discord', code: 'badToken' };
     if (code === missingAccess || code === missingPermissions) return { module: 'discord', code: 'forbidden' };
-    if (problem.status === 404) return { module: 'discord', code: 'notFound' };
+    if (problem.status === 404) return { module: 'discord', code: 'notFound', discordCode: code || problem.status };
     return { module: 'discord', code: 'rejected', discordCode: code || problem.status };
   }
   if (networkFailure(problem)) return { module: 'discord', code: 'unavailable', mayHaveHappened: method !== 'get' };

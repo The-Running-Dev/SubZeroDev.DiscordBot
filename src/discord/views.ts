@@ -11,12 +11,16 @@ export interface GuildView {
   channels: ReadonlyMap<ChannelId, ChannelView>; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView;
 }
 
+/** One channel and what decides the bot's rights there, as Discord has it now. */
+export interface FreshChannel { channel: ChannelView; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView }
+
 export type DiscordError = { module: 'discord' } & (
   /** No usable answer. `mayHaveHappened` is true when the request may still have taken effect. */
   | { code: 'unavailable'; mayHaveHappened: boolean }
   /** The bot lacks a permission. */
   | { code: 'forbidden' }
-  | { code: 'notFound' }
+  /** Something in the address is gone; Discord's own number says what, such as the message or its channel. */
+  | { code: 'notFound'; discordCode: number }
   /** Discord refused for another reason; its own number says which. */
   | { code: 'rejected'; discordCode: number }
   | { code: 'badToken' });

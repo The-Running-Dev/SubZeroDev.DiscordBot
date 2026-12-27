@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S1: `notFound` from Discord says what is gone
+Context: The contract counts `notFound` as success for deletes, and gives it no detail. Discord answers the same way when the whole channel is gone, so a clear reported messages as deleted that it never deleted.
+Chosen: `notFound` carries Discord's number. Only "unknown message" (10008) counts as already deleted. Any other number ends that channel as failed.
+Rejected: **Looking in the bot's own picture for the channel** — the news of its deletion can arrive after the refusal. **A separate error code for a missing channel** — other callers need the same detail for members, roles and bans.
+
 ### 2026-12-27 — S1: Discord's REST and gateway packages instead of all of discord.js
 Context: The contract leaves the Discord library to the first slice.
 Chosen: `@discordjs/rest`, `@discordjs/ws` and `discord-api-types`, at exact versions. They handle Discord's request limits and the live connection. `discord` keeps its own small picture of servers, channels and roles.

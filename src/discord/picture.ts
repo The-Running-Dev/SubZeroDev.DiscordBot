@@ -16,8 +16,9 @@ const overwriteView = (o: APIOverwrite): OverwriteView => ({
   id: o.id as Snowflake, subject: o.type === OverwriteType.Role ? 'role' : 'member', allow: BigInt(o.allow), deny: BigInt(o.deny),
 });
 const roleView = (r: APIRole): RoleView => ({ id: r.id as RoleId, name: r.name, position: r.position, permissions: BigInt(r.permissions), managed: r.managed });
+export const rolesView = (roles: APIRole[]): Map<RoleId, RoleView> => new Map(roles.map((r) => [r.id as RoleId, roleView(r)]));
 
-function channelView(c: APIChannel): ChannelView {
+export function channelView(c: APIChannel): ChannelView {
   return {
     id: c.id as ChannelId, name: c.name ?? '', kind: kinds[c.type] ?? 'other',
     parentId: ('parent_id' in c ? (c.parent_id ?? null) : null) as ChannelId | null,
@@ -46,7 +47,7 @@ export class Picture {
     this.#guilds.set(id, {
       id, ownerId: data.owner_id as UserId, available: true,
       channels: new Map(data.channels.map((c) => [c.id as ChannelId, channelView(c)])),
-      roles: new Map(data.roles.map((r) => [r.id as RoleId, roleView(r)])),
+      roles: rolesView(data.roles),
       self: memberView(this.#self, self ?? { roles: [] }),
     });
   }
@@ -65,7 +66,7 @@ export class Picture {
         const guild = this.#guilds.get(event.d.id as GuildId);
         if (!guild) return;
         guild.ownerId = event.d.owner_id as UserId;
-        guild.roles = new Map(event.d.roles.map((r) => [r.id as RoleId, roleView(r)]));
+        guild.roles = rolesView(event.d.roles);
         return;
       }
       case GatewayDispatchEvents.GuildDelete: {

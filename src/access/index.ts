@@ -15,6 +15,8 @@ export interface Access {
   check(actor: Actor, cap: Capability, channel?: ChannelId): Promise<Result<void, AccessError>>;
   checkBot(guild: GuildId, cap: Capability, channel?: ChannelId): Result<void, AccessError>;
   botLacks(guild: GuildId, cap: Capability, channel?: ChannelId): DiscordPermission[];
+  /** Asks Discord, because what the bot remembers can be a moment behind. */
+  checkBotFresh(guild: GuildId, cap: Capability, channel: ChannelId): Promise<Result<void, AccessError>>;
 }
 
 const administrator = 1n << 3n;
@@ -29,7 +31,7 @@ export const needs: Record<Capability, readonly DiscordPermission[]> = {
 export const manageMessages = bits.manageMessages;
 
 /** Follows the order Discord documents: server roles, then the channel's rules for everyone, for roles, for the member. */
-export function permissionsOf(guild: GuildView, member: MemberView, channel: ChannelView | null, now: number): bigint {
+export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>, member: MemberView, channel: ChannelView | null, now: number): bigint {
   if (member.userId === guild.ownerId) return everything;
   let held = guild.roles.get(guild.id)?.permissions ?? 0n;
   for (const role of member.roleIds) held |= guild.roles.get(role)?.permissions ?? 0n;
@@ -52,13 +54,14 @@ export function permissionsOf(guild: GuildView, member: MemberView, channel: Cha
   return held;
 }
 
-export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember' | 'serverTime'>): Access {
+export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember' | 'freshChannel' | 'serverTime'>): Access {
+  const missing = (cap: Capability, held: bigint): DiscordPermission[] => needs[cap].filter((p) => (held & bits[p]) === 0n);
+
   /** A channel that is not in the picture is treated as one where nothing is allowed. */
   function lacks(guild: GuildView, member: MemberView, cap: Capability, channelId: ChannelId | undefined): DiscordPermission[] {
     const channel = channelId === undefined ? null : guild.channels.get(channelId);
     if (channel === undefined) return [...needs[cap]];
-    const held = permissionsOf(guild, member, channel, discord.serverTime());
-    return needs[cap].filter((p) => (held & bits[p]) === 0n);
+    return missing(cap, permissionsOf(guild, member, channel, discord.serverTime()));
   }
   const access: Access = {
     async check(actor, cap, channelId) {
@@ -78,6 +81,16 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
     botLacks(guildId, cap, channelId) {
       const guild = discord.guild(guildId);
       return guild ? lacks(guild, guild.self, cap, channelId) : [...needs[cap]];
+    },
+    async checkBotFresh(guildId, cap, channelId) {
+      const fresh = await discord.freshChannel(guildId, channelId);
+      const botMissing = fail({ module: 'access', code: 'botMissing', capability: cap, channelId } as const);
+      if (!fresh.ok) return fresh.error.code === 'forbidden' ? botMissing : fail({ module: 'access', code: 'cannotCheck' });
+      const guild = discord.guild(guildId);
+      if (!guild?.available) return fail({ module: 'access', code: 'cannotCheck' });
+      const { channel, roles, self } = fresh.value;
+      const held = permissionsOf({ id: guildId, ownerId: guild.ownerId, roles }, self, channel, discord.serverTime());
+      return missing(cap, held).length === 0 ? ok(undefined) : botMissing;
     },
   };
   return access;

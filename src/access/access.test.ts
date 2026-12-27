@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Millis, Snowflake } from '../core/index.ts';
-import type { ChannelView, GuildView, MemberView, OverwriteView } from '../discord/index.ts';
+import type { ChannelView, DiscordClient, GuildView, MemberView, OverwriteView } from '../discord/index.ts';
 import { createAccess, permissionsOf } from './index.ts';
 
 const id = (text: string): Snowflake => text as Snowflake;
@@ -41,14 +41,29 @@ test('the owner and administrators may do everything, someone timed out may only
 
 test('when Discord cannot be asked, the answer is "cannot check", never "allowed"', async () => {
   const g = guild(channel());
+  const unavailable = { ok: false, error: { module: 'discord', code: 'unavailable', mayHaveHappened: false } } as const;
   const actor = { guildId: server, userId: owner, via: 'command' } as const;
   const access = createAccess({
     guild: () => g, serverTime: () => 1000 as Millis,
-    fetchMember: async () => ({ ok: false, error: { module: 'discord', code: 'unavailable', mayHaveHappened: false } }),
+    fetchMember: async () => unavailable, freshChannel: async () => unavailable,
   });
   assert.deepEqual(await access.check(actor, 'clearInPlace', room), { ok: false, error: { module: 'access', code: 'cannotCheck' } });
-  const outage = createAccess({ guild: () => ({ ...g, available: false }), serverTime: () => 1000 as Millis, fetchMember: async () => ({ ok: true, value: member(owner, []) }) });
+  const outage = createAccess({ guild: () => ({ ...g, available: false }), serverTime: () => 1000 as Millis, fetchMember: async () => ({ ok: true, value: member(owner, []) }), freshChannel: async () => unavailable });
   assert.deepEqual(await outage.check(actor, 'clearInPlace', room), { ok: false, error: { module: 'access', code: 'cannotCheck' } });
+  assert.deepEqual(await access.checkBotFresh(server, 'clearInPlace', room), { ok: false, error: { module: 'access', code: 'cannotCheck' } });
   assert.equal(outage.checkBot(server, 'clearInPlace', room).ok, false);
   assert.deepEqual(access.botLacks(server, 'clearInPlace', id('999')), ['manageMessages', 'viewChannel', 'readMessageHistory']);
+});
+
+test('the fresh check goes by what Discord says now, not by what the bot remembers', async () => {
+  const remembered = guild(channel());
+  const asked = (answer: Awaited<ReturnType<DiscordClient['freshChannel']>>) => createAccess({
+    guild: () => remembered, serverTime: () => 1000 as Millis, fetchMember: async () => ({ ok: true, value: remembered.self }), freshChannel: async () => answer,
+  }).checkBotFresh(server, 'clearInPlace', room);
+  const { roles, self } = remembered;
+  const botMissing = { ok: false, error: { module: 'access', code: 'botMissing', capability: 'clearInPlace', channelId: room } };
+  assert.deepEqual(await asked({ ok: true, value: { channel: channel(), roles, self } }), { ok: true, value: undefined });
+  assert.deepEqual(await asked({ ok: true, value: { channel: channel(rule(server, 'role', 0n, history)), roles, self } }), botMissing);
+  assert.deepEqual(await asked({ ok: true, value: { channel: channel(), roles, self: member(bot, []) } }), botMissing);
+  assert.deepEqual(await asked({ ok: false, error: { module: 'discord', code: 'forbidden' } }), botMissing);
 });
