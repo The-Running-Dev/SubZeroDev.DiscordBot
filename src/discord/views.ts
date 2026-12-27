@@ -1,0 +1,28 @@
+import type { ChannelId, GuildId, MessageId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
+
+export type ClearableKind = 'text' | 'announcement' | 'forum' | 'voice';
+export interface OverwriteView { id: Snowflake; subject: 'role' | 'member'; allow: bigint; deny: bigint }
+export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind | 'category' | 'other'; parentId: ChannelId | null; position: number; overwrites: OverwriteView[] }
+export interface RoleView { id: RoleId; name: string; position: number; permissions: bigint; managed: boolean }
+export interface MemberView { userId: UserId; roleIds: RoleId[]; timedOutUntil: Millis | null }
+export interface MessageView { id: MessageId; deletable: boolean }
+export interface GuildView {
+  id: GuildId; ownerId: UserId; available: boolean;
+  channels: ReadonlyMap<ChannelId, ChannelView>; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView;
+}
+
+/** One channel and what decides the bot's rights there, as Discord has it now. */
+export interface FreshChannel { channel: ChannelView; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView }
+
+export type DiscordError = { module: 'discord' } & (
+  /** No usable answer. `mayHaveHappened` is true when the request may still have taken effect. */
+  | { code: 'unavailable'; mayHaveHappened: boolean }
+  /** The bot lacks a permission. */
+  | { code: 'forbidden' }
+  /** Something in the address is gone; Discord's own number says what, such as the message or its channel. */
+  | { code: 'notFound'; discordCode: number }
+  /** Discord refused for another reason; its own number says which. */
+  | { code: 'rejected'; discordCode: number }
+  | { code: 'badToken' });
+
+export interface OutgoingMessage { text: string; choices?: { id: string; label: string; danger?: boolean }[] }

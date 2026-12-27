@@ -4,6 +4,31 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S1: A stopped live run is accepted for S1.1
+Context: S1.1 asks for a real channel with old and new messages to end up empty, with a reply giving the number deleted. The channel used was very large. 1,500 messages were deleted, none refused, some of them over 14 days old, and the user then had the bot stopped.
+Chosen: The user accepts that run. It answers the question S1.1 was there for: Discord lets the bot delete old messages singly. No clear has yet finished and shown its report on real Discord; only the automated tests cover that.
+Rejected: **A second run in a new, small channel** — offered, and the user chose to merge without it. **Letting the large channel finish** — at an estimated 12 old messages a minute it could take days.
+
+### 2026-12-27 — S1: `notFound` from Discord says what is gone
+Context: The contract counts `notFound` as success for deletes, and gives it no detail. Discord answers the same way when the whole channel is gone, so a clear reported messages as deleted that it never deleted.
+Chosen: `notFound` carries Discord's number. Only "unknown message" (10008) counts as already deleted. Any other number ends that channel as failed.
+Rejected: **Looking in the bot's own picture for the channel** — the news of its deletion can arrive after the refusal. **A separate error code for a missing channel** — other callers need the same detail for members, roles and bans.
+
+### 2026-12-27 — S1: Discord's REST and gateway packages instead of all of discord.js
+Context: The contract leaves the Discord library to the first slice.
+Chosen: `@discordjs/rest`, `@discordjs/ws` and `discord-api-types`, at exact versions. They handle Discord's request limits and the live connection. `discord` keeps its own small picture of servers, channels and roles.
+Rejected: **discord.js** — it keeps and hands out far more than the bot uses, message text and names included, which the design rules out. **No library** — request limits and reconnecting are easy to get wrong.
+
+### 2026-12-27 — S1: A reply either edits the private message or adds one
+Context: The contract leaves `InteractionView` open, and does not say how commands are registered with Discord.
+Chosen: An interaction says who, where and what, and has two replies. `update` edits the private message and says when that stops working. `tell` adds a private message, so a second press of Confirm does not overwrite a running clear. `registerCommands` is on `DiscordClient`. Options and text files come with the slices that need them.
+Rejected: **One reply method** — a late or repeated Confirm would hide the progress or the report. **Registering from `commands`** — only `discord` may talk to Discord.
+
+### 2026-12-27 — S1: `clear.schedule_id` waits for the `schedule` table
+Context: The contract's `clear` table refers to `schedule`, which a later slice adds.
+Chosen: Leave the column out. The schedules slice adds it with `ALTER TABLE clear ADD COLUMN schedule_id TEXT REFERENCES schedule(id) ON DELETE SET NULL`.
+Rejected: **An unused `schedule` table now** — its shape would be fixed before it is built. **The column without its reference** — SQLite cannot add the reference later without rebuilding the table.
+
 ### 2026-12-26 — The first release gains twelve improvements and stays independent of later ones
 Context: The user inspected a wider product proposal and approved "Option A" with amendments. TypeScript, SQLite and the single container stay.
 Chosen: Added to the first release: clearing only bots' or people's messages; a rough count in the preview; removing a timeout early; slow mode; goodbye messages; correcting a member's XP; a page of missing permissions; a public Compose file; health figures; a list of dependencies and licences; an install test on a clean machine; a full run on a test server. Nothing in the first release depends on a later one.
