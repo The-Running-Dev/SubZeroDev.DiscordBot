@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fitMessage, requestFor } from './message.ts';
+import { fitMessage, requestFor, withoutFile } from './message.ts';
 
 const note = '\n… The rest is in the attached file.';
 
@@ -22,6 +22,18 @@ test('a line that fits exactly is kept, and a text without lines is not cut thro
   assert.equal(fitMessage(`${'a'.repeat(room)}\n${'b'.repeat(100)}`).text, 'a'.repeat(room) + note);
   assert.equal(fitMessage('a'.repeat(2001)).text, 'a'.repeat(room) + note);
   assert.equal(fitMessage(`${'a'.repeat(room - 1)}${'😀'.repeat(50)}`).text, 'a'.repeat(room - 1) + note);
+});
+
+test('S7.7: without its file a cut text says that something is missing, and a choice that needs the file is gone with its reason', () => {
+  const text = Array.from({ length: 300 }, (_, i) => `line ${i}`).join('\n');
+  const plain = { id: 'a', label: 'A' };
+  const bare = withoutFile({ ...fitMessage(text), choices: [{ id: 'b', label: 'B', needsFile: 'So no B.' }, plain] });
+  assert.ok(bare.text.length <= 2000 && bare.text.length > 1950);
+  assert.match(bare.text, /line \d+\n… The rest is missing, because I may not attach files here\. So no B\.$/);
+  const shown = bare.text.split('\n').slice(0, -1);
+  assert.deepEqual(shown, text.split('\n').slice(0, shown.length));
+  assert.deepEqual([bare.choices, bare.file], [[plain], undefined]);
+  assert.match(withoutFile(fitMessage(text)).text, /may not attach files here\.$/);
 });
 
 test('an edit without a file removes the earlier one, and a new message says nothing about files', () => {

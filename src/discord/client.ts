@@ -7,7 +7,7 @@ import {
   type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
-import { requestFor } from './message.ts';
+import { requestFor, withoutFile } from './message.ts';
 import { channelView, memberView, Picture, rolesView } from './picture.ts';
 import { createRest } from './rest.ts';
 import type { DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
@@ -114,12 +114,11 @@ function threadView(c: APIThreadChannel): ThreadView {
   };
 }
 
-/** Where the bot may not attach files, the text alone is better than nothing. */
+/** Where the bot may not attach files, a text that says so is better than nothing. */
 async function withoutFileIfRefused(message: OutgoingMessage, show: (message: OutgoingMessage) => Promise<Result<void, DiscordError>>): Promise<Result<void, DiscordError>> {
   const shown = await show(message);
   if (shown.ok || !message.file || (shown.error.code !== 'forbidden' && shown.error.code !== 'rejected')) return shown;
-  const { file: _, ...rest } = message;
-  return show(rest);
+  return show(withoutFile(message));
 }
 
 const repeatWindow = 10 * 60_000;

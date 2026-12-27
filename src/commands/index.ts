@@ -242,7 +242,8 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
       return;
     }
     await show(interaction, channels.length === 1 && excluded.length === 0 ? previewText(made.value) : fit(severalPreviewText(made.value, why), names), [
-      { id: `clear:confirm:${id}:${channels.length}`, label: 'Confirm', danger: true },
+      // Nobody confirms channels that they were not shown.
+      { id: `clear:confirm:${id}:${channels.length}`, label: 'Confirm', danger: true, needsFile: 'So this cannot be confirmed. Name fewer channels, or let me attach files.' },
       { id: 'clear:cancel', label: 'Cancel' },
     ]);
   }
@@ -311,7 +312,7 @@ export function registerCommands({ discord, access, clearing, log, about }: Comm
     await clears(interaction, actor);
   }
 
-  async function show(interaction: InteractionView, message: string | OutgoingMessage, choices?: { id: string; label: string; danger?: boolean }[]): Promise<void> {
+  async function show(interaction: InteractionView, message: string | OutgoingMessage, choices?: OutgoingMessage['choices']): Promise<void> {
     const shown = await interaction.update({ ...(typeof message === 'string' ? { text: message } : message), ...(choices ? { choices } : {}) });
     if (!shown.ok) log('warn', 'reply.notShown', { reason: shown.error.code });
   }

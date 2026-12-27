@@ -93,15 +93,22 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
   /** While the database cannot be written, waits and tries again. Answers null when `signal` aborts first. */
   async function save<T>(work: (tx: Tx) => T, signal: AbortSignal): Promise<{ value: T } | null> {
     for (;;) {
-      try {
-        return { value: store.transaction(work) };
-      } catch (problem) {
-        if (!isNotWritable(problem)) throw problem;
-      }
-      log('warn', 'clear.cannotSave');
+      const saved = saveNow(work);
+      if (saved) return saved;
       await wait(pace.saving, undefined, { signal }).catch(() => undefined);
       if (signal.aborted) return null;
     }
+  }
+
+  /** One attempt, for what must not be saved later than it was decided. Answers null when nothing can be saved now. */
+  function saveNow<T>(work: (tx: Tx) => T): { value: T } | null {
+    try {
+      return { value: store.transaction(work) };
+    } catch (problem) {
+      if (!isNotWritable(problem)) throw problem;
+    }
+    log('warn', 'clear.cannotSave');
+    return null;
   }
 
   const later = (error: DiscordError): Step => ({ kind: 'later', mayHaveHappened: error.code === 'unavailable' && error.mayHaveHappened });
@@ -470,6 +477,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
 
   /** What keeps a channel whose turn has come from being started, or null. While Discord cannot be asked, waits and asks again. */
   async function problemBefore({ clear, target, halt }: Work, late: AbortSignal): Promise<Ending | 'stopped' | null> {
+    if (halt.aborted) return 'stopped';
     // A clear by schedule has nobody whose rights could change, and no hour.
     if (clear.requestedBy === null || clear.source === 'schedule') return null;
     const actor: Actor = { guildId: clear.guildId, userId: clear.requestedBy, via: clear.source };
@@ -495,6 +503,28 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     }
   }
 
+  /**
+   * Marks a channel whose turn has come as started, or answers what keeps it from that. While nothing can be saved, waits and
+   * checks everything again: the hour or the requester's rights can end meanwhile.
+   */
+  async function begin(work: Work, late: AbortSignal): Promise<Ending | 'stopped' | null> {
+    const { clear, target, halt } = work;
+    for (;;) {
+      const problem = await problemBefore(work, late);
+      if (problem) return problem;
+      const saved = saveNow((tx) => {
+        tx.clears.saveTarget({ ...target, state: 'running' });
+        tx.clears.setStatus(clear.id, 'running', null);
+      });
+      if (saved) {
+        clear.status = 'running';
+        target.state = 'running';
+        return null;
+      }
+      await wait(pace.saving, undefined, { signal: AbortSignal.any([halt, late]) }).catch(() => undefined);
+    }
+  }
+
   /** Takes one channel from waiting for its turn to its end. Answers false when the next start has to take it up again. */
   async function clearTarget(work: Work, targets: TargetRow[], late: AbortSignal, signal: AbortSignal): Promise<boolean> {
     const { clear, target, halt } = work;
@@ -506,14 +536,8 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     }
     const hasPlace = await places.take(clear.guildId, resumed, resumed ? halt : AbortSignal.any([halt, late]));
     try {
-      let ending = halt.aborted ? 'stopped' as const : resumed ? null : await problemBefore(work, late);
+      let ending = halt.aborted ? 'stopped' as const : resumed ? null : await begin(work, late);
       if (ending === null) {
-        clear.status = 'running';
-        target.state = 'running';
-        await save((tx) => {
-          tx.clears.saveTarget(target);
-          tx.clears.setStatus(clear.id, clear.status, null);
-        }, halt);
         const result = await clearChannel(work);
         ending = result === 'stopped' ? result : result === 'done' ? { state: 'done', failure: null } : { state: 'failed', failure: result };
       }

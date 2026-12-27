@@ -5,15 +5,29 @@ import type { OutgoingMessage } from './views.ts';
 const longestText = 2000;
 const buttonsInRow = 5;
 
-/** What does not fit in one message is cut after a whole line, and attached as a file. `inFile` is the same text as a file should show it. */
-export function fitMessage(text: string, inFile = text): OutgoingMessage {
-  if (text.length <= longestText) return { text };
-  const note = '\n… The rest is in the attached file.';
+const fileNote = '\n… The rest is in the attached file.';
+const refusedNote = '\n… The rest is missing, because I may not attach files here.';
+
+/** Cuts after a whole line, so that the note still fits. */
+function cut(text: string, note: string): string {
+  if (text.length + note.length <= longestText) return text + note;
   const room = text.slice(0, longestText - note.length + 1);
   const lineEnd = room.lastIndexOf('\n');
   // Without a line to end at, half of a surrogate pair must not be left behind.
-  const start = lineEnd > 0 ? room.slice(0, lineEnd) : room.slice(0, -1).replace(/[\uD800-\uDBFF]$/, '');
-  return { text: start + note, file: { name: 'details.txt', text: inFile } };
+  return (lineEnd > 0 ? room.slice(0, lineEnd) : room.slice(0, -1).replace(/[\uD800-\uDBFF]$/, '')) + note;
+}
+
+/** What does not fit in one message is cut after a whole line, and attached as a file. `inFile` is the same text as a file should show it. */
+export function fitMessage(text: string, inFile = text): OutgoingMessage {
+  if (text.length <= longestText) return { text };
+  return { text: cut(text, fileNote), file: { name: 'details.txt', text: inFile } };
+}
+
+/** The same message for a place where Discord refuses the file. It says that something is missing. */
+export function withoutFile({ text, choices = [] }: OutgoingMessage): OutgoingMessage {
+  const reasons = choices.flatMap((c) => (c.needsFile === undefined ? [] : [` ${c.needsFile}`]));
+  const start = text.endsWith(fileNote) ? text.slice(0, -fileNote.length) : text;
+  return { text: cut(start, refusedNote + reasons.join('')), choices: choices.filter((c) => c.needsFile === undefined) };
 }
 
 /** `edits` tells that an earlier message is replaced, whose file would stay otherwise. */

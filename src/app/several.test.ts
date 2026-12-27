@@ -272,6 +272,31 @@ test('S7.5: someone who lost their role loses every waiting channel, and while D
   assert.deepEqual(left(channels), [0, 0, 0, 2, 2]);
 });
 
+for (const [what, starting, says] of [['the right to clear', 60_000, /may no longer clear it/], ['the hour', 700, /hour/]] as const) {
+  test(`S7.4, S7.5: a channel whose start cannot be saved is not cleared once ${what} is gone`, async (t) => {
+    const { discord, folder, ask, report } = await several(t, { starting });
+    const { parent, channels } = category(discord, 1, 3);
+    const db = new DatabaseSync(join(folder.path, 'bot.sqlite'));
+    let held = 0;
+    discord.intercept = (r) => {
+      // The question that comes with the channel's turn, which is the first one after the clear was saved.
+      if (held === 0 && r.path.endsWith(`/members/${discord.moderator}`) && rows(folder, 'SELECT 1 FROM clear').length > 0) {
+        db.exec('BEGIN IMMEDIATE');
+        held = Date.now();
+      }
+      return null;
+    };
+    const { token } = await ask(discord.moderator, 'clear', { channel: parent.id, 'skip-confirmation': true });
+    await until('the hour to pass while nothing can be saved', () => held > 0 && Date.now() - held > 1000);
+    assert.deepEqual(left(channels), [3]);
+    if (starting > 1000) discord.memberRoles.set(discord.moderator, []);
+    db.exec('ROLLBACK');
+    db.close();
+    assert.match(await report(token), says);
+    assert.deepEqual(left(channels), [3]);
+  });
+}
+
 test('S7.5: channels that cannot be cleared any more at Confirm are dropped, and without any left nothing starts', async (t) => {
   const { discord, folder, ask, report, text } = await several(t);
   const { parent, channels } = category(discord, 3, 2);
@@ -349,14 +374,17 @@ test('S7.7: a preview and a report that are too long show the totals and the fir
   assert.deepEqual(lines(discord.replies.get(pressed)?.[0]?.file?.text), all.map((c) => `- Deleted 1 message from #${c.name}. The channel is clean.`));
 });
 
-test('S7.7: where Discord refuses the file, the shortened text is shown without it', async (t) => {
+test('S7.7: where Discord refuses the file, the shortened text says so, and channels that were not shown cannot be confirmed', async (t) => {
   const { discord, ask } = await several(t);
   const { parent } = category(discord, 50);
   discord.intercept = (r) => (r.file ? { status: 403, body: { code: 50013, message: 'refused' } } : null);
   const { reply, confirm } = await ask(discord.moderator, 'clear', { channel: parent.id, before: '2099-01-01', from: 'people' });
   assert.match(reply.text, /^Delete /);
+  assert.ok(reply.text.length <= 2000 && lines(reply.text).length < 50);
+  assert.match(reply.text, /\n… The rest is missing, because I may not attach files here\. So this cannot be confirmed\. Name fewer channels, or let me attach files\.$/);
   assert.equal(reply.file, null);
-  assert.notEqual(confirm, '');
+  assert.equal(confirm, '');
+  assert.deepEqual(reply.buttons.map((b) => b.label), ['Cancel']);
 });
 
 test('a clear of several channels can be cancelled as a whole: those in work stop, and the waiting ones stay untouched', async (t) => {
