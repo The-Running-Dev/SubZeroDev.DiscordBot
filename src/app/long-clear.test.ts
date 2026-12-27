@@ -250,7 +250,7 @@ test('a bot stopped while its connection is being replaced does not connect agai
 });
 
 for (const [kind, daysOld] of [['single', 20], ['bulk', 0]] as const) {
-  test(`S2.2: a ${kind} delete that Discord fails is not repeated after Cancel`, async (t) => {
+  test(`S2.2: a ${kind} delete that Discord fails is sent at most once more after Cancel`, async (t) => {
     const { discord, logged, ask, confirmed, text } = await begin(t, quick);
     discord.post(5, { daysOld });
     discord.intercept = (r) => (r.method === 'DELETE' || isBulk(r) ? { status: 502 } : null);
@@ -318,4 +318,52 @@ test('S2.4: after "forbidden" the progress message in the channel is not touched
   refusedAt = 0;
   await wait(200);
   assert.deepEqual(later(), []);
+});
+
+test('S2.4: progress on its way to the private reply does not move to the channel after "forbidden"', async (t) => {
+  const { discord, confirmed, logged } = await begin(t, quick);
+  discord.post(30, { daysOld: 20 });
+  const held = Promise.withResolvers<void>();
+  let deleting = false;
+  let editing = false;
+  discord.intercept = async (r) => {
+    if (r.method === 'DELETE') {
+      if (editing) return { status: 403, body: { code: 50001, message: 'missing access' } };
+      deleting = true;
+    }
+    const expired = deleting ? replyExpired(r) : null;
+    if (expired && !editing) {
+      editing = true;
+      await held.promise;
+    }
+    return expired;
+  };
+  await confirmed();
+  await until('the end', () => logged.some((line) => line.includes('clear.ended')));
+  held.resolve();
+  await until('the report', () => logged.some((line) => line.includes('clear.reportNotPrivate')));
+  await wait(200);
+  assert.deepEqual(discord.requests.filter(isPosted), []);
+});
+
+test('S2.3: the bot stops without waiting for a progress edit that Discord holds up', async (t) => {
+  const { discord, confirmed, stop } = await begin(t, quick);
+  discord.post(60, { daysOld: 20 });
+  const held = Promise.withResolvers<void>();
+  let editing = false;
+  discord.intercept = async (r) => {
+    if (r.method === 'PATCH' && r.path.startsWith('/channels/')) {
+      editing = true;
+      await held.promise;
+    }
+    if (r.method === 'DELETE') await wait(5);
+    return replyExpired(r);
+  };
+  await confirmed();
+  await until('the edit', () => editing);
+  const stopping = stop();
+  const stopped = await Promise.race([stopping.then(() => true), wait(2000, false)]);
+  held.resolve();
+  await stopping;
+  assert.ok(stopped, 'the bot was still stopping after 2 s');
 });

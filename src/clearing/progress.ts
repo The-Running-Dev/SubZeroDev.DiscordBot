@@ -13,7 +13,7 @@ export interface Reporter {
   update(): void;
   /** Shows the end, or removes the progress message after a clean one. */
   finish(): Promise<void>;
-  /** Resolves once nothing is being sent, so that a message just posted is remembered for the next start. */
+  /** Resolves once a message being posted is remembered for the next start. Other progress is not waited for. */
   settled(): Promise<void>;
 }
 
@@ -35,6 +35,7 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
   let privately = place;
   let publicly = clear.progressChannelId !== null;
   let sending: Promise<void> | null = null;
+  let posting: Promise<void> | null = null;
   let nextAt = Date.now() + pace.privateProgress;
 
   async function saveMessage(id: ClearRow['progressMessageId']): Promise<void> {
@@ -46,13 +47,17 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
   /** Answers null when the message was shown or can never be, and the error when trying again could help. */
   async function showPublicly(ended: boolean): Promise<DiscordError | null> {
     const channel = clear.progressChannelId;
-    if (!publicly || channel === null) return null;
+    // After a "forbidden" no request goes to this channel any more, so its progress message stays as it is.
+    if (!publicly || channel === null || target.failure?.code === 'forbidden') return null;
     const message = { text: publicText(target, ended) };
     let done: Result<unknown, DiscordError>;
     if (clear.progressMessageId === null) {
-      const posted = await requests.post(channel, message);
-      if (posted.ok) await saveMessage(posted.value);
-      done = posted;
+      const posted = requests.post(channel, message).then(async (answer) => {
+        if (answer.ok) await saveMessage(answer.value);
+        return answer;
+      });
+      posting = posted.then(() => undefined, () => undefined);
+      done = await posted;
       // It may be there already, so posting again could leave two.
       if (!done.ok && done.error.code === 'unavailable' && done.error.mayHaveHappened) publicly = false;
     } else {
@@ -74,7 +79,7 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
     update() {
       if (sending || Date.now() < nextAt) return;
       sending = (async () => {
-        if (!(await showPrivately())) await showPublicly(false);
+        if (!(await showPrivately()) && !signal.aborted) await showPublicly(false);
       })()
         .catch((problem: unknown) => log('error', 'clear.progressBroke', { clearId: clear.id, problem: problem instanceof Error ? (problem.stack ?? problem.message) : typeof problem }))
         .finally(() => {
@@ -88,9 +93,7 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
       const clean = viewOf(clear, [target]).clean === true;
       for (let failures = 1; !signal.aborted; failures += 1) {
         let problem: DiscordError | null = null;
-        if (target.failure?.code === 'forbidden') {
-          // No request goes to this channel any more, so its progress message stays as it is.
-        } else if (!clean) {
+        if (!clean) {
           if (!shown || clear.progressMessageId !== null) problem = await showPublicly(true);
         } else if (clear.progressChannelId !== null && clear.progressMessageId !== null) {
           const removed = await requests.deleteMessage(clear.progressChannelId, clear.progressMessageId, `Clear ${clear.id} is done`);
@@ -107,7 +110,7 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
       if (!shown) log('info', 'clear.reportNotPrivate', { clearId: clear.id });
     },
     async settled() {
-      await sending;
+      await posting;
     },
   };
 }
