@@ -7,7 +7,13 @@ export interface StoredFilter {
   lastN?: number;
   authorId?: UserId; authorKind?: 'bots' | 'people'; before?: Millis; after?: Millis; keepPinned: boolean;
 }
-export type StoredFailure = { code: 'forbidden'; capability: 'clearInPlace' | 'deleteThreads' } | { code: 'rejected'; discordCode: number };
+export type StoredFailure =
+  | { code: 'forbidden'; capability: 'clearInPlace' | 'deleteThreads' }
+  | { code: 'rejected'; discordCode: number }
+  /** Not started within the hour after confirming. */
+  | { code: 'expired' }
+  /** When its turn came, the person who asked was no longer allowed to clear this channel. */
+  | { code: 'requesterNotAllowed' };
 export type ClearStatus = 'queued' | 'running' | 'finished' | 'cancelled';
 export type TargetState = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
 
@@ -72,6 +78,7 @@ function readFailure(text: string): StoredFailure {
       return { code: 'forbidden', capability: value.capability };
     }
     if (value.code === 'rejected' && 'discordCode' in value && Number.isSafeInteger(value.discordCode)) return { code: 'rejected', discordCode: value.discordCode as number };
+    if (value.code === 'expired' || value.code === 'requesterNotAllowed') return { code: value.code };
   }
   throw new Error('clear_target.failure does not match its schema');
 }

@@ -108,7 +108,7 @@ Acceptance:
 Out of scope: editing forum tags or settings
 
 ## S7 — Several channels at once, and skipping the confirmation
-Status: todo
+Status: done
 Delivers: One command clears a list of channels or a category, and people in a hurry can skip the confirmation.
 Touches: discord, clearing, commands
 Depends on: S6

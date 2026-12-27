@@ -255,12 +255,14 @@ test('the options are registered as Discord expects them', async (t) => {
   assert.ok(given.every(({ description }) => String(description).length <= 100));
   const options = given.map(({ description: _, ...rest }) => rest);
   assert.deepEqual(options, [
-    { type: 7, name: 'channel', channel_types: [0, 5, 2, 15] },
+    { type: 7, name: 'channel', channel_types: [0, 5, 2, 15, 4] },
+    { type: 3, name: 'channels' },
     { type: 4, name: 'last', min_value: 1 },
     { type: 6, name: 'user' },
     { type: 3, name: 'from', choices: [{ name: 'bots, apps and webhooks', value: 'bots' }, { name: 'people', value: 'people' }] },
     { type: 3, name: 'before' },
     { type: 3, name: 'after' },
     { type: 5, name: 'keep-pinned' },
+    { type: 5, name: 'skip-confirmation' },
   ]);
 });

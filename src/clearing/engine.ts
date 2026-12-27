@@ -1,10 +1,10 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { AccessError, Capability } from '../access/index.ts';
-import { type ChannelId, compareSnowflakes, type EntityId, type MessageId, type Result, timeOf } from '../core/index.ts';
+import { type Actor, type ChannelId, compareSnowflakes, type EntityId, type GuildId, type MessageId, type Result, timeOf } from '../core/index.ts';
 import type { DiscordError, DiscordRequests, MessageView, ThreadSet, ThreadView } from '../discord/index.ts';
 import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
 import { isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
-import type { ClearingParts, ProgressPlace } from './index.ts';
+import { type ClearingParts, isLeft, type ProgressPlace } from './index.ts';
 import { createReporter, type Reporter, waitAfter } from './progress.ts';
 
 const unknownChannel = 10003;
@@ -33,6 +33,7 @@ interface Work {
 }
 /** Where messages are being cleared, and which. */
 interface Room { place: ChannelId; filter: StoredFilter; floorId: MessageId | null }
+interface Ending { state: 'done' | 'failed' | 'cancelled'; failure: StoredFailure | null }
 interface Job { place: ProgressPlace | undefined; cancel: AbortController; ended: PromiseWithResolvers<void> }
 
 export interface Engine {
@@ -42,10 +43,51 @@ export interface Engine {
   run(signal: AbortSignal): Promise<void>;
 }
 
+/** Channels of one server that are being cleared at the same time. */
+const mostWorking = 3;
+
+/** Hands out each server's places in the order they were asked for, except that `first` goes before all others. */
+function createPlaces(most: number) {
+  const servers = new Map<GuildId, { taken: number; waiting: (() => void)[] }>();
+  return {
+    /** Answers false, without a place, when `signal` aborts first. */
+    async take(guild: GuildId, first: boolean, signal: AbortSignal): Promise<boolean> {
+      const server = servers.get(guild) ?? { taken: 0, waiting: [] };
+      servers.set(guild, server);
+      if (signal.aborted) return false;
+      if (server.taken < most) {
+        server.taken += 1;
+        return true;
+      }
+      return new Promise((resolve) => {
+        const giveUp = (): void => {
+          server.waiting.splice(server.waiting.indexOf(turn), 1);
+          resolve(false);
+        };
+        const turn = (): void => {
+          signal.removeEventListener('abort', giveUp);
+          resolve(true);
+        };
+        if (first) server.waiting.unshift(turn);
+        else server.waiting.push(turn);
+        signal.addEventListener('abort', giveUp, { once: true });
+      });
+    },
+    leave(guild: GuildId): void {
+      const server = servers.get(guild);
+      if (!server) return;
+      const turn = server.waiting.shift();
+      if (turn) turn();
+      else server.taken -= 1;
+    },
+  };
+}
+
 const describe = (problem: unknown): string => (problem instanceof Error ? (problem.stack ?? problem.message) : typeof problem);
 
 export function createEngine({ discord, access, store, log, pace }: ClearingParts): Engine {
   const jobs = new Map<EntityId, Job>();
+  const places = createPlaces(mostWorking);
   let launch: ((id: EntityId, job: Job) => void) | null = null;
 
   /** While the database cannot be written, waits and tries again. Answers null when `signal` aborts first. */
@@ -381,15 +423,19 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return 'stopped';
   }
 
-  /** Answers false when the program stops before the end could be saved; the next start then takes the clear up again. */
-  async function end(clear: ClearRow, target: TargetRow, state: TargetRow['state'], failure: StoredFailure | null, signal: AbortSignal): Promise<boolean> {
+  /** Answers false when the program stops before the end could be saved; the next start then takes the channel up again. */
+  async function end({ clear, target }: Work, targets: TargetRow[], { state, failure }: Ending, signal: AbortSignal): Promise<boolean> {
     target.state = state;
     target.failure = failure;
-    clear.status = state === 'cancelled' ? 'cancelled' : 'finished';
-    clear.finishedAt = discord.serverTime();
+    const isLast = !targets.some(isLeft);
+    if (isLast) {
+      clear.status = targets.some((t) => t.state === 'cancelled' && t.failure === null) ? 'cancelled' : 'finished';
+      clear.finishedAt = discord.serverTime();
+    }
     const saved = await save((tx) => {
-      tx.clears.saveTarget(target);
-      tx.clears.setStatus(clear.id, clear.status, clear.finishedAt);
+      // The end of another channel may still be waiting to be saved, and an ended clear must not have a channel that is left.
+      for (const each of isLast ? targets : [target]) tx.clears.saveTarget(each);
+      if (isLast) tx.clears.setStatus(clear.id, clear.status, clear.finishedAt);
     }, signal);
     if (!saved) return false;
     log('info', 'clear.ended', {
@@ -422,61 +468,103 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
     return true;
   }
 
-  async function load(id: EntityId, signal: AbortSignal): Promise<{ clear: ClearRow; target: TargetRow } | null> {
-    const found = await save((tx) => tx.clears.get(id), signal);
-    if (!found) return null;
-    const target = found.value?.targets[0];
-    if (!found.value || !target) throw new Error('a queued clear is not in the database');
-    return { clear: found.value.clear, target };
+  /** What keeps a channel whose turn has come from being started, or null. While Discord cannot be asked, waits and asks again. */
+  async function problemBefore({ clear, target, halt }: Work, late: AbortSignal): Promise<Ending | 'stopped' | null> {
+    // A clear by schedule has nobody whose rights could change, and no hour.
+    if (clear.requestedBy === null || clear.source === 'schedule') return null;
+    const actor: Actor = { guildId: clear.guildId, userId: clear.requestedBy, via: clear.source };
+    const over = (): Ending | 'stopped' | null => {
+      if (halt.aborted) return 'stopped';
+      return late.aborted || discord.serverTime() - clear.createdAt >= pace.starting ? { state: 'cancelled', failure: { code: 'expired' } } : null;
+    };
+    for (let failures = 1; ; failures += 1) {
+      const before = over();
+      if (before) return before;
+      const caps: ClearCapability[] = target.includeThreads ? ['clearInPlace', 'deleteThreads'] : ['clearInPlace'];
+      const checked = await Promise.all(caps.map((cap) => access.check(actor, cap, target.channelId)));
+      const after = over();
+      if (after) return after;
+      const refused = checked.flatMap((c) => (c.ok ? [] : [c.error.code]));
+      if (refused.length === 0) return null;
+      if (!refused.includes('cannotCheck')) {
+        // In a channel that is gone nobody has any rights.
+        const isGone = discord.guild(clear.guildId)?.channels.has(target.channelId) === false;
+        return isGone ? { state: 'failed', failure: { code: 'rejected', discordCode: unknownChannel } } : { state: 'cancelled', failure: { code: 'requesterNotAllowed' } };
+      }
+      await waitAfter(failures, pace, AbortSignal.any([halt, late]));
+    }
   }
 
-  const reporterFor = (clear: ClearRow, target: TargetRow, place: ProgressPlace | undefined, signal: AbortSignal): Reporter => createReporter({
-    clear, target, place, pace, log, signal, requests: discord.requests(clear.guildId, 'interactive', 'clearing'),
+  /** Takes one channel from waiting for its turn to its end. Answers false when the next start has to take it up again. */
+  async function clearTarget(work: Work, targets: TargetRow[], late: AbortSignal, signal: AbortSignal): Promise<boolean> {
+    const { clear, target, halt } = work;
+    // Taken up again after a stop, which may have fallen between a deletion and its count.
+    const resumed = target.state === 'running';
+    if (resumed) {
+      target.countIsMinimum = true;
+      log('info', 'clear.resumed', { clearId: clear.id, channelId: target.channelId, deleted: target.deleted });
+    }
+    const hasPlace = await places.take(clear.guildId, resumed, resumed ? halt : AbortSignal.any([halt, late]));
+    try {
+      let ending = halt.aborted ? 'stopped' as const : resumed ? null : await problemBefore(work, late);
+      if (ending === null) {
+        clear.status = 'running';
+        target.state = 'running';
+        await save((tx) => {
+          tx.clears.saveTarget(target);
+          tx.clears.setStatus(clear.id, clear.status, null);
+        }, halt);
+        const result = await clearChannel(work);
+        ending = result === 'stopped' ? result : result === 'done' ? { state: 'done', failure: null } : { state: 'failed', failure: result };
+      }
+      const closed = await closeThread(work, ending !== 'stopped' && ending.failure?.code === 'forbidden', signal);
+      if (!closed || (ending === 'stopped' && signal.aborted)) return false;
+      return await end(work, targets, ending === 'stopped' ? { state: 'cancelled', failure: null } : ending, signal);
+    } catch (problem) {
+      log('error', 'clear.broke', { clearId: clear.id, channelId: target.channelId, problem: describe(problem) });
+      target.countIsMinimum = true;
+      return (await closeThread(work, false, signal)) && (await end(work, targets, { state: 'failed', failure: null }, signal));
+    } finally {
+      if (hasPlace) places.leave(clear.guildId);
+    }
+  }
+
+  async function load(id: EntityId, signal: AbortSignal): Promise<{ clear: ClearRow; targets: TargetRow[] } | null> {
+    const found = await save((tx) => tx.clears.get(id), signal);
+    if (!found) return null;
+    if (!found.value || found.value.targets.length === 0) throw new Error('a queued clear is not in the database');
+    return found.value;
+  }
+
+  const reporterFor = (clear: ClearRow, targets: TargetRow[], place: ProgressPlace | undefined, signal: AbortSignal): Reporter => createReporter({
+    clear, targets, place, pace, log, signal, requests: discord.requests(clear.guildId, 'interactive', 'clearing'),
     save: async (change) => (await save(change, signal)) !== null,
   });
 
   async function perform(id: EntityId, job: Job, signal: AbortSignal): Promise<void> {
     const loaded = await load(id, signal);
     if (!loaded) return;
-    const { clear, target } = loaded;
-    const reporter = reporterFor(clear, target, job.place, signal);
+    const { clear, targets } = loaded;
+    const reporter = reporterFor(clear, targets, job.place, signal);
     if (clear.cancelRequestedAt !== null) job.cancel.abort();
     const halt = AbortSignal.any([signal, job.cancel.signal]);
-    // Taken up again after a stop, which may have fallen between a deletion and its count.
-    if (target.state === 'running') {
-      target.countIsMinimum = true;
-      log('info', 'clear.resumed', { clearId: id, deleted: target.deleted });
-    }
-    const work: Work = {
-      clear, target, halt, refused: new Set(), requests: discord.requests(clear.guildId, 'background', 'clearing'),
-      reason: `Clear ${id}${clear.requestedBy === null ? '' : ` requested by ${clear.requestedBy}`}`,
+    const late = new AbortController();
+    const hour = clear.requestedBy === null ? undefined : setTimeout(() => late.abort(), Math.max(clear.createdAt + pace.starting - discord.serverTime(), 0));
+    const requests = discord.requests(clear.guildId, 'background', 'clearing');
+    const reason = `Clear ${id}${clear.requestedBy === null ? '' : ` requested by ${clear.requestedBy}`}`;
+    // Those that had started go first.
+    const left = targets.filter(isLeft).sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running'));
+    const ended = await Promise.all(left.map((target) => clearTarget({
+      clear, target, halt, requests, reason, refused: new Set(),
       async saved() {
         const done = await save((tx) => tx.clears.saveTarget(target), halt);
         if (done) reporter.update();
         return done !== null;
       },
-    };
-    let ended: boolean;
-    try {
-      clear.status = 'running';
-      target.state = 'running';
-      await save((tx) => {
-        tx.clears.saveTarget(target);
-        tx.clears.setStatus(id, clear.status, null);
-      }, halt);
-      const result = await clearChannel(work);
-      const closed = await closeThread(work, typeof result === 'object' && result.code === 'forbidden', signal);
-      if (!closed || (result === 'stopped' && signal.aborted)) ended = false;
-      else if (result === 'stopped') ended = await end(clear, target, 'cancelled', null, signal);
-      else if (result === 'done') ended = await end(clear, target, 'done', null, signal);
-      else ended = await end(clear, target, 'failed', result, signal);
-    } catch (problem) {
-      log('error', 'clear.broke', { clearId: id, problem: describe(problem) });
-      target.countIsMinimum = true;
-      ended = (await closeThread(work, false, signal)) && (await end(clear, target, 'failed', null, signal));
-    }
+    }, targets, late.signal, signal)));
+    clearTimeout(hour);
     job.ended.resolve();
-    await (ended ? reporter.finish() : reporter.settled());
+    await (ended.every(Boolean) ? reporter.finish() : reporter.settled());
   }
 
   return {
@@ -508,7 +596,7 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
       for (const [id, job] of jobs) start(id, job);
       launch = start;
       for (const id of left?.value.unreported ?? []) {
-        track(id, load(id, signal).then((found) => (found ? reporterFor(found.clear, found.target, undefined, signal).finish() : undefined)));
+        track(id, load(id, signal).then((found) => (found ? reporterFor(found.clear, found.targets, undefined, signal).finish() : undefined)));
       }
       if (!signal.aborted) await new Promise<void>((resolve) => { signal.addEventListener('abort', () => resolve(), { once: true }); });
       await Promise.all(working);

@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import type { Log, Result } from '../core/index.ts';
+import type { ChannelId, Log, Result } from '../core/index.ts';
 import type { DiscordError, DiscordRequests } from '../discord/index.ts';
 import type { ClearRow, TargetRow, Tx } from '../store/index.ts';
 import { type Pace, type ProgressPlace, viewOf } from './index.ts';
@@ -18,24 +18,29 @@ export interface Reporter {
 }
 
 interface ReporterParts {
-  clear: ClearRow; target: TargetRow; place: ProgressPlace | undefined; requests: DiscordRequests; pace: Pace; log: Log; signal: AbortSignal;
+  clear: ClearRow; targets: TargetRow[]; place: ProgressPlace | undefined; requests: DiscordRequests; pace: Pace; log: Log; signal: AbortSignal;
   /** Answers false when the program stops before it could save. */
   save(work: (tx: Tx) => void): Promise<boolean>;
 }
 
 /** Everyone in the channel can read this, so it has counts only: no channel name, and not who asked. */
-function publicText(target: TargetRow, ended: boolean, elsewhere: boolean): string {
-  const clearing = elsewhere ? 'Clearing another channel' : 'Clearing';
+function publicText(targets: TargetRow[], ended: boolean, channel: ChannelId): string {
+  const clearing = targets.length > 1 ? `Clearing ${targets.length} channels` : targets[0]?.channelId === channel ? 'Clearing' : 'Clearing another channel';
+  const sum = (part: (t: TargetRow) => number): number => targets.reduce((all, t) => all + part(t), 0);
+  const deleted = sum((t) => t.deleted);
+  const undeletable = sum((t) => t.undeletable);
   const counted = (count: number, one: string): string => `${count.toLocaleString('en')} ${one}${count === 1 ? '' : 's'}`;
-  const messages = counted(target.deleted, 'message');
-  const items = target.kind !== 'forum' ? messages : `${counted(target.threadsDeleted, 'post')}${target.deleted > 0 ? ` and ${messages}` : ''}`;
-  const count = `${target.countIsMinimum ? 'at least ' : ''}${items} deleted`;
+  const messages = counted(deleted, 'message');
+  const inForums = targets.filter((t) => t.kind === 'forum');
+  const posts = counted(inForums.reduce((all, t) => all + t.threadsDeleted, 0), 'post');
+  const items = inForums.length === 0 ? messages : deleted > 0 || inForums.length < targets.length ? `${posts} and ${messages}` : posts;
+  const count = `${targets.some((t) => t.countIsMinimum) ? 'at least ' : ''}${items} deleted`;
   if (!ended) return `${clearing}: ${count} so far.`;
-  const kept = target.undeletable > 0 ? `, ${target.undeletable.toLocaleString('en')} could not be deleted` : '';
+  const kept = undeletable > 0 ? `, ${undeletable.toLocaleString('en')} could not be deleted` : '';
   return `${clearing} has ended: ${count}${kept}. Use /clears for details.`;
 }
 
-export function createReporter({ clear, target, place, requests, pace, log, signal, save }: ReporterParts): Reporter {
+export function createReporter({ clear, targets, place, requests, pace, log, signal, save }: ReporterParts): Reporter {
   let privately = place;
   let publicly = clear.progressChannelId !== null;
   let sending: Promise<void> | null = null;
@@ -52,8 +57,8 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
   async function showPublicly(ended: boolean): Promise<DiscordError | null> {
     const channel = clear.progressChannelId;
     // After a "forbidden" no request goes to the cleared channel any more, so a progress message there stays as it is.
-    if (!publicly || channel === null || (target.failure?.code === 'forbidden' && channel === target.channelId)) return null;
-    const message = { text: publicText(target, ended, channel !== target.channelId) };
+    if (!publicly || channel === null || targets.some((t) => t.failure?.code === 'forbidden' && t.channelId === channel)) return null;
+    const message = { text: publicText(targets, ended, channel) };
     let done: Result<unknown, DiscordError>;
     if (clear.progressMessageId === null) {
       const posted = requests.post(channel, message).then(async (answer) => {
@@ -75,7 +80,7 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
   }
 
   async function showPrivately(): Promise<boolean> {
-    if (privately && !(await privately.report(viewOf(clear, [target])))) privately = undefined;
+    if (privately && !(await privately.report(viewOf(clear, targets)))) privately = undefined;
     return privately !== undefined;
   }
 
@@ -94,7 +99,7 @@ export function createReporter({ clear, target, place, requests, pace, log, sign
     async finish() {
       await sending;
       const shown = await showPrivately();
-      const clean = viewOf(clear, [target]).clean === true;
+      const clean = viewOf(clear, targets).clean === true;
       for (let failures = 1; !signal.aborted; failures += 1) {
         let problem: DiscordError | null = null;
         if (!clean) {

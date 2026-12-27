@@ -41,5 +41,5 @@ export type DiscordError = { module: 'discord' } & (
   /** An access that has to be switched on for the application is off. */
   | { code: 'accessNotEnabled'; which: 'serverMembers' });
 
-/** At most 25 choices. */
-export interface OutgoingMessage { text: string; choices?: { id: string; label: string; danger?: boolean }[] }
+/** At most 25 choices. The file is a text file. */
+export interface OutgoingMessage { text: string; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean }[] }
