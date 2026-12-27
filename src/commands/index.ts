@@ -6,6 +6,7 @@ import type { CommandDefinition, DiscordClient, InteractionView } from '../disco
 export const definitions: CommandDefinition[] = [
   { name: 'clear', description: 'Delete every message in this channel. Shows what will happen first.', neededPermissions: manageMessages },
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
+  { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
 
 /** As many as surely fit in one message. */
@@ -46,7 +47,10 @@ function clearText(view: ClearView, lacks: Lacks): string {
   }).join('\n');
 }
 
-export function registerCommands({ discord, access, clearing, log }: { discord: DiscordClient; access: Access; clearing: Clearing; log: Log }): void {
+export interface About { version: string; sourceUrl: string }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; log: Log; about: About }
+
+export function registerCommands({ discord, access, clearing, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   function refusalText(error: AccessError | ClearingError, actor: Actor): string {
@@ -149,6 +153,7 @@ export function registerCommands({ discord, access, clearing, log }: { discord: 
       else if (older !== null) await clears(interaction, actor, older);
       else if (command === 'clear') await preview(interaction, actor);
       else if (command === 'clears' || choice === 'clears:refresh') await clears(interaction, actor);
+      else if (command === 'about') await show(interaction, `Version ${about.version}, free software under the AGPL-3.0 licence.\nSource: <${about.sourceUrl}>`);
       else if (choice === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');
       else await interaction.tell({ text: 'I do not know this command. Discord may still be showing one from an older version.' });
     } catch (problem) {

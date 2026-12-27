@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { DiscordAPIError, HTTPError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
+import { DiscordAPIError, HTTPError, RateLimitError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
 import { fail, type Log, ok, type Result } from '../core/index.ts';
 import type { DiscordError } from './views.ts';
 
@@ -33,26 +33,88 @@ function describe(problem: unknown, method: Method): DiscordError {
   throw new Error(`unexpected failure in a ${method} request: ${problem instanceof Error ? problem.name : typeof problem}`);
 }
 
-export function createRest(token: string, api: string | undefined, log: Log): { rest: REST; send: Send } {
-  // The library waits as long as Discord asks on "too many requests". It repeats nothing else, because a repeated
-  // post could appear twice; reads and deletes are repeated here.
-  const rest = new REST({ version: '10', retries: 0, ...(api === undefined ? {} : { api }) }).setToken(token);
-  rest.on('rateLimited', (info) => log('info', 'discord.rateLimited', { method: info.method, waitMs: info.timeToReset, global: info.global }));
+/** How long requests that are on their way get to finish once the bot stops. */
+const grace = 5000;
+
+export interface Requests {
+  rest: REST;
+  send: Send;
+  /** From now on nothing waits for its turn and nothing is sent again, and after a few seconds no answer is waited for. */
+  stop(): void;
+}
+
+export function createRest({ token, api, log, onBadToken = () => {} }: { token: string; api?: string | undefined; log: Log; onBadToken?: () => void }): Requests {
+  const rest = new REST({
+    version: '10',
+    // The library repeats nothing, because a repeated post could appear twice; reads and deletes are repeated here.
+    retries: 0,
+    // Its waits on "too many requests" cannot be ended early, so they are done here too. It alone asks for this one address.
+    rejectOnRateLimit: ({ route }) => route !== '/gateway/bot',
+    ...(api === undefined ? {} : { api }),
+  }).setToken(token);
+  const stopped = new AbortController();
+  const underWay = new Set<AbortController>();
   let refused = false;
 
+  /** Answers false when there is no point in going on, because the bot stops or `halt` aborted. */
+  async function pause(ms: number, halt: AbortSignal | undefined): Promise<boolean> {
+    if (stopped.signal.aborted || halt?.aborted) return false;
+    const own = new AbortController();
+    const end = (): void => own.abort();
+    stopped.signal.addEventListener('abort', end);
+    halt?.addEventListener('abort', end);
+    await wait(ms, undefined, { signal: own.signal }).catch(() => undefined);
+    stopped.signal.removeEventListener('abort', end);
+    halt?.removeEventListener('abort', end);
+    return !own.signal.aborted;
+  }
+  /** The library never lets go of the signal it is given, so each request gets one of its own. */
+  async function request(method: Method, route: RouteLike, options: RequestData): Promise<unknown> {
+    const own = new AbortController();
+    underWay.add(own);
+    try {
+      return await rest[method](route, { ...options, signal: own.signal });
+    } finally {
+      underWay.delete(own);
+    }
+  }
+
   const send: Send = async <T>(method: Method, route: RouteLike, { repeatable = method === 'get' || method === 'delete', halt, ...options }: RequestData & Repeating = {}) => {
-    for (let attempt = 1; ; attempt += 1) {
+    let mayHaveHappened = false;
+    for (let attempt = 1; ;) {
       if (refused) return fail({ module: 'discord', code: 'badToken' });
       try {
-        return ok((await rest[method](route, options)) as T);
+        return ok((await request(method, route, options)) as T);
       } catch (problem) {
+        if (problem instanceof RateLimitError) {
+          // Discord did nothing with this request, so it can always be sent again and counts as no attempt.
+          const waitMs = Math.max(problem.timeToReset, problem.retryAfter, problem.sublimitTimeout);
+          log('info', 'discord.rateLimited', { method, waitMs, global: problem.global });
+          if (await pause(waitMs, halt)) continue;
+          return fail({ module: 'discord', code: 'unavailable', mayHaveHappened });
+        }
         const error = describe(problem, method);
-        if (error.code === 'badToken' && options.auth !== false) refused = true;
+        if (error.code === 'badToken' && options.auth !== false) {
+          refused = true;
+          onBadToken();
+        }
         if (error.code !== 'unavailable' || !repeatable || attempt === attempts) return fail(error);
-        await wait(250 * 2 ** attempt, undefined, halt && { signal: halt }).catch(() => undefined);
-        if (halt?.aborted) return fail(error);
+        mayHaveHappened ||= error.mayHaveHappened;
+        if (!(await pause(250 * 2 ** attempt, halt))) return fail(error);
+        attempt += 1;
       }
     }
   };
-  return { rest, send };
+  return {
+    rest, send,
+    stop() {
+      if (stopped.signal.aborted) return;
+      stopped.abort();
+      setTimeout(() => {
+        for (const own of underWay) own.abort();
+      }, grace).unref();
+      rest.clearHashSweeper();
+      rest.clearHandlerSweeper();
+    },
+  };
 }

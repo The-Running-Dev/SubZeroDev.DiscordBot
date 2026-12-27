@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { startBot } from '../app/index.ts';
+import type { Settings } from '../app/settings.ts';
 import type { Pace } from '../clearing/index.ts';
 import type { Log } from '../core/index.ts';
 import { dataFolder } from './data-folder.ts';
@@ -18,6 +19,11 @@ export async function until<T>(what: string, look: () => T | undefined | false |
   throw new Error(`waited too long for ${what}`);
 }
 
+/** Settings that work; `port` 0 takes any free one. */
+export const goodSettings = (discord: FakeDiscord, dataDirectory: string): Settings => ({
+  token: discord.token, clientSecret: 'secret-client-secret', publicUrl: 'http://localhost:8080', dataDirectory, port: 0, sourceUrl: 'https://example.com/source',
+});
+
 /** The whole bot, connected to a stand-in for Discord. */
 export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
   const discord = new FakeDiscord();
@@ -27,7 +33,7 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}) {
   await discord.start();
   folder.closeFirst(() => discord.stop());
   const run = async () => {
-    const started = await startBot({ token: discord.token, dataDirectory: folder.path, api: discord.api, pace }, log);
+    const started = await startBot(goodSettings(discord, folder.path), log, { api: discord.api, pace });
     assert.ok(started.ok);
     await until('commands to be registered', () => discord.requests.some((r) => r.method === 'PUT'));
     return started.value;

@@ -23,7 +23,9 @@ export type DiscordError = { module: 'discord' } & (
   | { code: 'notFound'; discordCode: number }
   /** Discord refused for another reason; its own number says which. */
   | { code: 'rejected'; discordCode: number }
-  | { code: 'badToken' });
+  | { code: 'badToken' }
+  /** An access that has to be switched on for the application is off. */
+  | { code: 'accessNotEnabled'; which: 'serverMembers' });
 
 /** At most 25 choices. */
 export interface OutgoingMessage { text: string; choices?: { id: string; label: string; danger?: boolean }[] }

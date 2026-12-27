@@ -4,6 +4,21 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S3: `backUp` is a function of its own, with its own errors
+Context: The contract has `backup(path)` on `Store`. A `Store` holds the data folder for itself, and the `backup` command runs as a second program while the bot runs.
+Chosen: `backUp(dataDirectory, path)` opens the database only for reading and takes no lock. Its errors are `noDatabase`, `fileExists`, `damaged` and `notWritable`. It writes beside the target and renames at the end, so an unfinished backup never looks like a finished one.
+Rejected: **A `Store` method** — the command could not open a `Store` while the bot runs. **Asking the running bot to make it** — that needs a way in between two programs, and gives no backup when the bot is down.
+
+### 2026-12-27 — S3: The data folder is held by a lock in its own file
+Context: Invariant 49 allows one program per data folder. The database itself must stay readable for backups.
+Chosen: The bot keeps an exclusive transaction open in `bot.lock`, a separate SQLite file. The system lets go of it when the program ends, however it ends.
+Rejected: **A file holding a process number** — it stays behind after a crash, and numbers mean nothing between containers. **SQLite's exclusive mode on the database** — a backup could not read it.
+
+### 2026-12-27 — S3: Which start problems keep the program up
+Context: The contract says to stay idle for a refused token or switch and for a database that cannot be used, and to exit for a folder in use. It does not say what happens with wrong settings, a port in use, a folder that cannot be written, or Discord being out of reach at the start.
+Chosen: Those four are logged with the fix and end the program with an error. Compose starts it again, waiting longer each time, and none of them reaches the point where Discord counts a connection.
+Rejected: **Staying up for these too** — without good settings or a port there is no health address to show the problem on, and a folder or Discord that comes back would need a restart by hand.
+
 ### 2026-12-27 — S2: A long clear that ends clean is reported in `/clears`
 Context: The private reply can be edited for 15 minutes, and not after a restart, because its token is never stored. S2.3 has the ordinary message that replaces it removed after a clean finish. The log channel and the dashboard do not exist yet, so nothing in the channel then says that the clear is done.
 Chosen: `/clears` shows the end, with "at least" before the count after a restart. A clear that did not end clean leaves its ordinary message in place, which points to `/clears`.

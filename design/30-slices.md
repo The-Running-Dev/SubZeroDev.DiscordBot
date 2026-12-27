@@ -46,7 +46,7 @@ Acceptance:
 Out of scope: showing progress on the dashboard, limits between servers
 
 ## S3 — Run it as a container
-Status: todo
+Status: done
 Delivers: Someone can start the bot with Docker Compose, gets setup mistakes explained by name, and can back up and upgrade without losing data.
 Touches: store, discord, commands, app, the container image, the Compose file, the example settings file
 Depends on: S2

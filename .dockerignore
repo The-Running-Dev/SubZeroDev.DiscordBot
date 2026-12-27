@@ -1,0 +1,8 @@
+# Only what the bot needs to run. A settings file or a database must never end up in the image.
+*
+!package.json
+!package-lock.json
+!LICENSE
+!src
+src/testing
+**/*.test.ts

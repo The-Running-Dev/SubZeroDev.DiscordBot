@@ -7,5 +7,7 @@ coverage/
 .env.*
 !.env.example
 /data/
-*.db
-*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite.part
+bot.lock
