@@ -5,10 +5,14 @@ import type { CommandDefinition, DiscordClient, InteractionView } from '../disco
 
 export const definitions: CommandDefinition[] = [
   { name: 'clear', description: 'Delete every message in this channel. Shows what will happen first.', neededPermissions: manageMessages },
+  { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
 ];
 
+/** As many as surely fit in one message. */
+const clearsShown = 8;
+
 const permissionNames: Record<DiscordPermission, string> = {
-  manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
+  manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
 };
 const list = (permissions: readonly DiscordPermission[]): string => permissions.map((p) => `**${permissionNames[p]}**`).join(', ');
 const messages = (count: number): string => (count === 1 ? '1 message' : `${count.toLocaleString('en-US')} messages`);
@@ -22,19 +26,29 @@ function previewText(preview: ClearPreview): string {
   ].join('\n');
 }
 
-export function reportText(view: ClearView): string {
+type Lacks = (cap: Capability, channel: ChannelId) => DiscordPermission[];
+
+function clearText(view: ClearView, lacks: Lacks): string {
   return view.targets.map((t) => {
-    const lines = [`Deleted ${t.countIsMinimum ? 'at least ' : ''}${messages(t.deleted)} from <#${t.channelId}>.`];
+    const count = `${t.countIsMinimum ? 'at least ' : ''}${messages(t.deleted)}`;
+    if (view.finishedAt === null) return `${t.state === 'cancelled' ? 'Cancelling the clear of' : 'Clearing'} <#${t.channelId}>: ${count} deleted so far.`;
+    const lines = [`Deleted ${count} from <#${t.channelId}>.`];
     if (t.undeletable > 0) lines.push(`${messages(t.undeletable)} could not be deleted.`);
-    if (t.failure?.code === 'forbidden') lines.push(`Stopped: I no longer have ${list(needs[t.failure.capability])} there.`);
-    if (t.failure?.code === 'rejected') lines.push(`Stopped: Discord refused with code ${t.failure.discordCode}.`);
-    if (t.state === 'cancelled') lines.push('Stopped by a problem inside the bot. Use `/clear` to delete the rest.');
+    if (t.failure?.code === 'forbidden') {
+      // What the bot remembers can be a moment behind Discord; then it names all that clearing needs.
+      const missing = lacks(t.failure.capability, t.channelId);
+      lines.push(`Stopped: I no longer have ${list(missing.length > 0 ? missing : needs[t.failure.capability])} there.`);
+    } else if (t.failure?.code === 'rejected') lines.push(`Stopped: Discord refused with code ${t.failure.discordCode}.`);
+    else if (t.state === 'failed') lines.push('Stopped by a problem inside the bot. Use `/clear` to delete the rest.');
+    if (t.state === 'cancelled') lines.push('Cancelled before the end.');
     if (view.clean) lines.push('The channel is clean.');
     return lines.join(' ');
   }).join('\n');
 }
 
 export function registerCommands({ discord, access, clearing, log }: { discord: DiscordClient; access: Access; clearing: Clearing; log: Log }): void {
+  const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
+
   function refusalText(error: AccessError | ClearingError, actor: Actor): string {
     const lacking = (cap: Capability, channel?: ChannelId) => access.botLacks(actor.guildId, cap, channel);
     switch (error.code) {
@@ -43,9 +57,11 @@ export function registerCommands({ discord, access, clearing, log }: { discord: 
       case 'notInServer': return 'You are not in this server. Nothing was deleted.';
       case 'cannotCheck': return 'Discord is not answering, so I could not check your permissions. Nothing was deleted. Try again shortly.';
       case 'unsupportedChannel': return 'I can only clear ordinary text channels for now. Nothing was deleted.';
-      case 'channelBusy': return 'This channel is already being cleared.';
+      case 'channelBusy': return 'This channel is already being cleared. Use `/clears` to see how far it is, or to stop it.';
       case 'previewExpired': return 'This confirmation was already used or is too old. Use `/clear` again.';
       case 'notFound': return 'Only the person who used `/clear` can confirm it.';
+      case 'tooLateToCancel': return 'This clear has already ended.';
+      case 'notWritable': return 'I cannot save anything right now, so nothing was done. Try again shortly; if it stays like this, whoever runs the bot should check its disk.';
     }
   }
 
@@ -63,10 +79,13 @@ export function registerCommands({ discord, access, clearing, log }: { discord: 
     const announced = Promise.withResolvers<void>();
     const report = async (view: ClearView): Promise<boolean> => {
       await announced.promise;
-      return (await interaction.update({ text: reportText(view) })).ok;
+      const text = view.finishedAt === null ? `${textOf(view, actor)} Use \`/clears\` to stop it.` : textOf(view, actor);
+      const shown = await interaction.update({ text });
+      // Discord being away for a moment does not end the private reply, unless this was the last chance to use it.
+      return shown.ok || (shown.error.code === 'unavailable' && view.finishedAt === null);
     };
     try {
-      const started = await clearing.start(actor, previewId, 'confirmed', { report });
+      const started = await clearing.start(actor, previewId, 'confirmed', { channelId: interaction.channelId, report });
       if (started.ok) await show(interaction, `Clearing ${started.value.targets.map((t) => `<#${t.channelId}>`).join(', ')}…`);
       // The message may already show a running clear, so it is left alone.
       else if (started.error.code === 'previewExpired' || started.error.code === 'notFound') await interaction.tell({ text: refusalText(started.error, actor) });
@@ -74,6 +93,39 @@ export function registerCommands({ discord, access, clearing, log }: { discord: 
     } finally {
       announced.resolve();
     }
+  }
+
+  const listRefusal = (error: AccessError | ClearingError, actor: Actor): string => {
+    if (error.code === 'cannotCheck') return 'Discord is not answering, so I could not check your permissions. Try again shortly.';
+    if (error.code === 'notWritable') return 'I cannot use my database right now, so clears are paused. Try again shortly.';
+    if (error.code === 'notFound') return 'I cannot find this clear, or you may not stop it.';
+    return refusalText(error, actor);
+  };
+
+  async function clears(interaction: InteractionView, actor: Actor, after?: string): Promise<void> {
+    const page = { limit: clearsShown, ...(after === undefined ? {} : { after }) };
+    let found = await clearing.list(actor, page);
+    // Pages can come back empty when they held only clears this person may not see.
+    while (found.ok && found.value.items.length === 0 && found.value.next !== null) found = await clearing.list(actor, { ...page, after: found.value.next });
+    if (!found.ok) return show(interaction, listRefusal(found.error, actor));
+    const { items, next } = found.value;
+    if (items.length === 0) return show(interaction, after === undefined ? 'There are no clears you can see.' : 'There are no older clears you can see.');
+    const running = items.filter((view) => view.finishedAt === null && view.status !== 'cancelled');
+    const lines = items.map((view) => {
+      const number = running.indexOf(view) + 1;
+      return `${number > 0 ? `**${number}.** ` : ''}<t:${Math.trunc(view.createdAt / 1000)}:R> ${textOf(view, actor)}`;
+    });
+    await show(interaction, lines.join('\n'), [
+      ...running.map((view, i) => ({ id: `clears:cancel:${view.id}`, label: `Cancel ${i + 1}`, danger: true })),
+      { id: 'clears:refresh', label: 'Refresh' },
+      ...(next === null ? [] : [{ id: `clears:after:${next}`, label: 'Older' }]),
+    ]);
+  }
+
+  async function cancel(interaction: InteractionView, actor: Actor, id: EntityId): Promise<void> {
+    const cancelled = await clearing.cancel(actor, id);
+    if (!cancelled.ok && cancelled.error.code !== 'tooLateToCancel') return void (await interaction.tell({ text: listRefusal(cancelled.error, actor) }));
+    await clears(interaction, actor);
   }
 
   async function show(interaction: InteractionView, text: string, choices?: { id: string; label: string; danger?: boolean }[]): Promise<void> {
@@ -84,11 +136,20 @@ export function registerCommands({ discord, access, clearing, log }: { discord: 
   discord.on('interaction', async (interaction) => {
     const actor: Actor = { guildId: interaction.guildId, userId: interaction.userId, via: 'command' };
     const { what } = interaction;
-    const previewId = what.kind === 'choice' && what.id.startsWith('clear:confirm:') ? (what.id.slice('clear:confirm:'.length) as EntityId) : null;
+    const command = what.kind === 'command' ? what.name : null;
+    const choice = what.kind === 'choice' ? what.id : '';
+    /** What follows `prefix` in the pressed button's ID, or null for another button. */
+    const after = (prefix: string): string | null => (choice.startsWith(prefix) ? choice.slice(prefix.length) : null);
+    const previewId = after('clear:confirm:') as EntityId | null;
+    const clearId = after('clears:cancel:') as EntityId | null;
+    const older = after('clears:after:');
     try {
       if (previewId !== null) await confirm(interaction, actor, previewId);
-      else if (what.kind === 'command' && what.name === 'clear') await preview(interaction, actor);
-      else if (what.kind === 'choice' && what.id === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');
+      else if (clearId !== null) await cancel(interaction, actor, clearId);
+      else if (older !== null) await clears(interaction, actor, older);
+      else if (command === 'clear') await preview(interaction, actor);
+      else if (command === 'clears' || choice === 'clears:refresh') await clears(interaction, actor);
+      else if (choice === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');
       else await interaction.tell({ text: 'I do not know this command. Discord may still be showing one from an older version.' });
     } catch (problem) {
       await interaction.tell({ text: 'Something went wrong inside the bot, and it was written to the log.' });

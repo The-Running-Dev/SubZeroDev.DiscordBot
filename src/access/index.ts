@@ -1,8 +1,8 @@
 import { type Actor, type ChannelId, fail, type GuildId, ok, type Result } from '../core/index.ts';
 import type { ChannelView, DiscordClient, GuildView, MemberView } from '../discord/index.ts';
 
-export type Capability = 'clearInPlace';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages';
+export type Capability = 'clearInPlace' | 'manageSettings';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageServer';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
@@ -20,11 +20,12 @@ export interface Access {
 }
 
 const administrator = 1n << 3n;
-const bits: Record<DiscordPermission, bigint> = { viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n };
+const bits: Record<DiscordPermission, bigint> = { manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n };
 const everything = ~0n;
 
 export const needs: Record<Capability, readonly DiscordPermission[]> = {
   clearInPlace: ['manageMessages', 'viewChannel', 'readMessageHistory'],
+  manageSettings: ['manageServer'],
 };
 
 /** The permissions a command needs before Discord shows it to someone. */

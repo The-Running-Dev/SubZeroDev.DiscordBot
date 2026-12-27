@@ -1,9 +1,10 @@
+import { setTimeout as wait } from 'node:timers/promises';
 import type { Access, AccessError } from '../access/index.ts';
 import {
-  type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Result, snowflakeAt, type UserId,
+  type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, snowflakeAt, type UserId,
 } from '../core/index.ts';
 import type { DiscordClient } from '../discord/index.ts';
-import type { ClearRow, ClearStatus, Store, StoredFailure, StoredFilter, TargetRow, TargetState } from '../store/index.ts';
+import { type ClearRow, type ClearStatus, isNotWritable, type Store, type StoredFailure, type StoredFilter, type TargetRow, type TargetState, type Tx } from '../store/index.ts';
 import { createEngine } from './engine.ts';
 
 export type ClearingError = { module: 'clearing' } & (
@@ -11,7 +12,10 @@ export type ClearingError = { module: 'clearing' } & (
   | { code: 'channelBusy'; clearId: EntityId }
   /** Used already, too old, or made before the bot restarted. */
   | { code: 'previewExpired' }
-  | { code: 'notFound' });
+  | { code: 'notFound' }
+  | { code: 'tooLateToCancel' }
+  /** Saving failed, and nothing was done. */
+  | { code: 'notWritable' });
 
 export type ClearFilter = StoredFilter;
 export type ClearFailure = StoredFailure;
@@ -26,37 +30,95 @@ export interface ClearView {
   targets: { channelId: ChannelId; name: string; state: TargetState; deleted: number; countIsMinimum: boolean; undeletable: number; failure: ClearFailure | null }[];
 }
 /** `report` answers false once Discord stops allowing edits. */
-export interface ProgressPlace { report(view: ClearView): Promise<boolean> }
+export interface ProgressPlace { channelId: ChannelId; report(view: ClearView): Promise<boolean> }
 
 export interface Clearing {
   preview(actor: Actor, request: ClearRequest): Promise<Result<ClearPreview, AccessError | ClearingError>>;
   /** Messages posted after the moment of this call are never deleted. */
   start(actor: Actor, previewId: EntityId, confirmation: Confirmation, progress?: ProgressPlace): Promise<Result<ClearView, AccessError | ClearingError>>;
-  /** Does the deleting. Returns after `signal` aborts. */
+  /** A clear can be seen or cancelled by someone who could start it now, or who has Manage Server. For others it is `notFound`. */
+  get(actor: Actor, id: EntityId): Promise<Result<ClearView, AccessError | ClearingError>>;
+  /** At most one more delete request is sent. A view that is cancelled without `finishedAt` is still waiting for that one. */
+  cancel(actor: Actor, id: EntityId): Promise<Result<ClearView, AccessError | ClearingError>>;
+  /** Unfinished clears first, then the newest. A page can hold fewer than `limit`: what the person may not see is left out. */
+  list(actor: Actor, page: PageRequest): Promise<Result<Page<ClearView>, AccessError | ClearingError>>;
+  /** Does the deleting: takes up unfinished clears again, and returns after `signal` aborts. */
   run(signal: AbortSignal): Promise<void>;
 }
 
-export interface ClearingParts { discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; access: Access; store: Store; log: Log }
+export interface ClearingParts { discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; access: Access; store: Store; log: Log; pace: Pace }
+
+/** Waiting times in milliseconds. Tests use shorter ones. */
+export interface Pace {
+  /** Between tries to save while the database cannot be written. */
+  saving: number;
+  /** After Discord gave no answer: the first wait, doubled after each failure in a row up to the longest. */
+  firstRetry: number;
+  longestRetry: number;
+  privateProgress: number;
+  publicProgress: number;
+  /** How long `cancel` waits for the request on its way. */
+  cancelling: number;
+}
+export const usualPace: Pace = { saving: 60_000, firstRetry: 1_000, longestRetry: 60_000, privateProgress: 5_000, publicProgress: 30_000, cancelling: 5_000 };
 
 const previewLifetime = 15 * 60_000;
 
 export function viewOf(clear: ClearRow, targets: TargetRow[]): ClearView {
-  const ended = clear.status === 'finished' || clear.status === 'cancelled';
+  const ended = clear.finishedAt !== null;
+  const cancelling = !ended && clear.cancelRequestedAt !== null;
   return {
-    id: clear.id, status: clear.status, clean: ended ? targets.every((t) => t.state === 'done' && t.undeletable === 0) : null,
+    id: clear.id, status: cancelling ? 'cancelled' : clear.status, clean: ended ? targets.every((t) => t.state === 'done' && t.undeletable === 0) : null,
     method: clear.method, filter: clear.filter, requestedBy: clear.requestedBy, source: clear.source, confirmation: clear.confirmation,
     createdAt: clear.createdAt, finishedAt: clear.finishedAt,
     targets: targets.map((t) => ({
-      channelId: t.channelId, name: t.channelName, state: t.state, deleted: t.deleted, countIsMinimum: t.countIsMinimum,
+      channelId: t.channelId, name: t.channelName, state: cancelling ? 'cancelled' : t.state, deleted: t.deleted, countIsMinimum: t.countIsMinimum,
       undeletable: t.undeletable, failure: t.failure,
     })),
   };
 }
 
 export function createClearing(parts: ClearingParts): Clearing {
-  const { discord, access, store, log } = parts;
+  const { discord, access, store, log, pace } = parts;
   const engine = createEngine(parts);
   const previews = new Map<EntityId, { preview: ClearPreview; guildId: GuildId; userId: UserId }>();
+
+  function saving<T>(work: (tx: Tx) => T): Result<T, ClearingError> {
+    try {
+      return ok(store.transaction(work));
+    } catch (problem) {
+      if (!isNotWritable(problem)) throw problem;
+      return fail({ module: 'clearing', code: 'notWritable' });
+    }
+  }
+
+  async function mayManage(actor: Actor, channels: ChannelId[]): Promise<Result<boolean, AccessError>> {
+    const caps = [['manageSettings', [undefined]], ['clearInPlace', channels]] as const;
+    for (const [cap, places] of caps) {
+      let allowed = places.length > 0;
+      for (const place of places) {
+        const checked = await access.check(actor, cap, place);
+        if (!checked.ok && checked.error.code !== 'actorMissing') return checked;
+        allowed &&= checked.ok;
+        if (!allowed) break;
+      }
+      if (allowed) return ok(true);
+    }
+    return ok(false);
+  }
+
+  async function find(actor: Actor, id: EntityId): Promise<Result<{ clear: ClearRow; targets: TargetRow[] }, AccessError | ClearingError>> {
+    const notFound = fail({ module: 'clearing', code: 'notFound' } as const);
+    const read = saving((tx) => tx.clears.get(id));
+    if (!read.ok) return read;
+    if (read.value === null || read.value.clear.guildId !== actor.guildId) return notFound;
+    const allowed = await mayManage(actor, read.value.targets.map((t) => t.channelId));
+    if (!allowed.ok) return allowed;
+    // Read again, because the count moved on during the check.
+    const now = saving((tx) => tx.clears.get(id));
+    if (!now.ok) return now;
+    return allowed.value && now.value !== null ? ok(now.value) : notFound;
+  }
 
   /** Asks again each time, because rights and channels change between a preview and its confirmation. */
   async function clearable(actor: Actor, channelId: ChannelId): Promise<Result<ClearPreview['channels'][number], AccessError | ClearingError>> {
@@ -68,8 +130,9 @@ export function createClearing(parts: ClearingParts): Clearing {
     if (channel?.kind !== 'text') return fail({ module: 'clearing', code: 'unsupportedChannel' });
     const possible = access.checkBot(actor.guildId, 'clearInPlace', channelId);
     if (!possible.ok) return possible;
-    const busy = store.transaction((tx) => tx.clears.holding(channelId));
-    if (busy !== null) return fail({ module: 'clearing', code: 'channelBusy', clearId: busy });
+    const busy = saving((tx) => tx.clears.holding(channelId));
+    if (!busy.ok) return busy;
+    if (busy.value !== null) return fail({ module: 'clearing', code: 'channelBusy', clearId: busy.value });
     return ok({ id: channelId, name: channel.name, kind: channel.kind });
   }
 
@@ -77,6 +140,7 @@ export function createClearing(parts: ClearingParts): Clearing {
     async preview(actor, request) {
       const channel = await clearable(actor, request.targets[0]);
       if (!channel.ok) return channel;
+      if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
       const now = discord.serverTime();
       for (const [id, made] of previews) if (made.preview.expiresAt <= now) previews.delete(id);
       const preview: ClearPreview = {
@@ -99,19 +163,72 @@ export function createClearing(parts: ClearingParts): Clearing {
       if (!channel.ok) return channel;
       const clear: ClearRow = {
         id: newEntityId(now), guildId: actor.guildId, requestedBy: actor.userId, source: actor.via, method: made.preview.method,
-        filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, finishedAt: null,
+        filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
+        finishedAt: null, progressChannelId: progress?.channelId ?? null, progressMessageId: null,
       };
       const row: TargetRow = {
         clearId: clear.id, position: 0, channelId: target.id, channelName: channel.value.name, kind: channel.value.kind, state: 'pending',
         cursorId: null, deleted: 0, undeletable: 0, countIsMinimum: false, failure: null,
       };
       // No wait since `clearable` looked for a running clear, so none can have started.
-      store.transaction((tx) => tx.clears.insert(clear, [row]));
+      const inserted = saving((tx) => {
+        // It is missing if the database could not be written when the bot joined.
+        tx.guilds.ensure(clear.guildId, now);
+        tx.clears.insert(clear, [row]);
+      });
+      if (!inserted.ok) return inserted;
       log('info', 'clear.started', { clearId: clear.id, guildId: clear.guildId, channelId: target.id });
       engine.add(clear.id, progress);
       return ok(viewOf(clear, [row]));
     },
 
-    run: engine.run,
+    async get(actor, id) {
+      const found = await find(actor, id);
+      return found.ok ? ok(viewOf(found.value.clear, found.value.targets)) : found;
+    },
+
+    async cancel(actor, id) {
+      const found = await find(actor, id);
+      if (!found.ok) return found;
+      const { clear, targets } = found.value;
+      if (clear.finishedAt !== null) return fail({ module: 'clearing', code: 'tooLateToCancel' });
+      clear.cancelRequestedAt ??= discord.serverTime();
+      const at = clear.cancelRequestedAt;
+      // If this cannot be saved the clear still stops now, and ends as cancelled once saving works.
+      saving((tx) => tx.clears.requestCancel(id, at));
+      log('info', 'clear.cancelRequested', { clearId: id, guildId: clear.guildId });
+      await Promise.race([engine.cancel(id), wait(pace.cancelling, undefined, { ref: false })]);
+      const now = saving((tx) => tx.clears.get(id));
+      return ok(now.ok && now.value ? viewOf(now.value.clear, now.value.targets) : viewOf(clear, targets));
+    },
+
+    async list(actor, { after, limit = 50 }) {
+      const size = Math.min(Math.max(Math.trunc(limit), 1), 100);
+      const cursor = after === undefined ? null : /^(unfinished|ended):([0-9a-z]+)$/.exec(after);
+      if (after !== undefined && cursor === null) return ok({ items: [], next: null });
+      const read = saving((tx) => {
+        const before = (cursor?.[2] ?? null) as EntityId | null;
+        const ids = cursor?.[1] === 'ended' ? [] : tx.clears.list(actor.guildId, false, before, size + 1);
+        if (ids.length <= size) ids.push(...tx.clears.list(actor.guildId, true, cursor?.[1] === 'ended' ? before : null, size + 1 - ids.length));
+        return { more: ids.length > size, rows: ids.slice(0, size).flatMap((id) => tx.clears.get(id) ?? []) };
+      });
+      if (!read.ok) return read;
+      const allowed = new Map<string, boolean>();
+      const items: ClearView[] = [];
+      for (const { clear, targets } of read.value.rows) {
+        const channels = targets.map((t) => t.channelId);
+        const key = channels.join();
+        if (!allowed.has(key)) {
+          const checked = await mayManage(actor, channels);
+          if (!checked.ok) return checked;
+          allowed.set(key, checked.value);
+        }
+        if (allowed.get(key)) items.push(viewOf(clear, targets));
+      }
+      const last = read.value.rows.at(-1)?.clear;
+      return ok({ items, next: read.value.more && last ? `${last.finishedAt === null ? 'unfinished' : 'ended'}:${last.id}` : null });
+    },
+
+    run: (signal) => engine.run(signal),
   };
 }

@@ -1,60 +1,12 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type TestContext, test } from 'node:test';
+import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import type { Log } from '../core/index.ts';
+import { begin, until } from '../testing/bot.ts';
 import { dataFolder } from '../testing/data-folder.ts';
 import { FakeDiscord } from '../testing/discord.ts';
 import { startBot } from './index.ts';
-
-async function until<T>(what: string, look: () => T | undefined | false, limit = 5000): Promise<T> {
-  const end = performance.now() + limit;
-  while (performance.now() < end) {
-    const found = look();
-    if (found !== undefined && found !== false) return found;
-    await wait(5);
-  }
-  throw new Error(`waited too long for ${what}`);
-}
-
-async function begin(t: TestContext) {
-  const discord = new FakeDiscord();
-  const folder = dataFolder(t);
-  const logged: string[] = [];
-  const log: Log = (level, event, fields) => logged.push(JSON.stringify({ level, event, ...fields }));
-  await discord.start();
-  folder.closeFirst(() => discord.stop());
-  const run = async () => {
-    const started = await startBot({ token: discord.token, dataDirectory: folder.path, api: discord.api }, log);
-    assert.ok(started.ok);
-    await until('commands to be registered', () => discord.requests.some((r) => r.method === 'PUT'));
-    return started.value;
-  };
-  let bot = await run();
-  folder.closeFirst(() => bot.stop());
-
-  const text = (token: string, at = 0) => discord.replies.get(token)?.[at]?.text;
-  /** Uses the command and waits for the answer. */
-  const ask = async (user = discord.moderator) => {
-    const token = discord.command(user);
-    await until('an answer to the command', () => text(token));
-    const reply = discord.replies.get(token)?.[0];
-    assert.ok(reply);
-    return { token, reply, confirm: reply.buttons.find((b) => b.label === 'Confirm')?.id ?? '' };
-  };
-  const report = (token: string) => until('the report', () => /^Deleted /.test(text(token) ?? '') && text(token), 20_000);
-  const clear = async () => {
-    const { token, confirm } = await ask();
-    return report(discord.press(discord.moderator, confirm, token));
-  };
-  const restart = async () => {
-    await bot.stop();
-    discord.requests.length = 0;
-    bot = await run();
-  };
-  return { discord, folder, logged, text, ask, report, clear, restart };
-}
 
 for (const [count, sizes] of [[1, [1]], [2, [2]], [100, [100]], [101, [100, 1]], [250, [100, 100, 50]]] as const) {
   test(`S1.2: ${count} recent messages take delete requests of ${sizes.join(', ')}`, async (t) => {
@@ -211,7 +163,7 @@ test('losing the permission on the way stops at the first refusal and says so', 
   assert.deepEqual(discord.deleteSizes(), [1]);
 });
 
-test('losing Read Message History on the way is not taken for a clean channel, even before Discord announces it', async (t) => {
+test('S2.5: losing Read Message History on the way is not taken for a clean channel, even before Discord announces it', async (t) => {
   const { discord, clear } = await begin(t);
   discord.post(150);
   discord.intercept = (r) => {
@@ -243,19 +195,6 @@ test('server errors are waited out, and skipped messages are not counted twice',
     return { status: 502 };
   };
   assert.equal(await clear(), 'Deleted at least 2 messages from <#200>. 1 message could not be deleted.');
-});
-
-test('a clear cut off by a stop does not block the channel afterwards', async (t) => {
-  const { discord, ask, clear, restart } = await begin(t);
-  discord.post(3, { daysOld: 20 });
-  const { token, confirm } = await ask();
-  discord.intercept = (r) => (r.method === 'DELETE' ? { status: 502 } : null);
-  discord.press(discord.moderator, confirm, token);
-  await until('the first delete', () => discord.deletes().length > 0);
-  assert.equal((await ask()).reply.text, 'This channel is already being cleared.');
-  await restart();
-  discord.intercept = () => null;
-  assert.match(await clear(), /^Deleted 3 messages .* clean\.$/);
 });
 
 test('a wrong token stops the start with a clear reason', async (t) => {

@@ -18,9 +18,19 @@ export interface Tx {
 }
 
 export interface Store {
-  /** All or nothing. `work` must not wait on anything, and must never call Discord. */
+  /** All or nothing. `work` must not wait on anything, and must never call Discord. Throws when saving fails: see `isNotWritable`. */
   transaction<T>(work: (tx: Tx) => T): T;
+  /** Tries a real save. */
+  writable(): boolean;
   close(): void;
+}
+
+/** SQLite's codes for: locked, read-only, disk error, disk full, cannot open. */
+const cannotSave = new Set([5, 8, 10, 13, 14]);
+
+/** Whether a transaction failed because the database cannot be written now, which passes, and not because of a bug. */
+export function isNotWritable(problem: unknown): boolean {
+  return problem instanceof Error && 'errcode' in problem && typeof problem.errcode === 'number' && cannotSave.has(problem.errcode & 0xff);
 }
 
 export function openStore(dataDirectory: string): Result<Store, StoreError> {
@@ -57,15 +67,25 @@ export function openStore(dataDirectory: string): Result<Store, StoreError> {
     },
     clears: clearQueries(db),
   };
+  const transaction = <T>(work: () => T): T => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = work();
+      db.exec('COMMIT');
+      return value;
+    } catch (problem) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw problem;
+    }
+  };
   return ok({
-    transaction(work) {
-      db.exec('BEGIN IMMEDIATE');
+    transaction: (work) => transaction(() => work(tx)),
+    writable() {
       try {
-        const value = work(tx);
-        db.exec('COMMIT');
-        return value;
+        transaction(() => db.exec(`PRAGMA user_version = ${upgrades.length}`));
+        return true;
       } catch (problem) {
-        if (db.isTransaction) db.exec('ROLLBACK');
+        if (isNotWritable(problem)) return false;
         throw problem;
       }
     },

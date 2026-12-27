@@ -14,7 +14,8 @@ if (!token) {
   if (started.ok) {
     const stop = (): void => {
       log('info', 'app.stopping');
-      void started.value.stop();
+      // A connection that was still being made would otherwise keep the program running.
+      void started.value.stop().then(() => process.exit());
     };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);

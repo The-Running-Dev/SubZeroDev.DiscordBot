@@ -29,7 +29,7 @@ Acceptance:
 Out of scope: resuming after a restart, threads (the reply says they stay), filters, more than one channel, the dashboard
 
 ## S2 — Clears of any size survive restarts and can be watched and cancelled
-Status: todo
+Status: done
 Delivers: A long clear carries on after the bot restarts, shows its progress, and can be stopped from `/clears`.
 Touches: store, discord, clearing, commands, app
 Depends on: S1

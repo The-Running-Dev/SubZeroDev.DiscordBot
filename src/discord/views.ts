@@ -25,4 +25,5 @@ export type DiscordError = { module: 'discord' } & (
   | { code: 'rejected'; discordCode: number }
   | { code: 'badToken' });
 
+/** At most 25 choices. */
 export interface OutgoingMessage { text: string; choices?: { id: string; label: string; danger?: boolean }[] }

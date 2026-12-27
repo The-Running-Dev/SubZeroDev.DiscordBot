@@ -31,7 +31,7 @@ npm run check
    DATA_DIR=C:/bot-data
    ```
 
-4. Start it with `node --env-file=path/to/settings.env src/app/main.ts`, then use `/clear` in a text channel.
+4. Start it with `node --env-file=path/to/settings.env src/app/main.ts`, then use `/clear` in a text channel. `/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop goes on at the next start.
 
 The plan is in [design/](design/): the [brief](design/00-brief.md), the [design](design/10-design.md), the
 [contract](design/20-contract.md) and the [slices](design/30-slices.md) it is built in.

@@ -1,10 +1,12 @@
-import { DiscordAPIError, HTTPError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
 import { setTimeout as wait } from 'node:timers/promises';
+import { DiscordAPIError, HTTPError, REST, type RequestData, type RouteLike } from '@discordjs/rest';
 import { fail, type Log, ok, type Result } from '../core/index.ts';
 import type { DiscordError } from './views.ts';
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
-export type Send = <T>(method: Method, route: RouteLike, options?: RequestData & { repeatable?: boolean }) => Promise<Result<T, DiscordError>>;
+/** Once `halt` aborts, a failed request is not sent again. */
+interface Repeating { repeatable?: boolean; halt?: AbortSignal | undefined }
+export type Send = <T>(method: Method, route: RouteLike, options?: RequestData & Repeating) => Promise<Result<T, DiscordError>>;
 
 const missingAccess = 50001;
 const missingPermissions = 50013;
@@ -38,7 +40,7 @@ export function createRest(token: string, api: string | undefined, log: Log): { 
   rest.on('rateLimited', (info) => log('info', 'discord.rateLimited', { method: info.method, waitMs: info.timeToReset, global: info.global }));
   let refused = false;
 
-  const send: Send = async <T>(method: Method, route: RouteLike, { repeatable = method === 'get' || method === 'delete', ...options }: RequestData & { repeatable?: boolean } = {}) => {
+  const send: Send = async <T>(method: Method, route: RouteLike, { repeatable = method === 'get' || method === 'delete', halt, ...options }: RequestData & Repeating = {}) => {
     for (let attempt = 1; ; attempt += 1) {
       if (refused) return fail({ module: 'discord', code: 'badToken' });
       try {
@@ -47,7 +49,8 @@ export function createRest(token: string, api: string | undefined, log: Log): { 
         const error = describe(problem, method);
         if (error.code === 'badToken' && options.auth !== false) refused = true;
         if (error.code !== 'unavailable' || !repeatable || attempt === attempts) return fail(error);
-        await wait(250 * 2 ** attempt);
+        await wait(250 * 2 ** attempt, undefined, halt && { signal: halt }).catch(() => undefined);
+        if (halt?.aborted) return fail(error);
       }
     }
   };

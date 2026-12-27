@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { type TestContext, test } from 'node:test';
 import type { EntityId, Millis, Snowflake } from '../core/index.ts';
 import { dataFolder } from '../testing/data-folder.ts';
-import { type ClearRow, openStore, type Store, type TargetRow } from './index.ts';
+import { type ClearRow, isNotWritable, openStore, type Store, type TargetRow } from './index.ts';
 
 const large = '9007199254740993' as Snowflake;
 const at = 1_798_000_000_000 as Millis;
@@ -22,7 +22,7 @@ function openTemporary(t: TestContext): Store {
 }
 const clear = (id: string): ClearRow => ({
   id: id as EntityId, guildId: large, requestedBy: large, source: 'command', method: 'inPlace', filter: { keepPinned: false },
-  cutoffId: large, confirmation: 'confirmed', status: 'queued', createdAt: at, finishedAt: null,
+  cutoffId: large, confirmation: 'confirmed', status: 'queued', createdAt: at, cancelRequestedAt: null, finishedAt: null, progressChannelId: null, progressMessageId: null,
 });
 const target = (id: string): TargetRow => ({
   clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', cursorId: large,
@@ -65,6 +65,38 @@ test('one channel never has two unfinished clears', (t) => {
   store.transaction((tx) => tx.clears.saveTarget({ ...target('a'), state: 'failed', failure: { code: 'rejected', discordCode: 10003 } }));
   store.transaction((tx) => tx.clears.insert(clear('b'), [target('b')]));
   assert.deepEqual(store.transaction((tx) => tx.clears.get('a' as EntityId))?.targets[0]?.failure, { code: 'rejected', discordCode: 10003 });
+});
+
+test('clears are listed newest first, in pages, the unfinished apart from the finished', (t) => {
+  const store = openTemporary(t);
+  store.transaction((tx) => {
+    tx.guilds.ensure(large, at);
+    for (const id of ['a', 'b', 'c']) {
+      tx.clears.insert(clear(id), [{ ...target(id), state: 'done' }]);
+      tx.clears.setStatus(id as EntityId, 'finished', at);
+    }
+    tx.clears.insert(clear('d'), [target('d')]);
+  });
+  const list = (finished: boolean, before: string | null, limit: number) => store.transaction((tx) => tx.clears.list(large, finished, before as EntityId | null, limit));
+  assert.deepEqual(list(true, null, 2), ['c', 'b']);
+  assert.deepEqual(list(true, 'b', 2), ['a']);
+  assert.deepEqual(list(false, null, 2), ['d']);
+  assert.deepEqual(store.transaction((tx) => tx.clears.list('1' as Snowflake, false, null, 9)), []);
+});
+
+test('S2.8 a database that cannot be written says so, and works again afterwards', (t) => {
+  const folder = dataFolder(t);
+  const store = open(folder.path);
+  folder.closeFirst(() => store.close());
+  assert.equal(store.writable(), true);
+  const other = new DatabaseSync(join(folder.path, 'bot.sqlite'));
+  folder.closeFirst(() => other.close());
+  other.exec('BEGIN IMMEDIATE');
+  assert.equal(store.writable(), false);
+  assert.throws(() => store.transaction((tx) => tx.guilds.ensure(large, at)), isNotWritable);
+  other.exec('ROLLBACK');
+  assert.equal(store.writable(), true);
+  assert.equal(isNotWritable(new Error('something else')), false);
 });
 
 test('a database from a newer version, or a file that is not one, is refused', (t) => {
