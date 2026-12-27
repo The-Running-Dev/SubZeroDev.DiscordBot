@@ -113,4 +113,24 @@ CREATE INDEX clear_by_schedule ON clear(schedule_id, id) WHERE schedule_id IS NO
   PRIMARY KEY (schedule_id, channel_id)
 );
 `,
+  // What was done to members, or asked to be done.
+  `CREATE TABLE moderation_action (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  member_id TEXT NOT NULL,
+  actor_id TEXT,
+  automatic INTEGER NOT NULL CHECK (automatic IN (0,1)),
+  kind TEXT NOT NULL CHECK (kind IN ('warn','timeout','untimeout','kick','ban','unban')),
+  reason TEXT NOT NULL,
+  duration_ms INTEGER,
+  state TEXT NOT NULL CHECK (state IN ('due','withdrawn','requested','applied','failed','uncertain')),
+  caused_by TEXT REFERENCES moderation_action(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  voided_at INTEGER,
+  voided_by TEXT,
+  CHECK (automatic = 0 OR actor_id IS NULL)
+);
+CREATE UNIQUE INDEX one_due_per_member ON moderation_action(guild_id, member_id) WHERE state = 'due';
+CREATE INDEX action_by_member ON moderation_action(guild_id, member_id, id);
+`,
 ];

@@ -5,6 +5,8 @@ import { type CommandDefinition, type DiscordClient, fitMessage, type Interactio
 import type { Settings, SettingsError } from '../settings/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 import type { Schedules } from '../schedules/index.ts';
+import type { Moderation } from '../moderation/index.ts';
+import { moderationCommands, moderationDefinitions } from './moderation.ts';
 import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated } from './recreate.ts';
 import { scheduleCommands, scheduleDefinition } from './schedule.ts';
 import { readTargets, targetOptions } from './targets.ts';
@@ -16,11 +18,12 @@ export const definitions: CommandDefinition[] = [
     options: [...targetOptions, ...filterOptions, ...methodOptions, { name: skipOption, kind: 'switch', description: 'Start at once, without asking. Deleted messages cannot be brought back.' }],
   },
   scheduleDefinition(manageServer),
+  ...moderationDefinitions,
   { name: 'clears', description: 'Show running and past clears, and stop a running one.', neededPermissions: manageMessages },
   {
     name: 'feature', description: 'Turn a feature of the bot on or off in this server.', neededPermissions: manageServer,
     options: [
-      { name: 'feature', kind: 'text', description: 'Which feature', choices: [{ name: 'clearing', value: 'clearing' }] },
+      { name: 'feature', kind: 'text', description: 'Which feature', choices: [{ name: 'clearing', value: 'clearing' }, { name: 'moderation', value: 'moderation' }] },
       { name: 'state', kind: 'text', description: 'On or off', choices: [{ name: 'on', value: 'on' }, { name: 'off', value: 'off' }] },
     ],
   },
@@ -35,7 +38,7 @@ const channelsNamed = 10;
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
-  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels',
+  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members',
 };
 const list = (permissions: readonly DiscordPermission[]): string => permissions.map((p) => `**${permissionNames[p]}**`).join(', ');
 const counted = (count: number, one: string): string => `${count.toLocaleString('en-US')} ${one}${count === 1 ? '' : 's'}`;
@@ -219,9 +222,9 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; settings: Settings; publicUrl: string; log: Log; about: About }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; settings: Settings; publicUrl: string; log: Log; about: About }
 
-export function registerCommands({ discord, access, clearing, schedules, settings, publicUrl, log, about }: CommandsNeed): void {
+export function registerCommands({ discord, access, clearing, schedules, moderation, settings, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
@@ -250,6 +253,8 @@ export function registerCommands({ discord, access, clearing, schedules, setting
       case 'actorMissing': return `You need ${list(needed(error.capability, discord.guild(actor.guildId)?.channels.get(channel)?.kind))} in ${there} to clear it. Nothing was deleted.`;
       case 'botMissing': return `I need ${list(lacking(error.capability, error.channelId))} in ${there} to clear it. Nothing was deleted.`;
       case 'notInServer': return 'You are not in this server. Nothing was deleted.';
+      // Nothing here acts on a member, so these do not come up.
+      case 'actorOutranked': case 'botOutranked': case 'protectedMember': return 'You may not do that. Nothing was deleted.';
       case 'cannotCheck': return `${unchecked(error.until)} Nothing was deleted. ${tryAgain(error.until)}`;
       case 'unsupportedChannel': return 'I can only clear text and announcement channels, forums, and the chat of voice channels. To clear the channel or forum a thread is in, name it with `channel`. Nothing was deleted.';
       case 'nothingToClear': return 'None of these channels can be cleared. To see why, name one alone with `channel`. Nothing was deleted.';
@@ -283,10 +288,12 @@ export function registerCommands({ discord, access, clearing, schedules, setting
   async function feature(interaction: InteractionView, actor: Actor, given: ReadonlyMap<string, string | number | boolean>): Promise<void> {
     const name = given.get('feature');
     const state = given.get('state');
-    if (name !== 'clearing' || (state !== 'on' && state !== 'off')) return show(interaction, 'Choose both `feature` and `state`. Nothing was changed.');
-    const { revision } = settings.read(actor.guildId, name);
-    const changed = await settings.change(actor, name, { enabled: state === 'on', config: {} }, revision);
+    if ((name !== 'clearing' && name !== 'moderation') || (state !== 'on' && state !== 'off')) return show(interaction, 'Choose both `feature` and `state`. Nothing was changed.');
+    const current = settings.read(actor.guildId, name);
+    // Only the switch changes; what else the feature is set to stays.
+    const changed = await settings.change(actor, name, { enabled: state === 'on', config: current.config }, current.revision);
     if (!changed.ok) return show(interaction, settingsRefusal(changed.error));
+    if (name === 'moderation') return show(interaction, `Moderation is now ${state} in this server.`);
     await show(interaction, state === 'on'
       ? 'Clearing is now on in this server.'
       : 'Clearing is now off in this server. Clears that were running are being stopped; a channel that is already being replaced is finished.');
@@ -389,6 +396,8 @@ export function registerCommands({ discord, access, clearing, schedules, setting
     discord, access, schedules, show, unchecked, fit, permissionList: list, timeZone: (guild) => settings.read(guild, 'general').config.timeZone,
   });
 
+  const moderate = moderationCommands({ discord, access, moderation, show, unchecked, tryAgain, permissionList: list });
+
   discord.on('interaction', async (interaction) => {
     const actor: Actor = { guildId: interaction.guildId, userId: interaction.userId, via: 'command' };
     const { what } = interaction;
@@ -400,7 +409,7 @@ export function registerCommands({ discord, access, clearing, schedules, setting
     const clearId = after('clears:cancel:') as EntityId | null;
     const older = after('clears:after:');
     try {
-      if (await schedule(interaction, actor)) return;
+      if (await schedule(interaction, actor) || await moderate(interaction, actor)) return;
       if (previewId !== undefined) await begin(interaction, actor, previewId as EntityId, Number(expected), 'confirmed');
       else if (clearId !== null) await cancel(interaction, actor, clearId);
       else if (older !== null) await clears(interaction, actor, older);

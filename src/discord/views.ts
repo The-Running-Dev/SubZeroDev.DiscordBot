@@ -2,7 +2,10 @@ import type { ChannelId, GuildId, MessageId, Millis, RoleId, Snowflake, UserId }
 
 export type ClearableKind = 'text' | 'announcement' | 'forum' | 'voice';
 export interface OverwriteView { id: Snowflake; subject: 'role' | 'member'; allow: bigint; deny: bigint }
-export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind | 'category' | 'other'; parentId: ChannelId | null; position: number; overwrites: OverwriteView[] }
+export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind | 'category' | 'other'; parentId: ChannelId | null; position: number; overwrites: OverwriteView[];
+  /** Null: this kind of channel has no slow mode. */
+  slowModeSeconds: number | null;
+}
 /** What a new channel needs to be like this one. `properties` are Discord's own fields for this kind of channel, such as the topic and the slow mode. */
 export interface ChannelSnapshot { name: string; kind: ClearableKind; parentId: ChannelId | null; position: number; overwrites: OverwriteView[]; properties: Record<string, unknown> }
 export interface RoleView { id: RoleId; name: string; position: number; permissions: bigint; managed: boolean }

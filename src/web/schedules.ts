@@ -19,15 +19,15 @@ export interface ScheduleRoutesNeed<Call extends { request: IncomingMessage; url
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel',
-  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels',
+  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members',
 };
-const list = (permissions: DiscordPermission[]): string => permissions.map((p) => permissionNames[p]).join(', ').replace(/, ([^,]*)$/, ' and $1');
+export const list = (permissions: DiscordPermission[]): string => permissions.map((p) => permissionNames[p]).join(', ').replace(/, ([^,]*)$/, ' and $1');
 
 const statuses: Record<(AccessError | ScheduleError)['code'], number> = {
   invalid: 400, unsupportedChannel: 400,
-  actorMissing: 403,
+  actorMissing: 403, actorOutranked: 403, protectedMember: 403,
   notFound: 404, notInServer: 404,
-  botMissing: 409, featureOff: 409,
+  botMissing: 409, botOutranked: 409, featureOff: 409,
   tooMany: 429,
   cannotCheck: 503, notWritable: 503,
 };
@@ -41,7 +41,7 @@ const invalid = {
 };
 
 /** Exactly these keys, or null: what is read in part would be saved as something else than was asked for. */
-function only(given: unknown, ...keys: string[]): Record<string, unknown> | null {
+export function only(given: unknown, ...keys: string[]): Record<string, unknown> | null {
   if (typeof given !== 'object' || given === null || Array.isArray(given)) return null;
   return Object.keys(given).some((key) => !keys.includes(key)) ? null : (given as Record<string, unknown>);
 }
@@ -85,6 +85,8 @@ export function createScheduleRoutes<Call extends { request: IncomingMessage; ur
         return error.capability === 'manageSettings' ? 'You need Manage Server to set up or change repeating clears.' : `You need ${list(needed(error.capability, id === undefined ? undefined : guild.channels.get(id)?.kind))} in every channel it covers.`;
       case 'botMissing': return `I need ${list(access.botLacks(actor.guildId, error.capability, id))} ${there}.`;
       case 'notInServer': return 'You are not in this server.';
+      // Schedules act on no member, so these do not come up.
+      case 'actorOutranked': case 'botOutranked': case 'protectedMember': return 'You may not do that.';
       case 'cannotCheck': return 'Discord is not answering, so your permissions could not be checked. Try again shortly.';
       case 'unsupportedChannel': return 'Choose text or announcement channels, forums, voice channels or categories.';
       case 'invalid': return invalid[error.field];

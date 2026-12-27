@@ -113,6 +113,8 @@ export function scheduleCommands({ discord, access, schedules, timeZone, permiss
         return `You need ${permissionList(needed(error.capability, discord.guild(actor.guildId)?.channels.get(error.channelId ?? here)?.kind))} in ${there(error.channelId)} to set up a repeating clear for it. Nothing was changed.`;
       case 'botMissing': return `I need ${permissionList(access.botLacks(actor.guildId, error.capability, error.channelId))} in ${there(error.channelId)} to clear it. Nothing was changed.`;
       case 'notInServer': return 'You are not in this server. Nothing was changed.';
+      // Nothing here acts on a member, so these do not come up.
+      case 'actorOutranked': case 'botOutranked': case 'protectedMember': return 'You may not do that. Nothing was changed.';
       case 'cannotCheck': return `${unchecked(error.until)} Nothing was changed. Try again shortly.`;
       case 'unsupportedChannel': return `I cannot set up a repeating clear for ${there(error.channelId)}. Name text or announcement channels, forums, voice channels or categories, not threads. Nothing was saved.`;
       case 'invalid': return {

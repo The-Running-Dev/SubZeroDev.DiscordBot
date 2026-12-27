@@ -6,6 +6,7 @@ import type { DiscordClient, GuildView } from '../discord/index.ts';
 import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
 import type { Journal } from '../journal/index.ts';
 import { type ClearingDoor, createClearRoutes } from './clears.ts';
+import { createModerationRoutes, type ModeratingDoor } from './moderation.ts';
 import { createScheduleRoutes, type SchedulingDoor } from './schedules.ts';
 import { type Feature, features, type Settings, type SettingsError } from '../settings/index.ts';
 import { createGate } from './gate.ts';
@@ -17,6 +18,7 @@ export interface WebNeeds {
   journal: Pick<Journal, 'list'>;
   clearing: ClearingDoor;
   schedules: SchedulingDoor;
+  moderation: ModeratingDoor;
   discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
   log: Log;
   publicUrl: string;
@@ -30,7 +32,7 @@ interface Call { request: IncomingMessage; response: ServerResponse; url: URL; c
 const signingInLasts = 10 * 60;
 const signInFailed = "Sign-in didn't work, try again";
 /** What a person may do in a server as a whole. */
-const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel'];
+const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel', 'timeout', 'kick'];
 
 /** More than a request naming every channel a server can have. */
 const longestBody = 16 * 1024;
@@ -39,7 +41,7 @@ const file = (name: string): string => readFileSync(new URL(`static/${name}`, im
 const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Answers everything on the dashboard's port but the health address. */
-export function createWeb({ identity, access, settings, journal, clearing, schedules, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+export function createWeb({ identity, access, settings, journal, clearing, schedules, moderation, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
   const own = new URL(publicUrl);
   const base = `${own.pathname.replace(/\/$/, '')}/`;
   const secure = own.protocol === 'https:';
@@ -51,6 +53,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     '/dashboard.js': { type: 'text/javascript', body: file('dashboard.js') },
     '/clear.js': { type: 'text/javascript', body: file('clear.js') },
     '/schedules.js': { type: 'text/javascript', body: file('schedules.js') },
+    '/moderation.js': { type: 'text/javascript', body: file('moderation.js') },
     '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
   };
 
@@ -209,6 +212,8 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
   const clears = createClearRoutes<Call>({ clearing, access, json, refuse, notFound, body, inServer });
   const scheduled = createScheduleRoutes<Call>({ schedules, access, json, refuse, notFound, body, inServer });
 
+  const moderated = createModerationRoutes<Call>({ moderation, access, json, refuse, notFound, unavailable, body, inServer });
+
   async function showServer(call: Call, actor: Actor, guild: GuildView): Promise<void> {
     const { id: guildId } = guild;
     const channels = [...guild.channels.values()].sort((a, b) => a.position - b.position);
@@ -248,6 +253,10 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
       if (!(await scheduled(call, schedulesOf, schedulesPath))) notFound(call);
       return;
     }
+    const [, membersOf, member = '', act] = /^\/api\/servers\/([^/]+)\/members\/([^/]+)\/(timeout|untimeout|kick)$/.exec(path) ?? [];
+    if (membersOf !== undefined && method === 'POST') return moderated.member(call, membersOf, member, act as 'timeout' | 'untimeout' | 'kick');
+    const [, slowOf, slowChannel = ''] = /^\/api\/servers\/([^/]+)\/channels\/([^/]+)\/slow-mode$/.exec(path) ?? [];
+    if (slowOf !== undefined && method === 'PUT') return moderated.slowMode(call, slowOf, slowChannel);
     const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log)(?:\/([^/]+))?)?$/.exec(path) ?? [];
     if (method === 'PUT' && server !== undefined && section === 'settings') {
       const feature = features.find((one) => one === part);
