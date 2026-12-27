@@ -1,4 +1,4 @@
-import { type Access, type AccessError, kickMembers, manageChannels, needed, timeoutMembers } from '../access/index.ts';
+import { type Access, type AccessError, banMembers, kickMembers, manageChannels, needed, timeoutMembers } from '../access/index.ts';
 import type { Actor, ChannelId, EntityId, GuildId, Millis, UserId } from '../core/index.ts';
 import type { CommandDefinition, DiscordClient, DiscordError, InteractionView, OutgoingMessage } from '../discord/index.ts';
 import { type ActionView, durationText, longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
@@ -24,6 +24,10 @@ export const moderationDefinitions: CommandDefinition[] = [
   },
   { name: 'untimeout', description: 'End the timeout of a member.', neededPermissions: timeoutMembers, options: [member, reason] },
   { name: 'kick', description: 'Remove a member from the server. They can join again.', neededPermissions: kickMembers, options: [member, reason] },
+  {
+    name: 'ban', description: 'Ban someone, for good or for a set time.', neededPermissions: banMembers,
+    options: [member, { name: 'duration', kind: 'text', description: 'How long, like 30m or 7d. 1 minute to 5 years. Without this, for good.' }, reason],
+  },
   {
     name: 'slowmode', description: 'Limit how often each member can write in a channel.', neededPermissions: manageChannels,
     options: [
@@ -110,6 +114,7 @@ export function moderationCommands({ discord, access, moderation, show, moderati
         : `Slow mode takes 0 to ${longestSlowModeSeconds.toLocaleString('en-US')} seconds; 0 turns it off. Nothing was changed.`;
       case 'reasonTooLong': return `A reason can have at most ${longestReason} characters. Nothing was done.`;
       case 'notTimedOut': return `${target} has no timeout. Nothing was done.`;
+      case 'alreadyBanned': return `${target} is already banned, and not by me, so a ban of mine could later lift that one. Nothing was changed. Lift it in Discord first.`;
       case 'notWarning': return 'Only a warning can be voided. Nothing was changed.';
       case 'unsupportedChannel': return 'Slow mode can be set on text, voice, stage, forum and media channels. Nothing was changed.';
       case 'notFound': return `${target} is not in this server. Nothing was done.`;
@@ -197,6 +202,22 @@ export function moderationCommands({ discord, access, moderation, show, moderati
       const warned = await moderation.warn(actor, who, why);
       await show(interaction, !warned.ok ? refusal(warned.error, actor, target)
         : `Warned ${target}. They now have ${warned.value.activeWarnings} active warning${warned.value.activeWarnings === 1 ? '' : 's'}.`);
+      return true;
+    }
+    if (what.name === 'ban') {
+      const duration = given.get('duration');
+      const banned = await moderation.ban(actor, who, duration === undefined ? null : readDuration(String(duration)), why);
+      if (!banned.ok) {
+        await show(interaction, banned.error.code === 'invalidDuration'
+          ? 'Give a `duration` from 1 minute to 5 years (1826 days), like `30m` or `7d`, or none to ban for good. Nothing was done.'
+          : refusal(banned.error, actor, target));
+        return true;
+      }
+      const { standing, durationMs, at } = banned.value;
+      const until = durationMs === null ? null : moment((at + durationMs) as Millis);
+      await show(interaction, standing
+        ? `${target} was already banned by me. ${until === null ? 'The ban is now permanent.' : `I will now lift it ${until}.`} Discord's ban list still shows the first reason and end.`
+        : until === null ? `Banned ${target} for good.` : `Banned ${target} for ${durationText(durationMs ?? 0)}. I will lift the ban ${until}.`);
       return true;
     }
     const done = what.name === 'timeout' ? await moderation.timeout(actor, who, readDuration(String(given.get('duration') ?? '')), why)

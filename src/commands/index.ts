@@ -38,7 +38,7 @@ const channelsNamed = 10;
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
-  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members',
+  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members',
 };
 const list = (permissions: readonly DiscordPermission[]): string => permissions.map((p) => `**${permissionNames[p]}**`).join(', ');
 const counted = (count: number, one: string): string => `${count.toLocaleString('en-US')} ${one}${count === 1 ? '' : 's'}`;

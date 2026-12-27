@@ -19,7 +19,7 @@ export interface ScheduleRoutesNeed<Call extends { request: IncomingMessage; url
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel',
-  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members',
+  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members',
 };
 export const list = (permissions: DiscordPermission[]): string => permissions.map((p) => permissionNames[p]).join(', ').replace(/, ([^,]*)$/, ' and $1');
 

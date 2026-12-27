@@ -5,7 +5,7 @@ import type { GuildView } from '../discord/index.ts';
 import { longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
 import { list, only } from './schedules.ts';
 
-export type ModeratingDoor = Pick<Moderation, 'timeout' | 'removeTimeout' | 'kick' | 'setSlowMode' | 'warn' | 'voidWarning' | 'history'>;
+export type ModeratingDoor = Pick<Moderation, 'timeout' | 'removeTimeout' | 'kick' | 'ban' | 'setSlowMode' | 'warn' | 'voidWarning' | 'history'>;
 
 /** What the routes need from the server they are part of. */
 export interface ModerationRoutesNeed<Call extends { request: IncomingMessage; url: URL }> {
@@ -23,7 +23,7 @@ const statuses: Record<(AccessError | ModerationError)['code'], number> = {
   invalidDuration: 400, reasonTooLong: 400, unsupportedChannel: 400,
   actorMissing: 403, actorOutranked: 403, protectedMember: 403,
   notFound: 404, notInServer: 404,
-  botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409, notWarning: 409,
+  botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409, notWarning: 409, alreadyBanned: 409,
   notApplied: 502,
   cannotCheck: 503, notWritable: 503,
 };
@@ -50,6 +50,7 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
         : `Slow mode takes 0 to ${longestSlowModeSeconds.toLocaleString('en-US')} seconds; 0 turns it off. Nothing was changed.`;
       case 'reasonTooLong': return `A reason can have at most ${longestReason} characters. Nothing was done.`;
       case 'notTimedOut': return 'That member has no timeout. Nothing was done.';
+      case 'alreadyBanned': return 'That user is already banned, and not by the bot, so a ban of its own could later lift that one. Nothing was changed. Lift it in Discord first.';
       case 'notWarning': return 'Only a warning can be voided. Nothing was changed.';
       case 'unsupportedChannel': return 'Slow mode can be set on text, voice, stage, forum and media channels. Nothing was changed.';
       case 'notFound': return 'That member is not in this server. Nothing was done.';
@@ -78,17 +79,27 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
 
   return {
     /** `POST .../members/:member/:what`. */
-    async member(call: Call, server: string, member: string, what: 'warn' | 'timeout' | 'untimeout' | 'kick'): Promise<void> {
-      const given = only(await body(call), 'reason', ...(what === 'timeout' ? ['durationMs'] : []));
+    async member(call: Call, server: string, member: string, what: 'warn' | 'timeout' | 'untimeout' | 'kick' | 'ban'): Promise<void> {
+      const given = only(await body(call), 'reason', ...(what === 'timeout' || what === 'ban' ? ['durationMs'] : []));
       const reason = given?.reason ?? '';
       const who = parseSnowflake(member) as UserId | null;
       if (given === null || typeof reason !== 'string') return refuse(call, 400, 'invalid', notARequest);
       if (who === null) return notFound(call);
       const durationMs = typeof given.durationMs === 'number' ? given.durationMs : Number.NaN;
       // Both the member and the person asking are fetched from Discord.
-      await inServer(call, server, async (actor, guild) => reply(call, actor, guild, await (what === 'warn' ? moderation.warn(actor, who, reason.trim())
-        : what === 'timeout' ? moderation.timeout(actor, who, durationMs, reason.trim())
-        : what === 'untimeout' ? moderation.removeTimeout(actor, who, reason.trim()) : moderation.kick(actor, who, reason.trim()))), 2);
+      await inServer(call, server, async (actor, guild) => {
+        if (what !== 'ban') {
+          return reply(call, actor, guild, await (what === 'warn' ? moderation.warn(actor, who, reason.trim())
+            : what === 'timeout' ? moderation.timeout(actor, who, durationMs, reason.trim())
+            : what === 'untimeout' ? moderation.removeTimeout(actor, who, reason.trim()) : moderation.kick(actor, who, reason.trim())));
+        }
+        // No duration bans for good.
+        const banned = await moderation.ban(actor, who, given.durationMs === undefined ? null : durationMs, reason.trim());
+        if (!banned.ok && banned.error.code === 'invalidDuration') {
+          return refuse(call, 400, 'invalidDuration', 'A temporary ban is from 1 minute to 5 years (1826 days). Nothing was done.');
+        }
+        reply(call, actor, guild, banned);
+      }, 2);
     },
 
     /** `GET .../history?member=&after=`. */

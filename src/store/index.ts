@@ -14,7 +14,7 @@ export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
 export type { LogRow } from './log.ts';
-export type { ActionKind, ActionRow, ActionState, StoredAction } from './moderation.ts';
+export type { ActionKind, ActionRow, ActionState, PendingUnban, StoredAction } from './moderation.ts';
 export type { ScheduleRow, StoredRepeat } from './schedules.ts';
 export type { SessionRow } from './sessions.ts';
 export type { SettingRow } from './settings.ts';

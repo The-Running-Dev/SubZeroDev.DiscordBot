@@ -133,4 +133,15 @@ CREATE INDEX clear_by_schedule ON clear(schedule_id, id) WHERE schedule_id IS NO
 CREATE UNIQUE INDEX one_due_per_member ON moderation_action(guild_id, member_id) WHERE state = 'due';
 CREATE INDEX action_by_member ON moderation_action(guild_id, member_id, id);
 `,
+  `CREATE TABLE pending_unban (
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  member_id TEXT NOT NULL,
+  action_id TEXT REFERENCES moderation_action(id) ON DELETE SET NULL,
+  ban_ref TEXT NOT NULL, -- found in the ban's reason in Discord
+  due_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, member_id)
+);
+`,
 ];

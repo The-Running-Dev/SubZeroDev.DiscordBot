@@ -7,6 +7,7 @@ import { begin, program, until } from '../testing/bot.ts';
 import { browser, type Running } from '../testing/browser.ts';
 
 const kickMembers = 1n << 1n;
+const banMembers = 1n << 2n;
 const manageChannels = 1n << 4n;
 const view = 1n << 10n;
 const timeoutMembers = 1n << 40n;
@@ -14,11 +15,11 @@ const owner = '700' as Snowflake;
 /** Ranks like the moderator and the bot. */
 const peer = '510' as Snowflake;
 
-/** The bot, with a moderator who may time out, kick and set slow mode. */
-async function running(t: TestContext) {
-  const bot = await begin(t);
+/** The bot, with a moderator who may time out, kick, ban and set slow mode. */
+async function running(t: TestContext, limits?: Parameters<typeof begin>[2]) {
+  const bot = await begin(t, {}, limits);
   const { discord } = bot;
-  const may = (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | kickMembers | manageChannels | view | timeoutMembers;
+  const may = (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | kickMembers | banMembers | manageChannels | view | timeoutMembers;
   discord.rolePermissions.set(discord.moderatorRole, may);
   discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
   discord.memberRoles.set(peer, [discord.moderatorRole]);
@@ -41,7 +42,7 @@ const entries = (bot: Running) => query(bot, "SELECT summary, details FROM log_e
 const sent = ({ discord }: Running) => discord.requests.filter((r) => (r.method === 'PATCH' || r.method === 'DELETE') && /^\/(guilds\/\d+\/members|channels)\/\d+$/.test(r.path));
 const said = async (bot: Running, command: string, options: Record<string, string | number>, user: Snowflake = bot.discord.moderator) => (await bot.ask(user, command, options)).reply;
 
-const all = (member: Snowflake): [string, Record<string, string>][] => [['timeout', { member, duration: '10m' }], ['untimeout', { member }], ['kick', { member }]];
+const all = (member: Snowflake): [string, Record<string, string>][] => [['timeout', { member, duration: '10m' }], ['untimeout', { member }], ['kick', { member }], ['ban', { member }]];
 
 test('S15.1 a timeout, its end and a kick take effect, each with a record and a log entry', async (t) => {
   const bot = await running(t);
@@ -244,7 +245,7 @@ test('S15 each action needs its own permission, of the person and of the bot', a
     discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
   };
   for (const [command, options] of all(discord.member)) {
-    assert.match((await said(bot, command, options, discord.member)).text, /You need .*(Timeout|Kick) Members.*Nothing was done\./, command);
+    assert.match((await said(bot, command, options, discord.member)).text, /You need .*(Timeout|Kick|Ban) Members.*Nothing was done\./, command);
   }
   // The bot holds the same role as the moderator, and is left without it first.
   const botHolds = (roles: Snowflake[]) => {
@@ -253,7 +254,7 @@ test('S15 each action needs its own permission, of the person and of the bot', a
   };
   botHolds([]);
   for (const [command, options] of all(discord.member)) {
-    assert.match((await said(bot, command, options)).text, /I need .*(Timeout|Kick) Members.*Nothing was done\./, command);
+    assert.match((await said(bot, command, options)).text, /I need .*(Timeout|Kick|Ban) Members.*Nothing was done\./, command);
   }
   botHolds([discord.moderatorRole]);
   give(view | kickMembers);
@@ -303,7 +304,6 @@ test('S15.7 the dashboard refuses those without rights, hidden channels and othe
   assert.deepEqual(records(bot).map((one) => [one.state, one.reason]), [['applied', 'bad \ufffd text']]);
 });
 
-const banMembers = 1n << 2n;
 const manageServer = 1n << 5n;
 const serverB = '2000' as Snowflake;
 
@@ -575,4 +575,228 @@ test('S16.3 with moderation off the history is read, and nothing is offered to v
   assert.match((await said(bot, 'warn', { member: discord.member, reason: 'now' })).text, /Moderation is turned off/);
   const answer = await (await dashboard(bot)).post(`/warnings/${id(bot, 'earlier')}/void`);
   assert.equal(answer.body.code, 'featureOff');
+});
+
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+const banSent = ({ discord }: Running) => discord.requests.filter((r) => r.method !== 'GET' && /^\/guilds\/\d+\/bans\/\d+$/.test(r.path));
+const pending = (bot: Running) => query(bot, 'SELECT member_id, due_at, attempts FROM pending_unban');
+const ban = async (bot: Running, options: Record<string, string> = {}, user: Snowflake = bot.discord.moderator) =>
+  (await said(bot, 'ban', { member: bot.discord.member, ...options }, user)).text;
+/** Lets this much time pass on Discord's side. The bot learns the time from the next interaction. */
+async function later(bot: Running, ms: number): Promise<void> {
+  bot.discord.advance(ms);
+  await said(bot, 'history', {});
+}
+const lifted = (bot: Running) => until('the ban to be lifted', () => !bot.discord.bans.has(bot.discord.member), 10_000);
+const logged = (bot: Running, summary: string) => entries(bot).filter((one) => one.summary === summary).length;
+
+test('S17.1 a ban for a minute shows its end in Discord and is lifted when it has passed', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const before = discord.now();
+  assert.match(await ban(bot, { duration: '1m', reason: 'spam' }), new RegExp(`^Banned <@${discord.member}> for 1 minute\\. I will lift the ban <t:\\d+:f>\\.$`));
+  assert.match(discord.bans.get(discord.member) ?? '', /^spam, until \d{4}-\d\d-\d\d \d\d:\d\d UTC \(ref [0-9a-z]{10}\)$/);
+  const due = pending(bot)[0]?.due_at as number;
+  assert.ok(due - before > 50_000 && due - before < 70_000, String(due - before));
+
+  await later(bot, 30_000);
+  await new Promise((done) => setTimeout(done, 100));
+  assert.equal(discord.bans.has(discord.member), true, 'not before its end');
+  await later(bot, 31_000);
+  await lifted(bot);
+  await until('the record', () => records(bot)[1]?.state === 'applied' && pending(bot).length === 0);
+  assert.deepEqual(records(bot), [
+    { kind: 'ban', state: 'applied', member_id: discord.member, actor_id: discord.moderator, reason: 'spam', duration_ms: minute },
+    { kind: 'unban', state: 'applied', member_id: discord.member, actor_id: null, reason: '', duration_ms: null },
+  ]);
+  assert.equal(logged(bot, 'A member was banned'), 1);
+  assert.equal(logged(bot, 'A temporary ban was lifted'), 1);
+  assert.deepEqual(banSent(bot).map((r) => r.method), ['PUT', 'DELETE']);
+});
+
+test('S17.2 the end is saved before the ban is sent, and a ban that fails leaves none', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  let saved = 0;
+  discord.intercept = (request) => {
+    if (request.method !== 'PUT' || !request.path.includes('/bans/')) return null;
+    saved = pending(bot).length;
+    return { status: 403, body: { code: 50013, message: 'refused' } };
+  };
+  assert.match(await ban(bot, { duration: '1h' }), /would not let me do that.*Nothing was changed/);
+  assert.equal(saved, 1);
+  assert.deepEqual(pending(bot), []);
+  assert.deepEqual(records(bot).map((one) => one.state), ['failed']);
+
+  // Nobody knows whether this one happened, so the end stays.
+  discord.intercept = (request) => (request.method === 'PUT' && request.path.includes('/bans/') ? { status: 500, body: {} } : null);
+  assert.match(await ban(bot, { duration: '1h' }), /may or may not have been done/);
+  assert.equal(pending(bot).length, 1);
+  assert.deepEqual(records(bot).map((one) => one.state), ['failed', 'uncertain']);
+});
+
+test('S17.2 a program killed while banning keeps the end and finds out whether the ban is there', async (t) => {
+  for (const happened of [true, false]) {
+    await t.test(happened ? 'it is' : 'it is not', async (t) => {
+      const bot = await running(t);
+      const { discord, folder } = bot;
+      await bot.stop();
+      const run = await program(discord, folder);
+      discord.intercept = (request) => (request.method === 'PUT' && request.path.includes('/bans/') ? new Promise(() => {}) : null);
+      discord.command(discord.moderator, 'ban', { member: discord.member, duration: '1h' });
+      await until('the ban', () => banSent(bot).length === 1, 20_000);
+      await run.kill();
+      assert.deepEqual(records(bot).map((one) => one.state), ['requested']);
+      assert.equal(pending(bot).length, 1);
+      if (happened) discord.bans.set(discord.member, banSent(bot)[0]?.reason ?? null);
+
+      discord.intercept = () => null;
+      discord.requests.length = 0;
+      await bot.start();
+      await until('the record to be settled', () => records(bot)[0]?.state === (happened ? 'applied' : 'uncertain'));
+      await until('the end', () => pending(bot).length === (happened ? 1 : 0));
+      assert.deepEqual(banSent(bot), [], 'not asked again');
+    });
+  }
+});
+
+test('S17.3 a second ban changes the end or removes it, and sends nothing', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await ban(bot, { duration: '1h', reason: 'first' });
+  const shown = discord.bans.get(discord.member);
+  const end = () => pending(bot)[0]?.due_at as number;
+  const first = end();
+
+  assert.match(await ban(bot, { duration: '2d' }), /was already banned by me\. I will now lift it <t:\d+:f>\. Discord's ban list still shows the first reason and end\./);
+  assert.ok(end() - first > 2 * day - 2 * hour);
+  assert.match(await ban(bot), /was already banned by me\. The ban is now permanent\./);
+  assert.deepEqual(pending(bot), []);
+  // A permanent ban of the bot's own is still the bot's own.
+  assert.match(await ban(bot, { duration: '5m' }), /was already banned by me\. I will now lift it/);
+  assert.equal(pending(bot).length, 1);
+  assert.equal(discord.bans.get(discord.member), shown);
+  assert.equal(banSent(bot).length, 1);
+  assert.equal(logged(bot, 'The end of a ban was changed'), 2);
+  assert.equal(logged(bot, 'A ban was made permanent'), 1);
+
+  await later(bot, 6 * minute);
+  await lifted(bot);
+});
+
+test('S17.4 a ban that someone else placed is left as it is', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (const theirs of ['placed by hand', null]) {
+    discord.bans.set(discord.member, theirs);
+    for (const options of [{}, { duration: '1h' }] as Record<string, string>[]) {
+      assert.match(await ban(bot, options), /already banned, and not by me.*Nothing was changed/);
+    }
+    assert.equal(discord.bans.get(discord.member), theirs);
+  }
+  assert.deepEqual(banSent(bot), []);
+  assert.deepEqual(records(bot), []);
+  assert.deepEqual(pending(bot), []);
+});
+
+test('S17.5 a ban placed again by hand is still there after the end, and the log says so', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await ban(bot, { duration: '1m' });
+  discord.bans.set(discord.member, 'again, by hand');
+  await later(bot, 2 * minute);
+  await until('the log entry', () => logged(bot, 'A ban that someone else placed was left in place') === 1);
+  assert.equal(discord.bans.get(discord.member), 'again, by hand');
+  assert.deepEqual(pending(bot), []);
+  assert.deepEqual(banSent(bot).map((r) => r.method), ['PUT']);
+});
+
+test('S17.6 a ban that ended while the bot was off is lifted at the next start', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await ban(bot, { duration: '1m' });
+  await bot.stop();
+  discord.advance(hour);
+  await bot.start();
+  await lifted(bot);
+});
+
+test('S17.6 a refused lift is tried hourly, and logged the first time and then daily', async (t) => {
+  // An hour passes here in a moment, so the wait after many refusals must be as short.
+  const bot = await running(t, { second: 5, refusals: 50 });
+  const { discord } = bot;
+  await ban(bot, { duration: '1m' });
+  discord.intercept = (request) => (request.method === 'DELETE' && request.path.includes('/bans/') ? { status: 403, body: { code: 50013, message: 'refused' } } : null);
+  const tried = (times: number) => until(`${times} attempts`, () => pending(bot)[0]?.attempts === times, 10_000);
+  const failures = () => logged(bot, 'A temporary ban could not be lifted');
+  await later(bot, 2 * minute);
+  await tried(1);
+  await later(bot, 30 * minute);
+  await new Promise((done) => setTimeout(done, 100));
+  assert.equal(banSent(bot).filter((r) => r.method === 'DELETE').length, 1, 'not again within the hour');
+  assert.equal(failures(), 1);
+
+  await later(bot, 31 * minute);
+  await tried(2);
+  for (let times = 3; times <= 24; times += 1) {
+    await later(bot, hour + minute);
+    await tried(times);
+  }
+  assert.equal(failures(), 1);
+  await later(bot, hour + minute);
+  await tried(25);
+  assert.equal(failures(), 2);
+  assert.deepEqual(records(bot).map((one) => one.kind), ['ban'], 'an attempt that changed nothing is not kept');
+
+  discord.intercept = () => null;
+  await later(bot, hour + minute);
+  await lifted(bot);
+  await until('the record', () => records(bot)[1]?.state === 'applied' && pending(bot).length === 0);
+});
+
+test('S17.7 a permanent ban stays, and a duration under 1 minute or over 5 years is refused', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (const duration of ['59s', '1827d', 'a while']) {
+    assert.equal(await ban(bot, { duration }), 'Give a `duration` from 1 minute to 5 years (1826 days), like `30m` or `7d`, or none to ban for good. Nothing was done.', duration);
+  }
+  assert.deepEqual(banSent(bot), []);
+  assert.deepEqual(records(bot), []);
+
+  assert.equal(await ban(bot, { reason: 'for good' }), `Banned <@${discord.member}> for good.`);
+  assert.match(discord.bans.get(discord.member) ?? '', /^for good \(ref [0-9a-z]{10}\)$/);
+  assert.deepEqual(pending(bot), []);
+  await later(bot, 2000 * day);
+  await new Promise((done) => setTimeout(done, 100));
+  assert.equal(discord.bans.has(discord.member), true);
+
+  assert.match((await said(bot, 'ban', { member: '999', duration: '1826d' })).text, /^Banned <@999> for /, 'someone who is not in the server can be banned');
+});
+
+test('S17 the dashboard bans for good or for a time, with the same refusals', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const web = await dashboard(bot);
+  const post = async (member: Snowflake, body: object) => {
+    const got = await web.post(`/members/${member}/ban`, body);
+    return { status: got.status, code: got.body.code as string | undefined, body: got.body };
+  };
+  assert.deepEqual((await post(discord.member, { durationMs: 1000 })).code, 'invalidDuration');
+  assert.deepEqual((await post(discord.member, { durationMs: 'long' })).code, 'invalidDuration');
+  assert.deepEqual((await post(peer, {})).code, 'actorOutranked');
+  discord.bans.set('999' as Snowflake, 'by hand');
+  assert.deepEqual([(await post('999' as Snowflake, {})).status, (await post('999' as Snowflake, {})).code], [409, 'alreadyBanned']);
+  assert.deepEqual(banSent(bot), []);
+
+  const made = await post(discord.member, { durationMs: hour, reason: 'from the web' });
+  assert.deepEqual([made.status, made.body.kind, made.body.standing, made.body.durationMs], [200, 'ban', false, hour]);
+  const again = await post(discord.member, {});
+  assert.deepEqual([again.status, again.body.standing, again.body.durationMs], [200, true, null]);
+  assert.deepEqual(pending(bot), []);
+
+  const page = browser(bot);
+  await page.signIn(discord.moderator, [discord.guildId]);
+  assert.ok(JSON.parse((await page.open(`/api/servers/${discord.guildId}`)).text).may.includes('ban'));
 });

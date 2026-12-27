@@ -262,7 +262,7 @@ Acceptance:
 Out of scope: automatic punishments, warnings that expire
 
 ## S17 — Bans that can end by themselves
-Status: todo
+Status: done
 Delivers: Moderators can ban a member for good or for a set time, and the bot lifts only bans it placed.
 Touches: store, discord, moderation, commands, web, app
 Depends on: S16

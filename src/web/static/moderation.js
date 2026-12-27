@@ -1,4 +1,4 @@
-// The dashboard's part for warnings, timeouts, kicks, the history and slow mode. Who may do what is judged by the server; this only asks and shows.
+// The dashboard's part for warnings, timeouts, kicks, bans, the history and slow mode. Who may do what is judged by the server; this only asks and shows.
 // Names that come from Discord go into the page as text only.
 
 const units = [['60000', 'minutes'], ['3600000', 'hours'], ['86400000', 'days']];
@@ -25,7 +25,7 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
     for (const button of buttons) button.disabled = true;
     try {
       const answer = await ask(`api/servers/${server}/${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      say(answer.status === 200 ? done : answer.body.message);
+      say(answer.status !== 200 ? answer.body.message : typeof done === 'function' ? done(answer.body) : done);
       if (answer.status === 200) made = answer.body;
     } catch {
       say('The dashboard cannot be reached. It may or may not have been done.');
@@ -67,7 +67,20 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
   if (may.includes('kick')) {
     const kick = button('Kick');
     kick.addEventListener('click', () => onMember('kick', {}, 'Kicked.'));
-    onMembers.push(kick);
+    onMembers.push(kick, ' ');
+  }
+  if (may.includes('ban')) {
+    const lasts = element('input', [], { type: 'text', name: 'banAmount', inputmode: 'numeric' });
+    const of = element('select', units.map(([value, text]) => element('option', text, { value })), { name: 'banUnit' });
+    of.value = '86400000';
+    const ban = button('Ban');
+    ban.addEventListener('click', () => {
+      const given = lasts.value.trim();
+      if (given !== '' && !/^\d+$/.test(given)) return say('Give a whole number for how long the ban lasts, or leave it empty to ban for good.');
+      return onMember('ban', given === '' ? {} : { durationMs: Number(given) * Number(of.value) },
+        ({ standing }) => (standing ? 'The end of the ban was changed. Discord\u2019s ban list still shows the first reason and end.' : 'Banned.'));
+    });
+    onMembers.push(element('p', element('label', ['Ban for (empty bans for good) ', lasts, ' ', of])), ban);
   }
   const members = onMembers.length === 0 ? null : element('div', [
     element('p', labelled('Member ID', member)),

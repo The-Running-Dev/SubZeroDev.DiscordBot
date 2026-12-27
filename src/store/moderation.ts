@@ -10,6 +10,11 @@ export interface ActionRow {
 /** A record as it is now; `voidedBy` is null once that person's data was erased. */
 export interface StoredAction extends ActionRow { voidedAt: Millis | null; voidedBy: UserId | null }
 
+/** A ban with an end. `banRef` is what the bot wrote into the ban's reason in Discord. */
+export interface PendingUnban {
+  guildId: GuildId; memberId: UserId; actionId: EntityId | null; banRef: string; dueAt: Millis; attempts: number; nextAttemptAt: Millis;
+}
+
 /** Only `moderation` uses these. */
 export interface ModerationQueries {
   insert(action: ActionRow): void;
@@ -25,6 +30,16 @@ export interface ModerationQueries {
   voidWarning(guild: GuildId, id: EntityId, at: Millis, by: UserId): boolean;
   /** How many of the member's warnings count. */
   activeWarnings(guild: GuildId, member: UserId): number;
+  /** Removes a record that says nothing a later one will not. */
+  forget(id: EntityId): void;
+  /** Whether a ban record of the member carries this reference: the last characters of its ID. */
+  placedBan(guild: GuildId, member: UserId, ref: string): boolean;
+  pendingUnban(guild: GuildId, member: UserId): PendingUnban | undefined;
+  /** Replaces the member's pending unban, if there is one. */
+  putPendingUnban(pending: PendingUnban): void;
+  deletePendingUnban(guild: GuildId, member: UserId): void;
+  /** Those whose next attempt is due at `now`, or all of them, the longest overdue first. */
+  pendingUnbans(now?: Millis): PendingUnban[];
 }
 
 export function moderationQueries(db: DatabaseSync): ModerationQueries {
@@ -44,7 +59,33 @@ export function moderationQueries(db: DatabaseSync): ModerationQueries {
     state: row.state as ActionState, causedBy: row.caused_by as EntityId | null, createdAt: row.created_at as Millis,
   });
   const stored = (row: Record<string, unknown>): StoredAction => ({ ...action(row), voidedAt: row.voided_at as Millis | null, voidedBy: row.voided_by as UserId | null });
+  const forget = db.prepare('DELETE FROM moderation_action WHERE id = ?');
+  const placed = db.prepare("SELECT 1 FROM moderation_action WHERE guild_id = ? AND member_id = ? AND kind = 'ban' AND substr(id, -length(?)) = ?");
+  const due = 'guild_id, member_id, action_id, ban_ref, due_at, attempts, next_attempt_at';
+  const onePending = db.prepare(`SELECT ${due} FROM pending_unban WHERE guild_id = ? AND member_id = ?`);
+  const putPending = db.prepare(`INSERT OR REPLACE INTO pending_unban (${due}) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const dropPending = db.prepare('DELETE FROM pending_unban WHERE guild_id = ? AND member_id = ?');
+  const duePending = db.prepare(`SELECT ${due} FROM pending_unban WHERE ? IS NULL OR next_attempt_at <= ? ORDER BY next_attempt_at, guild_id, member_id`);
+  const pending = (row: Record<string, unknown>): PendingUnban => ({
+    guildId: row.guild_id as GuildId, memberId: row.member_id as UserId, actionId: row.action_id as EntityId | null, banRef: row.ban_ref as string,
+    dueAt: row.due_at as Millis, attempts: row.attempts as number, nextAttemptAt: row.next_attempt_at as Millis,
+  });
   return {
+    forget: (id) => {
+      forget.run(id);
+    },
+    placedBan: (guild, member, ref) => placed.get(guild, member, ref, ref) !== undefined,
+    pendingUnban: (guild, member) => {
+      const row = onePending.get(guild, member);
+      return row && pending(row);
+    },
+    putPendingUnban: (p) => {
+      putPending.run(p.guildId, p.memberId, p.actionId, p.banRef, p.dueAt, p.attempts, p.nextAttemptAt);
+    },
+    deletePendingUnban: (guild, member) => {
+      dropPending.run(guild, member);
+    },
+    pendingUnbans: (now) => duePending.all(now ?? null, now ?? null).map(pending),
     get: (guild, id) => {
       const row = get.get(guild, id);
       return row && stored(row);
