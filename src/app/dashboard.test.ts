@@ -139,8 +139,90 @@ test('a person sees of a server only the channels they could see in Discord', as
   assert.ok(moderator.channels.some((c) => c.id === hidden.id));
   assert.ok(!member.channels.some((c) => c.id === hidden.id));
   assert.ok(member.channels.some((c) => c.id === discord.channelId));
+  // A channel can be open inside a category that is not: then the answer says nothing of that category.
+  const secrets = discord.addChannel('secrets', { type: 4, overwrites: hidden.overwrites });
+  const inside = discord.addChannel('open-inside', { parentId: secrets.id });
+  const parentFor = async (user: Snowflake) => {
+    const answered = await seen(user);
+    return (answered.channels as { id: string; parentId: string | null }[]).find((c) => c.id === inside.id)?.parentId;
+  };
+  await until('the new channels', async () => (await parentFor(discord.moderator)) === secrets.id);
+  assert.equal(await parentFor(discord.member), null);
+  assert.ok(!JSON.stringify(await seen(discord.member)).includes(secrets.id));
   assert.deepEqual(moderator.roles.map((r) => r.name), ['Helper', 'Moderator']);
   assert.deepEqual([moderator.may, member.may], [['clearInPlace', 'deleteThreads'], []]);
+});
+
+/** Keeps Discord from answering what `path` picks, until released. */
+function holding({ discord }: Running, path: (path: string) => boolean): () => void {
+  let release = () => {};
+  const held = new Promise<null>((resolve) => { release = () => resolve(null); });
+  discord.intercept = (seen) => (path(seen.path) ? held : null);
+  return () => release();
+}
+
+test('a flood of sign-ins cannot keep Discord busy: few are under way at once, few start a second, the rest are turned away at once', async (t) => {
+  const running = await begin(t);
+  const { discord } = running;
+  const exchanges = () => discord.requests.filter((r) => r.path === '/oauth2/token').length;
+  // Nobody has to be signed in for this: a made-up cookie that says what the address says is accepted.
+  const forged = Buffer.from(JSON.stringify(['x', '/'])).toString('base64url');
+  let turnedAway = 0;
+  const send = async () => {
+    const answer = await fetch(`${running.address()}/auth/callback?code=junk&state=x`, { redirect: 'manual', headers: { cookie: `sign-in=${forged}` } });
+    if (answer.status === 429) turnedAway += 1;
+    return { status: answer.status, text: await answer.text() };
+  };
+  const started = performance.now();
+  const release = holding(running, (path) => path === '/oauth2/token');
+  const atOnce = Array.from({ length: 30 }, send);
+  await until('all but four turned away', () => turnedAway === 26);
+  release();
+  const answers = await Promise.all(atOnce);
+  // Only the four that were let in ever reached Discord.
+  assert.equal(exchanges(), 4);
+  assert.match(answers.find((one) => one.status === 429)?.text ?? '', /Try again in a moment/);
+  // One after another now: after a first burst only one more starts each second.
+  turnedAway = 0;
+  for (let at = 0; at < 60; at += 1) await send();
+  const most = 20 + Math.ceil((performance.now() - started) / 1000);
+  assert.ok(exchanges() >= 20 && exchanges() <= most, `${exchanges()} exchanges, at most ${most} expected`);
+  assert.ok(turnedAway > 0);
+});
+
+test('a signed-in person cannot keep Discord busy either: of many questions at once, most are turned away', async (t) => {
+  const running = await begin(t);
+  const person = browser(running);
+  await person.signIn();
+  let turnedAway = 0;
+  const release = holding(running, (path) => path.includes('/members/'));
+  const atOnce = Array.from({ length: 20 }, async () => {
+    const answer = await person.open(`/api/servers/${running.discord.guildId}`);
+    if (answer.status === 429) turnedAway += 1;
+    return answer;
+  });
+  await until('all but eight turned away', () => turnedAway === 12);
+  release();
+  const answers = await Promise.all(atOnce);
+  assert.equal(answers.filter((one) => one.status === 200).length, 8);
+  assert.equal(answers.find((one) => one.status === 429)?.json().code, 'tooMany');
+});
+
+test('a list of many servers counts for as many questions as it has servers', async (t) => {
+  const running = await begin(t);
+  const { discord } = running;
+  const others = Array.from({ length: 9 }, (_, at) => String(200 + at) as Snowflake);
+  for (const id of others) discord.invite(id);
+  const person = browser(running);
+  await person.signIn(discord.moderator, [discord.guildId, ...others]);
+  await until('ten servers', async () => (await person.servers()).length === 10);
+  const started = performance.now();
+  const statuses: number[] = [];
+  for (let at = 0; at < 20; at += 1) statuses.push((await person.open('/api/me')).status);
+  const listed = statuses.filter((status) => status === 200).length;
+  // Ten servers each time, a hundred in a burst, and ten more each second.
+  assert.ok(listed >= 8 && listed <= 10 + Math.ceil((performance.now() - started) / 1000), `${listed} lists`);
+  assert.ok(statuses.includes(429));
 });
 
 test('over https the cookies are Secure and tied to the dashboard\'s own host, and a path in its address is kept', async (t) => {

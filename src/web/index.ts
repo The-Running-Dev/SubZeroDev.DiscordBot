@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import { type Access, type Capability, invitePermissions } from '../access/index.ts';
 import { type GuildId, type Log, parseSnowflake } from '../core/index.ts';
-import type { DiscordClient } from '../discord/index.ts';
+import type { DiscordClient, GuildView } from '../discord/index.ts';
 import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
+import { createGate } from './gate.ts';
 
 export interface WebNeeds {
   identity: Identity;
@@ -40,6 +41,11 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
   };
 
+  // Anyone can send these, so only so much of what they make the bot ask Discord goes on; commands and clears need the rest.
+  // One sign-in asks three questions, and looking at the dashboard one for each server.
+  const signIns = createGate({ atOnce: 4, burst: 20, aSecond: 1 });
+  const questions = createGate({ atOnce: 8, burst: 100, aSecond: 10 });
+
   const cookie = (name: string, value: string, seconds: number): string => `${name}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
   const inviteLink = (): string | null => {
     const clientId = discord.applicationId();
@@ -57,6 +63,8 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
   const refuse = (call: Call, status: number, code: string, message: string): void => json(call, status, { code, message, details: {} });
   const notFound = (call: Call): void => refuse(call, 404, 'notFound', 'There is nothing here.');
   const unavailable = (call: Call): void => refuse(call, 503, 'unavailable', 'Discord or the database cannot be reached. Try again in a moment.');
+
+  const tooMany = (call: Call): void => refuse(call, 429, 'tooMany', 'Too many requests just now. Try again in a moment.');
 
   /** The dashboard itself, or with `message` a page that only says it and offers to sign in. */
   function page(call: Call, status: number, message?: string, headers?: Record<string, string | string[]>): void {
@@ -76,6 +84,13 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
   }
 
   async function callback(call: Call): Promise<void> {
+    // Only a code is taken to Discord; whoever said no there is answered without asking it.
+    if (!call.url.searchParams.get('code')) return finishSignIn(call);
+    // The cookie stays, so that loading the same address again can still finish.
+    if (!(await signIns(1, () => finishSignIn(call)))) page(call, 429, 'Too many people are signing in just now. Try again in a moment.');
+  }
+
+  async function finishSignIn(call: Call): Promise<void> {
     const given = (name: string): string => call.url.searchParams.get(name) ?? '';
     const done = await identity.completeSignIn(given('code'), given('state'), call.cookies.get(stateCookie) ?? '');
     const forget = cookie(stateCookie, '', 0);
@@ -102,6 +117,11 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     const session = signedIn(call);
     if (!session) return;
     if (discord.status() !== 'ready') return unavailable(call);
+    const asked = session.guildIds.filter((id) => discord.guild(id) !== null).length;
+    if (!(await questions(asked, () => listServers(call, session)))) tooMany(call);
+  }
+
+  async function listServers(call: Call, session: Session): Promise<void> {
     const visible = await access.visibleGuilds(session.userId, session.guildIds);
     const servers = visible.map((id) => ({ id, name: discord.guild(id)?.name ?? '' })).sort((a, b) => a.name.localeCompare(b.name));
     json(call, 200, { userId: session.userId, servers, inviteLink: inviteLink() });
@@ -115,6 +135,11 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     const guild = guildId === null ? null : discord.guild(guildId);
     // Discord is asked only about servers the person was in at sign-in, so nobody can make the bot ask about others.
     if (guildId === null || !guild || !session.guildIds.includes(guildId)) return notFound(call);
+    if (!(await questions(1, () => showServer(call, session, guild)))) tooMany(call);
+  }
+
+  async function showServer(call: Call, session: Session, guild: GuildView): Promise<void> {
+    const { id: guildId } = guild;
     const actor = { guildId, userId: session.userId, via: 'dashboard' } as const;
     const channels = [...guild.channels.values()].sort((a, b) => a.position - b.position);
     const [member, may, seen] = await Promise.all([
@@ -124,10 +149,13 @@ export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl
     ]);
     // A server the person is not in must look like one that does not exist.
     if (!member.ok) return member.error.code === 'notInServer' ? notFound(call) : unavailable(call);
+    const shown = channels.filter((_, at) => seen[at]?.ok);
+    const shownIds = new Set(shown.map((channel) => channel.id));
     json(call, 200, {
       id: guildId,
       name: guild.name,
-      channels: channels.filter((_, at) => seen[at]?.ok).map(({ id, name, kind, parentId }) => ({ id, name, kind, parentId })),
+      // A channel can be seen inside a category that cannot; not even that category's ID is told then.
+      channels: shown.map(({ id, name, kind, parentId }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null })),
       roles: [...guild.roles.values()].filter((role) => role.id !== (guildId as string)).sort((a, b) => b.position - a.position).map(({ id, name }) => ({ id, name })),
       may: capabilities.filter((_, at) => may[at]?.ok),
     });

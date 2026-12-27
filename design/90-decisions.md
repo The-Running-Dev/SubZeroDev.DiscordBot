@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S10: The dashboard limits how much its requests may ask of Discord
+Context: Commands and the dashboard go before clears at Discord. Anyone can send a sign-in's return address with a made-up cookie, and each one asked Discord once, so a few hundred at a time stopped all clears and real sign-ins. Someone signed in could do the same by reloading.
+Chosen: Two limits for the whole dashboard. Sign-ins: four under way, 20 in a burst, then one a second. Lists and server pages: eight under way, a burst worth 100 servers, then ten servers a second. What is over is answered 429 at once and waits nowhere. A flood can still use up the sign-ins, so that a real person has to try again, but it no longer holds up clears or commands.
+Rejected: **A limit for each address** — behind a reverse proxy every request has the proxy's address, and believing what a header says needs a setting. **A queue** — the waiting requests are what stopped the clears.
+
 ### 2026-12-27 — S10: The dashboard asks Discord only about servers the person was in at sign-in
 Context: A session holds the servers the person was in when signing in. Asking for one server by its ID could also be checked with Discord for any server the bot is in, so that anyone signed in could make the bot ask about any server.
 Chosen: A server outside the session's list answers like one that does not exist, without asking Discord. A server joined later appears after the next sign-in, in the list and by its ID alike. Membership and rights in the listed servers are still asked anew at each request.
