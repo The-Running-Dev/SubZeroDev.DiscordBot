@@ -1,0 +1,185 @@
+# Decision log
+
+Append-only. Newest at the top. The rejected alternatives are the point — without them, every future session relitigates the same choice.
+
+Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
+
+### 2026-12-26 — The first release gains twelve improvements and stays independent of later ones
+Context: The user inspected a wider product proposal and approved "Option A" with amendments. TypeScript, SQLite and the single container stay.
+Chosen: Added to the first release: clearing only bots' or people's messages; a rough count in the preview; removing a timeout early; slow mode; goodbye messages; correcting a member's XP; a page of missing permissions; a public Compose file; health figures; a list of dependencies and licences; an install test on a clean machine; a full run on a test server. Nothing in the first release depends on a later one.
+Rejected: **Adding features from the wider catalogue as well** — each delays the main thing, clearing. **Keeping the first release as it was** — these additions are small, and several prevent support problems for self-hosters.
+
+### 2026-12-26 — The wider MEE6 catalogue is a roadmap, not a non-goal
+Context: The brief ruled out message filtering, social alerts, custom commands, games and AI features. The user wants them kept as a long-term plan.
+Chosen: They move to "Later releases" in the brief, in six groups. Still ruled out: music, importing from other bots, and recovering cleared messages.
+Rejected: **Leaving them ruled out** — loses a plan the user wants. **Slicing them now** — they would be planned long before anyone builds them.
+
+### 2026-12-26 — Nothing is built ahead for later features
+Context: The user asked for a modular design that can grow without being redesigned, and for no premature abstractions.
+Chosen: Rely on boundaries the first release already needs: one checked operation per action, modules that depend only downwards, settings and tables per feature, and one module that talks to Discord. The design says where each later release attaches.
+Rejected: **A plugin interface, an event bus or a provider interface now** — designed without a real user, and the first release would wait for them.
+
+### 2026-12-26 — No clearing by text, links, attachments, embeds or polls in the first release
+Context: The user asked for Discord's message-content restrictions to be verified before the filters were fixed. Discord's documentation says that without that access the text, attachments, embeds, buttons and polls are all empty, for live events and for messages read later. The author, time, pinned mark and bot or webhook marks are not affected. Not yet tried on a server.
+Chosen: Filters use only what stays visible: the last N, one user, bots or people, before, after, keep pinned. Clearing by content moves to the later message-filtering release.
+Rejected: **Filtering by attachment without that access** — the bot would see no attachments and clear nothing. **Discord's message search** — it depends on the same access. **Asking for the access now** — it needs Discord's approval as the bot grows, for one filter.
+
+### 2026-12-26 — The preview's count is limited and never decides anything
+Context: A rough count was approved for the preview. An exact one takes as long as reading the channel.
+Chosen: Read at most 1,000 messages per channel and 5 seconds in all, then say "at least". Commands are not slowed by it.
+Rejected: **Discord's search total** — it depends on access to message text, may not be ready, and is documented as sometimes inaccurate. **An exact count** — in a large channel it takes minutes or more.
+
+### 2026-12-26 — Correcting XP follows the same limits as everything else
+Context: Correcting XP can hand out reward roles, which would be a way around role permissions.
+Chosen: It needs Manage Server, is logged, stops at zero, and is refused if it would give a reward the admin could not give directly. Rewards above a lowered level stay and are listed. Members ranked at or above the admin are refused, except the admin's own XP.
+Rejected: **Taking rewards away when XP is lowered** — the same role may have been given by hand. **No reward check** — Manage Server would then hand out any reward role.
+
+### 2026-12-26 — n8n connects through a documented API and webhooks, in the automation release
+Context: The user wants the bot to stay compatible with outside n8n workflows through documented APIs and webhooks, with the first release independent of later ones.
+Chosen: Both are planned for the third later release. The first release keeps every action behind one operation, so an API can call the same ones. Its own HTTP interface serves only the dashboard and is not promised to stay the same. The bot never needs n8n.
+Rejected: **A public API in the first release** — needs keys, limits, versions and documentation before anyone uses it. **Building on n8n** — self-hosters would have to run it.
+
+### 2026-12-26 — PluginKit is preferred when outside plugins are needed
+Context: SubZeroDev.PluginKit exists under the MIT licence. The bot has no outside plugins yet.
+Chosen: Use it once independently distributed plugins are needed, in separate processes and through the API. A plugin never gets the bot token.
+Rejected: **Adopting it now** — nothing would use it. **Loading plugins into the bot** — a faulty or hostile one would have the token and every server's data.
+
+### 2026-12-26 — Platform's licence and packages are Platform's concern, not a blocker here
+Context: SubZeroDev.Platform is written for .NET, has no licence, and publishes its packages only to a private feed that needs a sign-in (checked 2026-12-26). Self-hosters could not fetch them.
+Chosen: The bot does not use Platform. Both limits are recorded for the wider set of projects and hold up nothing here.
+Rejected: **Building on Platform** — it changes the language, and self-hosting would need private credentials. **Waiting for them to be fixed** — the bot gains nothing from it.
+
+### 2026-12-26 — Health figures sit on a separate port, off by default
+Context: Operators need to see reconnects, rate limits, clear progress and late schedules. The dashboard has no operator area, by an earlier decision.
+Chosen: Totals without server names, on a second port that is off by default and not published by the Compose file. The public health address gives only the state.
+Rejected: **An operator page in the dashboard** — already rejected as a second kind of administrator. **Figures on the public address** — shows strangers how loaded the bot is.
+
+### 2026-12-25 — A member can delete everything about them, warnings included
+Context: Red team F15. Member deletion missed several stored IDs, and people no longer in a server could not ask. Chosen by the user, against the recommendation.
+Chosen: `/my-data delete` or a dashboard sign-in deletes a person's XP, warnings and past punishments at once, and blanks their ID everywhere else. No admin is asked. Accepted cost: a member can wipe their warnings to stay under the punishment limit. A running clear keeps the ID until it ends, and a temporary ban still ends on time.
+Rejected: **Deleting XP and blanking IDs, with an admin deciding about warnings** (recommended) — keeps the punishment rule meaningful, but the member does not get everything deleted.
+
+### 2026-12-25 — Clears and log entries are kept for 90 days
+Context: Red team F9. Hourly schedules in 100 servers could add over 20 million records a year. Chosen by the user.
+Chosen: Ended clears and log entries are deleted daily once 90 days old. Scheduled runs that found nothing are not logged. Warnings, timeouts, kicks and bans have no time limit.
+Rejected: **Keeping everything** — the disk fills, and then every clear stops.
+
+### 2026-12-25 — A clear must start within an hour of being confirmed
+Context: Red team F8. A confirmed clear could wait days behind others and then run for someone who had lost the right. Chosen by the user.
+Chosen: Each channel must start within an hour, after checking the requester again. Channels that did not start are cancelled and reported. The hour never stops one that has started. Accepted cost: in a clear of many large channels, the ones still waiting after an hour need a new clear. Design choice, not asked: turning clearing off cancels running clears too, because it is how an admin stops a mistake.
+Rejected: **No limit** — a recreate could destroy days of new messages.
+
+### 2026-12-25 — Category schedules include channels added later
+Context: Red team F3. A schedule on a category is checked against the channels in it at setup, so later ones are cleared though its creator may have no right to clear them. Chosen by the user. A deliberate exception to "Nobody gains power through the bot".
+Chosen: Every channel in the category is cleared, including private ones added later. The creator is warned at setup, and the log names each new channel the first time it is reached.
+Rejected: **Clearing only the channels present at setup** — safer, but every new channel needs the schedule changed by hand.
+
+### 2026-12-25 — A warning cannot hand out a punishment its giver could not
+Context: Red team F4. A moderator who may only time people out could trigger an automatic ban. Chosen by the user.
+Chosen: The warning counts, the punishment is saved as due, and the log channel asks someone with the right to apply or dismiss it.
+Rejected: **Punishing anyway because an admin set the rule** — a moderator could ban through the bot. **Refusing the warning** — the moderator could not warn at all near the limit.
+
+### 2026-12-25 — Threads with newer replies or kept pins are cleared inside, not deleted
+Context: Red team F1. Deleting a whole thread took messages posted after the clear was confirmed, and pins that were to be kept. Chosen by the user. Narrows "Only a full wipe deletes threads".
+Chosen: The thread or forum post stays, with its new replies and kept pins. Its old messages are deleted.
+Rejected: **Skipping such threads** — leaves old messages behind. **Deleting them with a warning** — destroys messages the user was told would stay.
+
+### 2026-12-25 — The bot lifts only its own bans
+Context: Red team F5. A failed second ban could make a temporary ban permanent, and an admin's permanent ban could be lifted.
+Chosen: Each ban carries a reference in its Discord reason, checked before lifting. A second ban on someone the bot already banned only changes the end date. Someone else's ban is refused, not replaced.
+Rejected: **Remembering only that the member is banned** — cannot tell whose ban it is. **Reading the audit log** — needs another permission; it is the fallback if Discord does not return the reason unchanged.
+
+### 2026-12-25 — A schedule can be stopped for several reasons at once
+Context: Red team F2. One saved reason could overwrite another, so a schedule someone paused could restart by itself.
+Chosen: Three separate holds: by an admin, clearing off, bot removed. Each is lifted only by its own cause.
+Rejected: **One reason with an order of importance** — still loses the reason it replaced.
+
+### 2026-12-25 — Every kind of request is shared between servers, and refusals are counted
+Context: Red team F7. Only clears were shared fairly, and Discord blocks an address after 10,000 refused requests in 10 minutes. Extends "Strangers' servers share fairly".
+Chosen: Three lanes (commands, automatic work, clears), each handed out one server at a time. A server that causes 50 refusals in 10 minutes is stopped for 10 minutes.
+Rejected: **Limits in each feature** — every new feature could forget them.
+
+### 2026-12-25 — One container, one TypeScript program, one SQLite file
+Context: The bot must run locally or on the VPS, be easy to self-host, include a dashboard, and handle up to 100 servers. Chosen by the user from three options.
+Chosen: Bot, clears, schedules and dashboard in one process, with SQLite on a volume. Accepted costs: an update or crash briefly takes bot and dashboard down together; several copies cannot share the work; growing well past 100 servers would mean changing the database.
+Rejected:
+- **Separate bot, clearing worker and dashboard on PostgreSQL** — grows to thousands of servers, and the VPS already runs PostgreSQL. But self-hosters would run about four containers, for growth the brief does not ask for.
+- **Building on YAGPDB** (MIT, Go) — already has a dashboard, moderation and self roles. But its clean command covers only the last 1,000 messages and none older than two weeks, so the main feature would still have to be built, in a large Go codebase needing PostgreSQL and Redis. It also brings automatic moderation, a non-goal.
+- **One container with PostgreSQL beside it** — a second container and password for every self-hoster, and no need for it at this size.
+
+### 2026-12-25 — Finishing a clear matters more than speed
+Context: Messages over two weeks old must be deleted one at a time. Agreed by the user.
+Chosen: An in-place clear may take hours or days, but finishes or reports exactly what it could not delete. It resumes after a restart. Recreating is the fast way.
+Rejected: **Stopping at a time or size limit** — the brief asks for channels of any size.
+
+### 2026-12-25 — Clears resume and schedules catch up once; other missed events are lost
+Context: One copy runs on one machine, so updates cause short gaps. Agreed by the user.
+Chosen: After downtime, clears resume and each overdue schedule runs once. XP, welcomes and automatic roles missed while offline are not made up.
+Rejected: **Rebuilding missed events from history** — much more work, and late welcomes are odd.
+
+### 2026-12-25 — Only a full wipe deletes threads
+Context: The brief says threads in a cleared channel are deleted, but not what a filtered clear does. Agreed by the user.
+Chosen: A filtered or age-based clear leaves a channel's threads alone. In a forum, filters apply to whole posts, by who started them and when.
+Rejected: **Filtering inside every thread** — slower, and leaves hollowed-out conversations. **Deleting threads whenever a clear runs** — "delete Bob's messages" would destroy other people's.
+
+### 2026-12-25 — Schedules only ever clear in place
+Context: A recreated channel gets a new ID and loses its pins. Agreed by the user.
+Chosen: Schedules cannot use the recreate method. The database refuses such a row.
+Rejected: **Allowing it with a warning** — nobody is there to read the warning on the hundredth run.
+
+### 2026-12-25 — Discord decides who may do what, at the moment of each action
+Context: Commands and the dashboard need the same rules. Agreed by the user.
+Chosen: Every operation checks the person's current Discord permissions. The dashboard drops the sign-in token after reading the server list. A schedule belongs to the server and keeps running after its creator leaves.
+Rejected: **The bot's own list of admins** — a second set of rules to drift. **Trusting the permissions returned at sign-in** — they go stale and ignore channel-specific rules. **Storing sign-in tokens to refresh the list** — a secret worth stealing, to save an occasional new sign-in.
+
+### 2026-12-25 — Nobody gains power through the bot
+Context: The bot usually holds more permissions than the person using it.
+Chosen: A wipe deletes threads only if the person may also manage threads; otherwise threads stay and the preview says so. Setting up automatic roles, self roles or level rewards needs Manage Roles and a rank above the role. A schedule needs Manage Server and the right to clear each channel in it.
+Rejected: **Manage Messages alone for a wipe with threads, and Manage Server alone for roles** — simpler, but a moderator could delete threads they cannot delete in Discord, and an admin could hand themselves a higher role.
+
+### 2026-12-25 — Strangers' servers share fairly and can be blocked by configuration
+Context: Anyone can invite the public bot. That servers are untrusted was agreed by the user; the numbers and the method are design choices.
+Chosen: Clears share 30 of Discord's 50 requests a second, one server at a time in turn. Commands have their own 20. Blocked servers are listed in the operator's configuration.
+Rejected: **First come, first served** — one huge clear would hold up everyone. **An operator area in the dashboard** — a second kind of administrator with power over every server, for something rarely needed.
+
+### 2026-12-25 — "Last N" is turned into a fixed range before anything is deleted
+Context: A clear must survive a crash without deleting too much.
+Chosen: Find the Nth matching message, save it, then delete down to it.
+Rejected: **Counting while deleting** — after a crash, messages already deleted cannot be counted, so older ones nobody chose would go.
+
+### 2026-12-25 — Recreate makes the new channel before deleting the old
+Context: Deleting a channel cannot be undone.
+Chosen: Create under a temporary name, delete the old one, rename, then update every setting that pointed to it.
+Rejected: **Delete first** — simpler, but a failure in between loses the channel. **Recreating when some permission rules cannot be copied** — could expose a private channel, so the bot refuses instead.
+
+### 2026-12-25 — The bot does not ask for access to message text
+Context: Discord treats message text as privileged, with a review above 10,000 users.
+Chosen: Request only the member-list access, needed for welcomes and automatic roles. Message text is never read or stored.
+Rejected: **Requesting it anyway** — no feature uses it. To be proven on a test server before the rest is built.
+
+### 2026-12-25 — Actions are saved before they are sent, and not repeated blindly
+Context: A crash or lost reply can leave it unclear whether Discord acted.
+Chosen: Record first, send, then mark applied, failed or uncertain. Deletes are repeated freely; kicks, bans and posts are not. A temporary ban's end is saved before the ban.
+Rejected: **Send, then record** — a crash could turn a temporary ban into a permanent one.
+
+### 2026-12-25 — The punishment rule repeats, and warnings do not expire
+Context: The brief sets a number of warnings but not what the next one does.
+Chosen: One rule per server. Every warning at or above the limit triggers it. Moderators can void a warning.
+Rejected: **Punishing only at the exact number** — later warnings would do nothing. **Expiring warnings and escalating steps** — not asked for; can be added later.
+
+### 2026-12-25 — Schedules stay paused when the bot is added back to a server
+Context: Data is kept for 30 days after removal, so an old schedule could start deleting on return.
+Chosen: Settings and history come back; schedules wait for an admin to resume them.
+Rejected: **Resuming automatically** — an unexpected wipe cannot be undone.
+
+### 2026-12-25 — Detailed settings live only on the dashboard
+Context: The brief asks for control by both commands and dashboard, and full settings on the dashboard.
+Chosen: Commands cover every action, schedules, and turning features on or off. `/settings` links to the dashboard.
+Rejected: **A command for every setting** — builds and maintains everything twice.
+
+## Open
+- What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
+- Which SubZeroDev.com subdomain the dashboard uses.
+- Whether single deletion works on messages older than two weeks. Discord documents no limit. The first slice must prove it; if it fails, clearing old messages in place is impossible.
+- Whether Discord returns a ban's reason exactly as sent. If not, the bot must read the audit log to tell whose ban it is.
+- Whether Discord still shows who wrote a message, and whether a bot or webhook did, without access to message text. The documentation says so; if it is wrong, the filter for bots or people is dropped.

@@ -1,0 +1,9 @@
+{
+  "gates": [
+    { "name": "verify / Install", "command": "npm ci", "local": "npm install --no-audit --no-fund" },
+    { "name": "verify / Typecheck", "command": "npm run typecheck" },
+    { "name": "verify / Lint", "command": "npm run lint" },
+    { "name": "verify / Module boundaries", "command": "npm run check:boundaries" },
+    { "name": "verify / Test", "command": "npm test" }
+  ]
+}
