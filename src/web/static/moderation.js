@@ -33,8 +33,8 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
   const reason = element('input', [], { type: 'text', name: 'reason', maxlength: '400' });
 
   const onMember = (what, extra, done) => {
-    // An ID, or a mention that holds one.
-    const who = /\d+/.exec(member.value)?.[0];
+    // An ID, or a mention of one, and nothing else: digits in a name are not an ID.
+    const who = /^\s*(?:<@!?)?(\d+)>?\s*$/.exec(member.value)?.[1];
     if (who === undefined) return say('Give the ID of the member.');
     return send(`members/${who}/${what}`, 'POST', { reason: reason.value, ...extra }, done);
   };

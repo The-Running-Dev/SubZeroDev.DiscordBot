@@ -17,7 +17,7 @@ export const moderationDefinitions: CommandDefinition[] = [
     name: 'slowmode', description: 'Limit how often each member can write in a channel.', neededPermissions: manageChannels,
     options: [
       { name: 'seconds', kind: 'number', minimum: 0, description: 'Seconds between two messages of one member. 0 turns it off.' },
-      { name: 'channel', kind: 'channel', description: 'Which channel. Without this, it is the channel you are in.' },
+      { name: 'channel', kind: 'channel', slowable: true, description: 'Which channel. Without this, it is the channel you are in.' },
     ],
   },
 ];
@@ -73,7 +73,8 @@ export function moderationCommands({ discord, access, moderation, show, unchecke
         ? `Discord did not answer, so this may or may not have been done to ${target}. I will not try again by myself; look before you repeat it.`
         : error.cause.code === 'forbidden'
           ? `Discord would not let me do that to ${target}. Nothing was changed.`
-          : `That was not done to ${target}: ${causeText(error.cause)}. Nothing was changed.`;
+          : `That was not done to ${target}: ${causeText(error.cause)}. Nothing was changed.${
+            error.cause.code === 'refusalsPaused' ? ` ${tryAgain(error.cause.until)}` : error.cause.code === 'tooBusy' ? ` ${tryAgain()}` : ''}`;
       case 'notWritable': return 'I cannot save anything right now, so nothing was done. Try again shortly.';
     }
   }

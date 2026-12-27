@@ -55,7 +55,11 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
         ? 'Discord did not answer, so this may or may not have been done. Look before you repeat it.'
         : error.cause.code === 'forbidden'
           ? 'Discord would not let me do that. Nothing was changed.'
-          : 'Discord did not do it. Nothing was changed.';
+          : error.cause.code === 'refusalsPaused'
+            ? `Discord refused many of the bot's requests, so it is making none until ${new Date(error.cause.until).toISOString().slice(11, 16)} UTC. Nothing was changed. Try again then.`
+            : error.cause.code === 'tooBusy'
+              ? 'The bot has too much waiting to send. Nothing was changed. Try again shortly.'
+              : 'Discord did not do it. Nothing was changed.';
       case 'notWritable': return 'I cannot save anything right now, so nothing was done. Try again shortly.';
     }
   }

@@ -68,7 +68,7 @@ export interface InteractionView {
 }
 
 /** Discord refuses a number below `minimum` and a text that is not one of the `choices`. */
-export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text' | 'channel'; minimum?: number; choices?: { name: string; value: string }[] }
+export interface CommandOption { name: string; description: string; kind: 'switch' | 'number' | 'person' | 'text' | 'channel'; /** Offers the channels that slow mode can be set on. */ slowable?: boolean; minimum?: number; choices?: { name: string; value: string }[] }
 /** Without `neededPermissions`, Discord shows the command to everyone. */
 export interface CommandDefinition {
   name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[];
@@ -126,10 +126,11 @@ const optionTypes = {
 } as const;
 /** The channels Discord offers for an option of the kind `channel`: those that can be cleared. */
 const offered = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildForum, ChannelType.GuildCategory];
+const slowable = [ChannelType.GuildText, ChannelType.GuildVoice, ChannelType.GuildStageVoice, ChannelType.GuildForum, ChannelType.GuildMedia];
 const optionBody = (o: CommandOption) => ({
   type: optionTypes[o.kind], name: o.name, description: o.description,
   ...(o.minimum === undefined ? {} : { min_value: o.minimum }), ...(o.choices ? { choices: o.choices } : {}),
-  ...(o.kind === 'channel' ? { channel_types: offered } : {}),
+  ...(o.kind === 'channel' ? { channel_types: o.slowable ? slowable : offered } : {}),
 });
 const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,

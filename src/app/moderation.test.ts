@@ -156,7 +156,11 @@ test('S15.5 a timeout over 28 days and a reason over 400 characters are refused'
   }
   assert.deepEqual(sent(bot), []);
   assert.deepEqual(records(bot), []);
+  const before = Date.now();
   assert.match((await said(bot, 'timeout', { member, duration: '28d', reason: 'x'.repeat(400) })).text, /^Timed out/);
+  // Asked for a little short of the limit, so that the time the request takes cannot put it over.
+  const { communication_disabled_until: until_ } = (sent(bot)[0]?.body ?? {}) as { communication_disabled_until: string };
+  assert.ok(Date.parse(until_) < before + 28 * 86_400_000, until_);
 });
 
 test('S15.6 slow mode is set and turned off by someone who may manage that channel', async (t) => {
@@ -230,4 +234,71 @@ test('S15.8 with moderation off all four are refused', async (t) => {
   }
   assert.deepEqual(sent(bot), []);
   assert.deepEqual(records(bot), []);
+});
+
+test('S15 each action needs its own permission, of the person and of the bot', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const give = (permissions: bigint) => {
+    discord.rolePermissions.set(discord.moderatorRole, permissions);
+    discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  };
+  for (const [command, options] of all(discord.member)) {
+    assert.match((await said(bot, command, options, discord.member)).text, /You need .*(Timeout|Kick) Members.*Nothing was done\./, command);
+  }
+  // The bot holds the same role as the moderator, and is left without it first.
+  const botHolds = (roles: Snowflake[]) => {
+    discord.memberRoles.set(discord.botId, roles);
+    discord.dispatch('GUILD_MEMBER_UPDATE', { guild_id: discord.guildId, user: { id: discord.botId }, roles });
+  };
+  botHolds([]);
+  for (const [command, options] of all(discord.member)) {
+    assert.match((await said(bot, command, options)).text, /I need .*(Timeout|Kick) Members.*Nothing was done\./, command);
+  }
+  botHolds([discord.moderatorRole]);
+  give(view | kickMembers);
+  assert.match((await said(bot, 'timeout', { member: discord.member, duration: '10m' })).text, /You need .*Timeout Members/);
+  give(view | timeoutMembers);
+  assert.match((await said(bot, 'kick', { member: discord.member })).text, /You need .*Kick Members/);
+  assert.deepEqual(sent(bot), []);
+  assert.deepEqual(records(bot), []);
+});
+
+test('S15.6 a thread is told that it takes no slow mode, and a refused or unsaveable change makes no log entry', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const other = discord.addChannel('other');
+  discord.commandsIn = '424242' as Snowflake;
+  assert.match((await said(bot, 'slowmode', { seconds: 5 })).text, /text, voice, stage, forum and media channels/);
+  discord.intercept = (request) => (request.path === `/channels/${other.id}` ? { status: 403, body: { code: 50013, message: 'refused' } } : null);
+  assert.match((await said(bot, 'slowmode', { seconds: 5, channel: other.id })).text, /would not let me/);
+  discord.intercept = () => null;
+  const asked = sent(bot).length;
+  const db = new DatabaseSync(join(bot.folder.path, 'bot.sqlite'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    assert.match((await said(bot, 'slowmode', { seconds: 5, channel: other.id })).text, /cannot save anything/);
+  } finally {
+    db.close();
+  }
+  assert.equal(sent(bot).length, asked);
+  assert.deepEqual(entries(bot), []);
+});
+
+test('S15.7 the dashboard refuses those without rights, hidden channels and other sites, and takes half a character', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const hidden = discord.addChannel('hidden', { overwrites: [{ id: discord.moderator, type: 1, allow: '0', deny: String(view) }] });
+  const send = async (user: Snowflake, method: string, path: string, body: unknown, origin = 'http://localhost:8080') => {
+    const person = browser(bot);
+    await person.signIn(user, [discord.guildId]);
+    const answer = await person.open(`/api/servers/${discord.guildId}${path}`, { method, headers: { origin, 'content-type': 'application/json' }, body });
+    return answer.status;
+  };
+  assert.equal(await send(discord.member, 'POST', `/members/${peer}/kick`, {}), 403);
+  assert.equal(await send(discord.moderator, 'PUT', `/channels/${hidden.id}/slow-mode`, { seconds: 10 }), 404);
+  assert.equal(await send(discord.moderator, 'POST', `/members/${discord.member}/kick`, {}, 'http://elsewhere.example'), 403);
+  assert.deepEqual(sent(bot), []);
+  assert.equal(await send(discord.moderator, 'POST', `/members/${discord.member}/kick`, { reason: 'bad \ud800 text' }), 200);
+  assert.deepEqual(records(bot).map((one) => [one.state, one.reason]), [['applied', 'bad \ufffd text']]);
 });

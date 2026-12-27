@@ -97,9 +97,10 @@ export function createModeration({ access, discord, settings, journal, store, lo
 
   /** The feature is on, and both the person and the bot are allowed. */
   async function allowed(actor: Actor, cap: Capability, channel?: ChannelId): Promise<Result<void, AccessError | ModerationError>> {
-    if (switchedOff(actor.guildId)) return refused('featureOff');
     const may = await access.check(actor, cap, channel);
-    return may.ok ? access.checkBot(actor.guildId, cap, channel) : may;
+    if (!may.ok) return may;
+    // Only someone who could use it is told that it is off.
+    return switchedOff(actor.guildId) ? refused('featureOff') : access.checkBot(actor.guildId, cap, channel);
   }
 
   interface Wanted {
@@ -109,7 +110,9 @@ export function createModeration({ access, discord, settings, journal, store, lo
     send(requests: DiscordRequests, member: UserId, reason: string): Promise<Result<void, DiscordError>>;
   }
 
-  async function act(actor: Actor, member: UserId, reason: string, { kind, cap, durationMs, refuse, send }: Wanted): Answer<ActionView> {
+  async function act(actor: Actor, member: UserId, given: string, { kind, cap, durationMs, refuse, send }: Wanted): Answer<ActionView> {
+    // Half a character cannot be sent in the header that carries the reason.
+    const reason = given.toWellFormed();
     const may = await allowed(actor, cap);
     if (!may.ok) return may;
     const ranked = await access.checkRank(actor, member);
@@ -159,11 +162,14 @@ export function createModeration({ access, discord, settings, journal, store, lo
     }),
 
     async setSlowMode(actor, channel, seconds) {
-      const may = await allowed(actor, 'slowMode', channel);
+      const guild = discord.guild(actor.guildId);
+      // A thread is not among the channels, and nothing is allowed in what is not: asked about the server, it is told what it is.
+      const may = await allowed(actor, 'slowMode', guild && !guild.channels.has(channel) ? undefined : channel);
       if (!may.ok) return may;
-      const known = discord.guild(actor.guildId)?.channels.get(channel);
+      const known = guild?.channels.get(channel);
       if (known?.slowModeSeconds === null || known === undefined) return refused('unsupportedChannel');
       if (!(Number.isInteger(seconds) && seconds >= 0 && seconds <= longestSlowModeSeconds)) return refused('invalidDuration');
+      if (!store.writable()) return refused('notWritable');
       const sent = await discord.requests(actor.guildId, 'interactive', 'moderation').setSlowMode(channel, seconds, 'Slow mode set');
       if (!sent.ok) return fail({ module: 'moderation', code: 'notApplied', actionId: null, cause: sent.error } as const);
       save((tx) => {
