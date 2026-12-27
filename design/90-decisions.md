@@ -387,6 +387,21 @@ Context: The brief asks for control by both commands and dashboard, and full set
 Chosen: Commands cover every action, schedules, and turning features on or off. `/settings` links to the dashboard.
 Rejected: **A command for every setting** — builds and maintains everything twice.
 
+### 2026-12-28 — Rule screening is noticed only for joins seen since the bot started
+Context: Discord sends no event for passing screening, only a member update, and the bot keeps no member list.
+Chosen: Remember who joined pending while the bot runs. Someone who joined before a restart and passes after it gets no automatic roles, like other missed joins.
+Rejected: **Saving pending joins** — a table and its erasure for a narrow case. **Giving roles on any member update** — would hand back roles an admin took away.
+
+### 2026-12-28 — A goodbye uses the account's display name, not the server nickname
+Context: Discord sends the user, not the member, when someone leaves.
+Chosen: The global display name, else the username. Bots are welcomed, given roles and said goodbye to like anyone else.
+Rejected: **Keeping every member's nickname** — stores data about people for one line of text.
+
+### 2026-12-28 — The invite link asks for Manage Roles, and for Ban Members
+Context: Giving roles needs Manage Roles. Ban Members had been left out of the link when bans were built.
+Chosen: Add both. A server invited earlier grants them by hand.
+Rejected: **Waiting for the self-role slice** — automatic roles would not work from a fresh invite.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

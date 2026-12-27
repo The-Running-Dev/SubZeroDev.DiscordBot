@@ -1,11 +1,11 @@
 import {
-  type APIChannel, type APIGuild, type APIGuildMember, type APIOverwrite, type APIRole, ChannelType, GatewayDispatchEvents, type GatewayDispatchPayload,
+  type APIChannel, type APIGuild, type APIGuildMember, type APIOverwrite, type APIRole, type APIUser, ChannelType, GatewayDispatchEvents, type GatewayDispatchPayload,
   type GatewayGuildCreateDispatchData, GuildFeature, OverwriteType,
 } from 'discord-api-types/v10';
 import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
 import type { ChannelView, GuildView, MemberView, OverwriteView, RoleView } from './views.ts';
 
-interface GuildState extends GuildView { channels: Map<ChannelId, ChannelView>; roles: Map<RoleId, RoleView> }
+interface GuildState extends GuildView { memberCount: number; channels: Map<ChannelId, ChannelView>; roles: Map<RoleId, RoleView> }
 
 const kinds: Partial<Record<ChannelType, ChannelView['kind']>> = {
   [ChannelType.GuildText]: 'text', [ChannelType.GuildAnnouncement]: 'announcement', [ChannelType.GuildForum]: 'forum',
@@ -40,9 +40,16 @@ function namedChannels(g: Pick<APIGuild, 'features' | 'afk_channel_id' | 'system
   };
 }
 
-export function memberView(userId: UserId, m: Pick<APIGuildMember, 'roles' | 'communication_disabled_until'>): MemberView {
+/** The name a person shows where a server's nickname is not known. */
+export const userName = (user: Pick<APIUser, 'username' | 'global_name'>): string => user.global_name ?? user.username;
+
+type MemberData = Pick<APIGuildMember, 'roles' | 'communication_disabled_until' | 'pending'> & { nick?: string | null; user?: APIUser };
+export function memberView(userId: UserId, m: MemberData): MemberView {
   const until = m.communication_disabled_until;
-  return { userId, roleIds: m.roles as RoleId[], timedOutUntil: until ? (Date.parse(until) as Millis) : null };
+  return {
+    userId, displayName: m.nick ?? (m.user ? userName(m.user) : ''), isBot: m.user?.bot === true,
+    roleIds: m.roles as RoleId[], pendingScreening: m.pending === true, timedOutUntil: until ? (Date.parse(until) as Millis) : null,
+  };
 }
 
 /** What Discord has told the bot about its servers, kept current by events. */
@@ -58,7 +65,7 @@ export class Picture {
     const id = data.id as GuildId;
     const self = data.members.find((m) => m.user.id === this.#self);
     this.#guilds.set(id, {
-      id, name: data.name, ownerId: data.owner_id as UserId, available: true, ...namedChannels(data),
+      id, name: data.name, ownerId: data.owner_id as UserId, memberCount: data.member_count, available: true, ...namedChannels(data),
       channels: new Map(data.channels.map((c) => [c.id as ChannelId, channelView(c)])),
       roles: rolesView(data.roles),
       self: memberView(this.#self, self ?? { roles: [] }),
@@ -105,6 +112,12 @@ export class Picture {
       case GatewayDispatchEvents.GuildRoleDelete:
         this.#guilds.get(event.d.guild_id as GuildId)?.roles.delete(event.d.role_id as RoleId);
         return;
+      case GatewayDispatchEvents.GuildMemberAdd:
+      case GatewayDispatchEvents.GuildMemberRemove: {
+        const guild = this.#guilds.get(event.d.guild_id as GuildId);
+        if (guild) guild.memberCount += event.t === GatewayDispatchEvents.GuildMemberAdd ? 1 : -1;
+        return;
+      }
       case GatewayDispatchEvents.GuildMemberUpdate: {
         const guild = this.#guilds.get(event.d.guild_id as GuildId);
         if (guild && event.d.user.id === this.#self) guild.self = memberView(this.#self, event.d);

@@ -119,6 +119,7 @@ export function moderationCommands({ discord, access, moderation, show, moderati
       case 'notInServer': return 'You are not in this server. Nothing was done.';
       case 'cannotCheck': return `${unchecked(error.until)} Nothing was done. ${tryAgain(error.until)}`;
       case 'protectedMember': return 'This cannot be used on the server owner, on me or on yourself. Nothing was done.';
+      case 'roleNotGrantable': return 'That role cannot be given. Nothing was done.';
       case 'actorOutranked': return `${target} ranks equal to or above you. Nothing was done.`;
       case 'botOutranked': return `${target} ranks equal to or above me, so I cannot do that until my role is moved higher. Nothing was done.`;
       case 'featureOff': return 'Moderation is turned off in this server. Someone with **Manage Server** can turn it on with `/feature`. Nothing was done.';

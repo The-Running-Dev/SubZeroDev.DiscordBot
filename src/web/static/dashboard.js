@@ -64,7 +64,8 @@ function form(id, feature, saved, fields, change, redraw) {
       });
       if (status === 200) return redraw(body, 'Saved.');
       // Somebody else saved first: what they saved takes the place of what was typed here.
-      if (status === 409) return redraw(body.details.current, body.message);
+      // A refusal for want of a permission answers 409 too, and leaves what was typed.
+      if (status === 409 && body.details?.current) return redraw(body.details.current, body.message);
       note = body.message;
     } catch {
       note = 'The dashboard cannot be reached. Nothing may have been saved.';
@@ -106,6 +107,51 @@ function clearingForm(id, saved, note) {
   return made;
 }
 
+/** The welcome and the goodbye: a channel and a text. */
+function greetingForm(id, feature, label, hint, saved, channels, note) {
+  const takesMessages = channels.filter((one) => one.kind === 'text' || one.kind === 'announcement' || one.kind === 'voice');
+  const { channelId, text } = saved.config;
+  const on = element('input', [], { type: 'checkbox' });
+  on.checked = saved.enabled;
+  const choice = element('select', [
+    element('option', 'No channel', { value: '' }),
+    ...takesMessages.map((one) => element('option', `${marks[one.kind]} ${one.name}`, { value: one.id })),
+    channelId !== null && !takesMessages.some((one) => one.id === channelId) ? element('option', 'A channel you cannot see', { value: channelId }) : null,
+  ], { name: `${feature}Channel` });
+  choice.value = channelId ?? '';
+  const written = element('textarea', text, { name: `${feature}Text`, maxlength: '1500', rows: '3', cols: '60' });
+  const made = form(id, feature, saved, [
+    element('p', labelled(`${label} is on`, on)),
+    element('p', labelled(`${label} channel`, choice)),
+    element('p', labelled(`${label} text`, written)),
+    element('p', element('small', hint)),
+  ], () => ({ enabled: on.checked, config: { channelId: choice.value === '' ? null : choice.value, text: written.value } }),
+  (next, message) => made.replaceWith(greetingForm(id, feature, label, hint, next, channels, message)));
+  if (note !== undefined) made.append(element('p', note, { role: 'status' }));
+  return made;
+}
+
+function autoRolesForm(id, saved, roles, note) {
+  const on = element('input', [], { type: 'checkbox' });
+  on.checked = saved.enabled;
+  const { roleIds } = saved.config;
+  // A chosen role that is gone is still listed, so that it can be taken off.
+  const listed = [...roles, ...roleIds.filter((one) => !roles.some((role) => role.id === one)).map((one) => ({ id: one, name: 'A role that is gone', managed: false }))];
+  const boxes = listed.map((role) => {
+    const box = element('input', [], { type: 'checkbox', name: 'autoRole', value: role.id });
+    box.checked = roleIds.includes(role.id);
+    box.disabled = role.managed && !box.checked;
+    return box;
+  });
+  const made = form(id, 'autoRoles', saved, [
+    element('p', labelled('Automatic roles are on', on)),
+    element('fieldset', [element('legend', 'Roles given to new members, at most 10'), ...listed.map((role, at) => element('p', element('label', [boxes[at], ` ${role.name}`])))]),
+  ], () => ({ enabled: on.checked, config: { roleIds: boxes.filter((box) => box.checked).map((box) => box.value) } }),
+  (next, message) => made.replaceWith(autoRolesForm(id, next, roles, message)));
+  if (note !== undefined) made.append(element('p', note, { role: 'status' }));
+  return made;
+}
+
 const spans = [['60000', 'minutes'], ['3600000', 'hours'], ['86400000', 'days']];
 
 function moderationForm(id, saved, note) {
@@ -143,7 +189,7 @@ function moderationForm(id, saved, note) {
 
 const logLabels = {
   actor: 'Asked by', member: 'Member', punishment: 'Punishment', needs: 'Needs', reason: 'Reason', duration: 'For', seconds: 'Seconds', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
-  threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared',
+  threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared', role: 'Role', cause: 'Cause',
 };
 
 function logEntry({ at, summary, details, posted }, channels) {
@@ -181,7 +227,10 @@ function server({ id, name, channels, roles, may }, settings, log, schedules) {
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
-    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing), moderationForm(id, settings.moderation)]),
+    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing), moderationForm(id, settings.moderation),
+      greetingForm(id, 'welcome', 'Welcome', '{member} mentions the new member, {server} is the server and {count} its members.', settings.welcome, channels),
+      greetingForm(id, 'goodbye', 'Goodbye', '{member} is their name, {server} is the server and {count} its members.', settings.goodbye, channels),
+      autoRolesForm(id, settings.autoRoles, roles)]),
     ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
     ...moderationSection({ element, ask, grouped, labelled, marks }, id, channels, may),
     schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),

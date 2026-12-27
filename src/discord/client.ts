@@ -7,10 +7,10 @@ import {
   type RESTGetAPICurrentUserGuildsResult, type RESTGetAPIGuildOnboardingResult, type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes,
   type RESTPostOAuth2AccessTokenResult, Routes,
 } from 'discord-api-types/v10';
-import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
+import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type RoleId, type Snowflake, timeOf, type UserId } from '../core/index.ts';
 import type { Lane } from './lanes.ts';
 import { requestFor, withoutFile } from './message.ts';
-import { channelView, memberView, Picture, rolesView } from './picture.ts';
+import { channelView, memberView, Picture, rolesView, userName } from './picture.ts';
 import type { Purpose } from './refusals.ts';
 import { createRest, type Limits, type Send } from './rest.ts';
 import { bodyOf, snapshotOf } from './snapshot.ts';
@@ -45,6 +45,8 @@ export interface DiscordRequests {
   setTimeout(user: UserId, until: Millis, reason: string): Answer<void>;
   clearTimeout(user: UserId, reason: string): Answer<void>;
   setSlowMode(c: ChannelId, seconds: number, reason: string): Answer<void>;
+  /** Giving a role the member already has changes nothing. */
+  addRole(user: UserId, role: RoleId, reason: string): Answer<void>;
   /** Never sent again by itself: the person may have come back meanwhile. */
   kick(user: UserId, reason: string): Answer<void>;
   /** The user need not be a member. Banning someone already banned changes nothing, the reason included. */
@@ -88,6 +90,12 @@ export interface DiscordEvents {
   guildJoined: { guildId: GuildId };
   /** The bot is no longer in the server. Never comes for an outage. */
   guildRemoved: { guildId: GuildId };
+  /** Never the bot itself, as for the two below. */
+  memberJoined: { guildId: GuildId; member: MemberView };
+  /** Left, was kicked or was banned. Discord no longer says the nickname they had here. */
+  memberLeft: { guildId: GuildId; userId: UserId; displayName: string; isBot: boolean };
+  /** Agreed to the server's rules. Comes only for someone whose joining the bot saw since it started. */
+  memberPassedScreening: { guildId: GuildId; member: MemberView };
   interaction: InteractionView;
 }
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
@@ -170,20 +178,28 @@ const repeatWindow = 10 * 60_000;
 
 /** Discord can deliver an event twice, for one when a dropped connection resumes. Answers true for the first time only. */
 function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) => boolean {
-  const interactions = new Map<string, number>();
+  /**
+   * Interactions; joins, which are told apart by the moment of joining, so that joining again is a new one;
+   * and leaves, which carry no moment, so that they are remembered until the same person joins.
+   */
+  const seen = new Map<string, number>();
   const last = new Map<number, number>();
   return (event, shard) => {
     // Numbers only grow within one session, and READY starts a new one.
     if (event.t !== GatewayDispatchEvents.Ready && event.s <= (last.get(shard) ?? 0)) return false;
     last.set(shard, event.s);
-    if (event.t !== GatewayDispatchEvents.InteractionCreate) return true;
+    const id = event.t === GatewayDispatchEvents.InteractionCreate ? event.d.id
+      : event.t === GatewayDispatchEvents.GuildMemberAdd ? `${event.d.guild_id} ${event.d.user.id} ${event.d.joined_at}`
+      : event.t === GatewayDispatchEvents.GuildMemberRemove ? `left ${event.d.guild_id} ${event.d.user.id}` : null;
+    if (id === null) return true;
     const now = performance.now();
-    for (const [id, at] of interactions) {
+    for (const [known, at] of seen) {
       if (now - at < repeatWindow) break;
-      interactions.delete(id);
+      seen.delete(known);
     }
-    if (interactions.has(event.d.id)) return false;
-    interactions.set(event.d.id, now);
+    if (seen.has(id)) return false;
+    seen.set(id, now);
+    if (event.t === GatewayDispatchEvents.GuildMemberAdd) seen.delete(`left ${event.d.guild_id} ${event.d.user.id}`);
     return true;
   };
 }
@@ -211,7 +227,10 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   });
   const picture = new Picture();
   const firstTime = createRepeatFilter();
-  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], interaction: [] };
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], interaction: [] };
+  /** Who joined and has not yet agreed to the rules, as "server user". */
+  const screening = new Set<string>();
+  let self = '';
   const refusal = Promise.withResolvers<Result<never, DiscordError>>();
   let status: ConnectionStatus = 'connecting';
   let applicationId = '0' as Snowflake;
@@ -283,6 +302,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     picture.apply(event);
     if (event.t === GatewayDispatchEvents.Ready) {
       applicationId = event.d.application.id as Snowflake;
+      self = event.d.user.id;
       guilds = new Set(event.d.guilds.map((g) => g.id));
       emit('ready', { guildIds: [...guilds] as GuildId[] });
     } else if (event.t === GatewayDispatchEvents.GuildCreate && !event.d.unavailable) {
@@ -293,6 +313,18 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     } else if (event.t === GatewayDispatchEvents.GuildDelete && !event.d.unavailable) {
       guilds.delete(event.d.id);
       emit('guildRemoved', { guildId: event.d.id as GuildId });
+    } else if (event.t === GatewayDispatchEvents.GuildMemberAdd && event.d.user.id !== self) {
+      const { guild_id: guildId, user } = event.d;
+      if (event.d.pending) screening.add(`${guildId} ${user.id}`);
+      emit('memberJoined', { guildId: guildId as GuildId, member: memberView(user.id as UserId, event.d) });
+    } else if (event.t === GatewayDispatchEvents.GuildMemberRemove && event.d.user.id !== self) {
+      const { guild_id: guildId, user } = event.d;
+      screening.delete(`${guildId} ${user.id}`);
+      emit('memberLeft', { guildId: guildId as GuildId, userId: user.id as UserId, displayName: userName(user), isBot: user.bot === true });
+    } else if (event.t === GatewayDispatchEvents.GuildMemberUpdate && event.d.pending === false) {
+      const { guild_id: guildId, user } = event.d;
+      if (!screening.delete(`${guildId} ${user.id}`)) return;
+      emit('memberPassedScreening', { guildId: guildId as GuildId, member: memberView(user.id as UserId, event.d as APIGuildMember) });
     } else if (event.t === GatewayDispatchEvents.InteractionCreate) {
       const view = interaction(event.d);
       if (view) emit('interaction', view);
@@ -327,6 +359,9 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       },
       async setSlowMode(c, seconds, reason) {
         return nothing(await ask('patch', Routes.channel(c), { body: { rate_limit_per_user: seconds }, reason }));
+      },
+      async addRole(user, role, reason) {
+        return nothing(await ask('put', Routes.guildMemberRole(guild, user, role), { reason }));
       },
       async kick(user, reason) {
         return nothing(await ask('delete', Routes.guildMember(guild, user), { reason, repeatable: false }));

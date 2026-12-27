@@ -9,6 +9,7 @@ import { createSchedules, type Schedules } from '../schedules/index.ts';
 import { createServers } from '../servers/index.ts';
 import { createSettings } from '../settings/index.ts';
 import { createModeration } from '../moderation/index.ts';
+import { createRoles } from '../roles/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
 import { createWeb } from '../web/index.ts';
 import { explain, type StartError } from './explain.ts';
@@ -74,6 +75,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   const moderation = createModeration({ access, discord, settings: featureSettings, journal, store, log });
   // Before anything can be asked of it: what was being asked when the program stopped is not asked again.
   await moderation.reconcile();
+  const roles = createRoles({ access, discord, settings: featureSettings, journal, store, log });
   featureSettings.onSwitched((tx, guild, feature, enabled, now) => {
     if (feature !== 'clearing') return;
     if (enabled) return schedules.liftFeatureHold(tx, guild, now);
@@ -146,6 +148,9 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   }
 
   registerCommands({ discord, access, clearing, schedules, moderation, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  discord.on('memberJoined', ({ guildId, member }) => roles.onMemberJoined(guildId, member));
+  discord.on('memberLeft', (left) => roles.onMemberLeft(left));
+  discord.on('memberPassedScreening', ({ guildId, member }) => roles.onScreeningPassed(guildId, member));
   discord.on('ready', async ({ guildIds }) => {
     await servers.onReady(guildIds, discord.serverTime());
     forgetServers();

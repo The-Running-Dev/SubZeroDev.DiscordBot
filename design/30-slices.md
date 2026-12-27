@@ -291,7 +291,7 @@ Acceptance:
 Out of scope: several rules, warnings given by the bot itself
 
 ## S19 — Welcome, goodbye and automatic roles
-Status: todo
+Status: done
 Delivers: New members get a welcome and their roles, and leaving members a goodbye, each switched on separately.
 Touches: discord, settings, roles, web, app
 Depends on: S11
