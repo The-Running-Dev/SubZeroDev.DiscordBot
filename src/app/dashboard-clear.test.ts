@@ -322,6 +322,7 @@ test('S12.1 the dialog for a forum says that whole posts go, with the replies of
   await dialog.button('No, keep everything').click();
 
   page.named('from').value = 'bots';
+  page.named('person').value = '';
   await press();
   assert.match(dialog.text, /A post whose first message is gone stays too, because I cannot tell who started it\./);
 });
@@ -335,4 +336,136 @@ test('S12.1 the dialog for replacing says that what is posted until the old chan
   await press();
   assert.match(dialog.text, /Also deleted is what is posted before the old channel is gone\./);
   assert.match(dialog.text, /Messages in threads are not counted\./);
+});
+
+test('S12 a person\'s ID under another choice in From is refused, not dropped', async (t) => {
+  const bot = await running(t);
+  bot.discord.post(2, { daysOld: 1 });
+  const { page, press } = await onPage(t, bot);
+  page.named('person').value = bot.discord.member;
+  await press(true);
+  assert.match(page.text, /choose "One person" under From, or empty the ID/);
+  await wait(200);
+  assert.deepEqual(saved(bot), []);
+  assert.deepEqual(bot.discord.deletes(), []);
+});
+
+/** Makes the page's next request that `wanted` picks fail as a lost connection does. */
+function losing(wanted: (path: string, method: string) => boolean): void {
+  const page = globalThis.fetch;
+  let lost = false;
+  globalThis.fetch = (input, options) => {
+    if (!lost && wanted(String(input), options?.method ?? 'GET')) {
+      lost = true;
+      return Promise.reject(new TypeError('fetch failed'));
+    }
+    return page(input, options);
+  };
+}
+
+test('S12.3 a lost look at the list does not stop the page from looking again', async (t) => {
+  const bot = await running(t);
+  bot.discord.post(250, { daysOld: 1 });
+  const release = holdingAfter(bot, 1);
+  const { page, press } = await onPage(t, bot);
+  await press(true);
+  await shows(page, /in work, 100 messages deleted/);
+  losing((path, method) => method === 'GET' && /\/clears$/.test(path));
+  await shows(page, /The list could not be read\. Trying again\./);
+  release();
+  await shows(page, /done, 250 messages deleted/);
+  assert.doesNotMatch(page.text, /could not be read/);
+});
+
+test('S12 a lost answer to Clear or Yes is said on the page', async (t) => {
+  const bot = await running(t);
+  bot.discord.post(2, { daysOld: 1 });
+  const { page, dialog, press } = await onPage(t, bot);
+  losing((path) => path.endsWith('/preview'));
+  await press();
+  assert.match(page.text, /No answer came back\. Nothing was started\./);
+  await press();
+  losing((path, method) => method === 'POST' && path.endsWith('/clears'));
+  await dialog.button('Yes, clear').click();
+  assert.match(page.text, /No answer came back\. Look in the list below to see whether the clear started\./);
+});
+
+test('S12.3 Cancel can be pressed again after it is refused or lost', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  discord.post(250, { daysOld: 1 });
+  const release = holdingAfter(bot, 1);
+  const { page, press } = await onPage(t, bot);
+  await press(true);
+  await shows(page, /in work, 100 messages deleted/);
+  const cancel = page.button('Cancel');
+
+  losing((path) => path.endsWith('/cancel'));
+  await cancel.click();
+  assert.match(page.text, /No answer came back\. The clear may still be running\./);
+  assert.equal(page.button('Cancel').disabled, false);
+
+  const network = globalThis.fetch;
+  globalThis.fetch = (input, options) => (String(input).endsWith('/cancel')
+    ? Promise.resolve(new Response(JSON.stringify({ message: 'You may not cancel this.' }), { status: 403 }))
+    : network(input, options));
+  await page.button('Cancel').click();
+  assert.match(page.text, /You may not cancel this\./);
+  assert.equal(page.button('Cancel').disabled, false);
+  release();
+});
+
+test('S12 pressing "Show older" twice asks once', async (t) => {
+  const bot = await running(t);
+  const { page } = await onPage(t, bot);
+  const network = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (input, options) => {
+    if (!String(input).includes('?after=')) return network(input, options);
+    asked += 1;
+    return Promise.resolve(new Response(JSON.stringify({ items: [], next: null })));
+  };
+  const older = page.one((one) => one.tag === 'button' && one.children.join('') === 'Show older');
+  await Promise.all([older.click(), older.click()]);
+  assert.equal(asked, 1);
+});
+
+test('S12 a channel that can no longer be cleared at the start is named', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const shut = discord.addChannel('shut');
+  await wait(200);
+  discord.post(2, { daysOld: 1 });
+  discord.post(2, { to: shut, daysOld: 1 });
+  const { page, dialog, press } = await onPage(t, bot, discord.channelId, shut.id);
+  await press();
+  shut.overwrites = [{ id: discord.botId, type: 1, allow: '0', deny: String(1n << 13n) }];
+  discord.dispatch('CHANNEL_UPDATE', discord.otherChannel(shut));
+  await wait(200);
+  await dialog.button('Yes, clear').click();
+  assert.match(page.text, /Started\. Left alone, because that is no longer possible there: # shut\./);
+});
+
+test('S12 a replacement that could not be named says what to rename it to', async (t) => {
+  const bot = await running(t);
+  allowChannels(bot);
+  bot.discord.post(2, { daysOld: 1 });
+  bot.discord.intercept = (r) => (r.method === 'PATCH' && /^\/channels\/\d+$/.test(r.path) ? { status: 403, body: { code: 50013 } } : null);
+  const { page, press } = await onPage(t, bot);
+  page.named('method').value = 'recreate';
+  await press(true);
+  await shows(page, /failed, replaced\./);
+  assert.match(page.text, /The new channel could not be given its name and place\. Please rename the new channel to general\./);
+});
+
+test('S12 a channel that was not replaced is not said to be still to come', async (t) => {
+  const bot = await running(t);
+  allowChannels(bot);
+  bot.discord.post(2, { daysOld: 1 });
+  bot.discord.intercept = (r) => (r.method === 'POST' && /^\/guilds\/\d+\/channels$/.test(r.path) ? { status: 400, body: { code: 50035 } } : null);
+  const { page, press } = await onPage(t, bot);
+  page.named('method').value = 'recreate';
+  await press(true);
+  await shows(page, /failed, not replaced\./);
+  assert.doesNotMatch(page.text, /not replaced yet|rename/);
 });

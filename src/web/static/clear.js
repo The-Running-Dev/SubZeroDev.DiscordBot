@@ -29,10 +29,16 @@ const failureTexts = {
   replacementGone: 'The new channel was deleted.',
   featureOff: 'Clearing was turned off in this server.',
   botRemoved: 'I was removed from the server.',
-  spareChannelLeft: 'The old channel is unchanged, but the new one could not be removed. Please delete it.',
-  severalReplacements: 'Several new channels were found for it. Please delete them and try again.',
+  temporaryNameLeft: 'The new channel could not be given its name and place.',
 };
-const failureText = (failure) => (failure.code === 'rejected' ? `Discord refused with code ${failure.discordCode}.` : failureTexts[failure.code] ?? 'Stopped by a problem inside the bot.');
+
+/** `channel` names one the page may not know yet, such as a channel made since it was loaded. */
+function failureText(failure, channel) {
+  if (failure.code === 'rejected') return `Discord refused with code ${failure.discordCode}.`;
+  if (failure.code === 'spareChannelLeft') return `The old channel is unchanged, but a new one could not be removed. Please delete ${channel(failure.channelId)}.`;
+  if (failure.code === 'severalReplacements') return `Several new channels were found for it. Please delete these and try again: ${failure.channelIds.map(channel).join(', ')}.`;
+  return failureTexts[failure.code] ?? 'Stopped by a problem inside the bot.';
+}
 
 /** A day, or a day and a time, read as UTC. Null when it is neither. */
 function readMoment(text) {
@@ -117,6 +123,7 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
     const targets = boxes.filter((input) => input.checked).map((input) => input.value);
     if (targets.length === 0) return 'Choose at least one channel.';
     const filter = { keepPinned: keepPinned.checked };
+    if (from.value !== 'one' && person.value.trim() !== '') return 'To clear only one person\'s messages, choose "One person" under From, or empty the ID.';
     const typed = lastN.value.trim();
     if (typed !== '') {
       if (!/^[1-9]\d{0,8}$/.test(typed)) return 'The number of newest messages has to be a whole number above 0.';
@@ -141,9 +148,21 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
   const leftOut = (excluded) => excluded.map((one) => `${named(one.id, one.name, '')}: ${one.why}`);
 
   async function start(preview, confirmation) {
-    const started = await ask(address, post({ previewId: preview.id, confirmation }));
+    let started;
+    try {
+      started = await ask(address, post({ previewId: preview.id, confirmation }));
+    } catch {
+      say('No answer came back. Look in the list below to see whether the clear started.');
+      return refresh();
+    }
     if (started.status !== 201) return say(started.body.message);
-    say(['Started.', ...(preview.excluded.length === 0 ? [] : [`Not cleared: ${leftOut(preview.excluded).join(' ')}`])].join(' '));
+    const taken = new Set(started.body.targets.map((target) => target.channelId));
+    const dropped = preview.channels.filter((channel) => !taken.has(channel.id)).map((channel) => named(channel.id, channel.name, channel.kind));
+    say([
+      'Started.',
+      ...(dropped.length === 0 ? [] : [`Left alone, because that is no longer possible there: ${dropped.join(', ')}.`]),
+      ...(preview.excluded.length === 0 ? [] : [`Not cleared: ${leftOut(preview.excluded).join(' ')}`]),
+    ].join(' '));
     await refresh();
   }
 
@@ -192,6 +211,8 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
       if (skip) return await start(made.body, 'skipped');
       say('');
       confirmWith(made.body);
+    } catch {
+      say('No answer came back. Nothing was started.');
     } finally {
       press.disabled = false;
     }
@@ -207,6 +228,7 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
   let timer;
   let gone = false;
   let looking = 0;
+  let lost = false;
   addEventListener('hashchange', () => {
     gone = true;
     clearTimeout(timer);
@@ -219,12 +241,18 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
       ? (target.deleted > 0 ? ` and ${counted(target.deleted, 'message')}` : '')
       : (target.threadsDeleted > 0 ? ` and ${counted(target.threadsDeleted, 'thread')}` : '');
     const state = { pending: 'waiting', running: 'in work', done: 'done', failed: 'failed', cancelled: 'cancelled' }[target.state];
-    const count = clear.method === 'recreate' ? (target.replacementId === null ? 'not replaced yet' : 'replaced') : `${target.countIsMinimum ? 'at least ' : ''}${deleted}${also} deleted`;
+    const ended = target.state === 'failed' || target.state === 'cancelled';
+    const replaced = target.replacementId === null ? `not replaced${ended ? '' : ' yet'}` : 'replaced';
+    const count = clear.method === 'recreate' ? replaced : `${target.countIsMinimum ? 'at least ' : ''}${deleted}${also} deleted`;
+    const channel = (id) => (names.get(id) ? named(id, '') : `the channel with ID ${id}`);
+    // Replaced, then stopped short of its end: the new channel may still have the name it was made under.
+    const rename = clear.method === 'recreate' && ended && target.replacementId !== null && target.failure?.code !== 'replacementGone';
     return [
       `${named(target.channelId, target.name, target.kind)}: ${state}, ${count}.`,
       ...(target.threadsKept > 0 ? [`${counted(target.threadsKept, posts ? 'post' : 'thread')} kept.`] : []),
       ...(target.undeletable > 0 ? [`${counted(target.undeletable, 'message')} could not be deleted.`] : []),
-      ...(target.failure ? [failureText(target.failure)] : []),
+      ...(target.failure ? [failureText(target.failure, channel)] : []),
+      ...(rename ? [`Please rename the new channel to ${target.name || names.get(target.channelId)}.`] : []),
     ].join(' ');
   }
 
@@ -236,8 +264,16 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
       const cancel = element('button', 'Cancel', { type: 'button', 'data-cancel': clear.id });
       cancel.addEventListener('click', async () => {
         cancel.disabled = true;
-        const done = await ask(`${address}/${clear.id}/cancel`, { method: 'POST' });
-        if (done.status !== 200) say(done.body.message);
+        try {
+          const done = await ask(`${address}/${clear.id}/cancel`, { method: 'POST' });
+          if (done.status !== 200) {
+            say(done.body.message);
+            cancel.disabled = false;
+          }
+        } catch {
+          say('No answer came back. The clear may still be running.');
+          cancel.disabled = false;
+        }
         await refresh();
       });
       parts.push(cancel);
@@ -259,10 +295,23 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
     if (gone) return;
     clearTimeout(timer);
     const mine = ++looking;
-    const found = await ask(address);
+    let found = null;
+    try {
+      found = await ask(address);
+    } catch {
+      // No answer, or one that cannot be read. The next look may get through.
+    }
     // A later look has already been started.
     if (gone || mine !== looking) return;
+    if (found === null) {
+      lost = true;
+      say('The list could not be read. Trying again.');
+      timer = setTimeout(refresh, pace * 5);
+      return;
+    }
     if (found.status === 200) {
+      if (lost) say('');
+      lost = false;
       newest = found.body.items;
       if (earlier.length === 0) next = found.body.next;
       older.hidden = next === null;
@@ -273,12 +322,20 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
   }
 
   older.addEventListener('click', async () => {
-    const found = await ask(`${address}?after=${encodeURIComponent(next)}`);
-    if (found.status !== 200) return say(found.body.message);
-    earlier = [...earlier, ...found.body.items];
-    next = found.body.next;
-    older.hidden = next === null;
-    draw();
+    // A second press would ask for the same page again and show it twice.
+    older.disabled = true;
+    try {
+      const found = await ask(`${address}?after=${encodeURIComponent(next)}`);
+      if (found.status !== 200) return say(found.body.message);
+      earlier = [...earlier, ...found.body.items];
+      next = found.body.next;
+      older.hidden = next === null;
+      draw();
+    } catch {
+      say('No answer came back. Try again.');
+    } finally {
+      older.disabled = false;
+    }
   });
 
   const form = element('form', [
