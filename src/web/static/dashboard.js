@@ -40,7 +40,7 @@ function servers({ servers: list, inviteLink }) {
 }
 
 const marks = { text: '#', announcement: '#', forum: '#', voice: '🔊', category: '▸', other: '#' };
-const rights = { manageSettings: 'change settings', clearInPlace: 'delete messages', deleteThreads: 'delete threads', recreateChannel: 'replace channels', timeout: 'time out members', kick: 'kick members' };
+const rights = { manageSettings: 'change settings', clearInPlace: 'delete messages', deleteThreads: 'delete threads', recreateChannel: 'replace channels', warn: 'warn members', timeout: 'time out members', kick: 'kick members', viewHistory: 'see the history of members' };
 
 /** As Discord lists them: those in no category first, then each category with what is in it. */
 function grouped(channels) {

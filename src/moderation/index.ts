@@ -1,21 +1,24 @@
 import type { Access, AccessError, Capability } from '../access/index.ts';
-import { type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Result, type UserId } from '../core/index.ts';
+import { type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type UserId } from '../core/index.ts';
 import type { DiscordClient, DiscordError, DiscordRequests } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
-import { type ActionKind, type ActionRow, type ActionState, isNotWritable, type Store } from '../store/index.ts';
+import { type ActionKind, type ActionRow, type ActionState, isNotWritable, type Store, type StoredAction } from '../store/index.ts';
 
 export type { ActionKind, ActionState } from '../store/index.ts';
 
 export interface ActionView {
   id: EntityId; member: UserId; actor: UserId | null; automatic: boolean; kind: ActionKind; reason: string; durationMs: number | null;
-  state: ActionState; causedBy: EntityId | null; at: Millis; voided: { at: Millis; by: UserId } | null;
+  state: ActionState; causedBy: EntityId | null; at: Millis; voided: { at: Millis; by: UserId | null } | null;
 }
+/** `punishment` is what the warning led to; nothing does yet. */
+export interface WarnOutcome { warning: ActionView; activeWarnings: number; punishment: ActionView | null }
 export type ModerationError = { module: 'moderation' } & (
   | { code: 'featureOff' }
   | { code: 'invalidDuration' }
   | { code: 'reasonTooLong' }
   | { code: 'notTimedOut' }
+  | { code: 'notWarning' }
   | { code: 'unsupportedChannel' }
   | { code: 'notFound' }
   /** `actionId` is null for slow mode, which has no record. */
@@ -24,6 +27,11 @@ export type ModerationError = { module: 'moderation' } & (
 
 type Answer<T> = Promise<Result<T, AccessError | ModerationError>>;
 export interface Moderation {
+  warn(actor: Actor, member: UserId, reason: string): Answer<WarnOutcome>;
+  /** The record stays, marked, and no longer counts. Voiding it again changes nothing. */
+  voidWarning(actor: Actor, id: EntityId): Answer<ActionView>;
+  /** Warnings and actions, newest first. */
+  history(actor: Actor, filter: { member?: UserId }, page: PageRequest): Promise<Result<Page<ActionView>, AccessError>>;
   timeout(actor: Actor, member: UserId, durationMs: number, reason: string): Answer<ActionView>;
   /** Fails with `notTimedOut`, and sends nothing, when no timeout is running. */
   removeTimeout(actor: Actor, member: UserId, reason: string): Answer<ActionView>;
@@ -64,6 +72,11 @@ const summaries: Record<'timeout' | 'untimeout' | 'kick', Record<'applied' | 'fa
   untimeout: { applied: 'A timeout was ended', failed: 'A timeout could not be ended', uncertain: 'A timeout may not have been ended' },
   kick: { applied: 'A member was kicked', failed: 'A member could not be kicked', uncertain: 'A member may not have been kicked' },
 };
+
+const viewOf = (row: StoredAction): ActionView => ({
+  id: row.id, member: row.memberId, actor: row.actorId, automatic: row.automatic, kind: row.kind, reason: row.reason, durationMs: row.durationMs,
+  state: row.state, causedBy: row.causedBy, at: row.createdAt, voided: row.voidedAt === null ? null : { at: row.voidedAt, by: row.voidedBy },
+});
 
 export function createModeration({ access, discord, settings, journal, store, log }: ModerationParts): Moderation {
   const refused = <C extends Exclude<ModerationError['code'], 'notApplied'>>(code: C) => fail({ module: 'moderation', code } as const);
@@ -145,6 +158,65 @@ export function createModeration({ access, discord, settings, journal, store, lo
   }
 
   return {
+    async warn(actor, member, given) {
+      const reason = given.toWellFormed();
+      const may = await allowed(actor, 'warn');
+      if (!may.ok) return may;
+      const ranked = await access.checkRank(actor, member);
+      if (!ranked.ok) return ranked;
+      if ([...reason].length > longestReason) return refused('reasonTooLong');
+      const found = await discord.fetchMember(actor.guildId, member);
+      if (!found.ok) return found.error.code === 'notFound' ? refused('notFound') : fail({ module: 'access', code: 'cannotCheck' } as const);
+
+      const now = discord.serverTime();
+      // Nothing is asked of Discord, so it is done once it is saved.
+      const row: ActionRow = {
+        id: newEntityId(now), guildId: actor.guildId, memberId: member, actorId: actor.userId, automatic: false, kind: 'warn', reason, durationMs: null,
+        state: 'applied', causedBy: null, createdAt: now,
+      };
+      let activeWarnings = 0;
+      const saved = save((tx) => {
+        tx.guilds.ensure(actor.guildId, now);
+        tx.moderation.insert(row);
+        activeWarnings = tx.moderation.activeWarnings(actor.guildId, member);
+        journal.add(tx, actor.guildId, { kind: 'moderation', summary: 'A member was warned', details: { actor: actor.userId, member, reason: reason || null } });
+      });
+      if (!saved) return refused('notWritable');
+      return ok({ warning: viewOf({ ...row, voidedAt: null, voidedBy: null }), activeWarnings, punishment: null });
+    },
+
+    async voidWarning(actor, id) {
+      const may = await access.check(actor, 'warn');
+      if (!may.ok) return may;
+      if (switchedOff(actor.guildId)) return refused('featureOff');
+      const read = (): StoredAction | undefined => store.read((tx) => tx.moderation.get(actor.guildId, id));
+      const found = read();
+      if (!found) return refused('notFound');
+      if (found.kind !== 'warn') return refused('notWarning');
+      const ranked = await access.checkRank(actor, found.memberId, 'actor');
+      if (!ranked.ok) return ranked;
+      const now = discord.serverTime();
+      const saved = save((tx) => {
+        if (!tx.moderation.voidWarning(actor.guildId, id, now, actor.userId)) return;
+        journal.add(tx, actor.guildId, {
+          kind: 'moderation', summary: 'A warning was voided', details: { actor: actor.userId, member: found.memberId, reason: found.reason || null },
+        });
+      });
+      if (!saved) return refused('notWritable');
+      const after = read();
+      return after ? ok(viewOf(after)) : refused('notFound');
+    },
+
+    async history(actor, { member }, { after, limit }) {
+      const may = await access.check(actor, 'viewHistory');
+      if (!may.ok) return may;
+      if (after !== undefined && !/^[0-9a-z]+$/.test(after)) return ok({ items: [], next: null });
+      const size = Math.min(Math.max(Math.trunc(limit ?? 50) || 50, 1), 100);
+      const rows = store.read((tx) => tx.moderation.list(actor.guildId, { member: member ?? null, before: after ?? null, limit: size + 1 }));
+      const items = rows.slice(0, size).map(viewOf);
+      return ok({ items, next: rows.length > size ? items.at(-1)?.id ?? null : null });
+    },
+
     timeout: (actor, member, durationMs, reason) => act(actor, member, reason, {
       kind: 'timeout', cap: 'timeout', durationMs,
       send: (requests, user, why) => requests.setTimeout(user, (discord.serverTime() + Math.min(durationMs, longestTimeoutMs - spare)) as Millis, why),

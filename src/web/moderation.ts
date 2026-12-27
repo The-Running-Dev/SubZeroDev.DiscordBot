@@ -1,11 +1,11 @@
 import type { IncomingMessage } from 'node:http';
 import { type Access, type AccessError, needed } from '../access/index.ts';
-import { type Actor, type ChannelId, parseSnowflake, type UserId } from '../core/index.ts';
+import { type Actor, type ChannelId, type EntityId, parseSnowflake, type UserId } from '../core/index.ts';
 import type { GuildView } from '../discord/index.ts';
 import { longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
 import { list, only } from './schedules.ts';
 
-export type ModeratingDoor = Pick<Moderation, 'timeout' | 'removeTimeout' | 'kick' | 'setSlowMode'>;
+export type ModeratingDoor = Pick<Moderation, 'timeout' | 'removeTimeout' | 'kick' | 'setSlowMode' | 'warn' | 'voidWarning' | 'history'>;
 
 /** What the routes need from the server they are part of. */
 export interface ModerationRoutesNeed<Call extends { request: IncomingMessage; url: URL }> {
@@ -23,7 +23,7 @@ const statuses: Record<(AccessError | ModerationError)['code'], number> = {
   invalidDuration: 400, reasonTooLong: 400, unsupportedChannel: 400,
   actorMissing: 403, actorOutranked: 403, protectedMember: 403,
   notFound: 404, notInServer: 404,
-  botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409,
+  botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409, notWarning: 409,
   notApplied: 502,
   cannotCheck: 503, notWritable: 503,
 };
@@ -36,7 +36,8 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
     const kind = channel === undefined ? undefined : guild.channels.get(channel)?.kind;
     const there = channel === undefined ? '' : ` in ${guild.channels.get(channel)?.name ?? 'that channel'}`;
     switch (error.code) {
-      case 'actorMissing': return `You need ${list(needed(error.capability, kind))}${there}. Nothing was done.`;
+      case 'actorMissing': if (error.capability === 'viewHistory') return 'You need one of Timeout Members, Kick Members, Ban Members or Manage Server to see the history.';
+        return `You need ${list(needed(error.capability, kind))}${there}. Nothing was done.`;
       case 'botMissing': return `I need ${list(access.botLacks(actor.guildId, error.capability, channel))}${there}. Nothing was done.`;
       case 'notInServer': return 'You are not in this server. Nothing was done.';
       case 'cannotCheck': return 'Discord is not answering, so your permissions could not be checked. Nothing was done. Try again shortly.';
@@ -49,6 +50,7 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
         : `Slow mode takes 0 to ${longestSlowModeSeconds.toLocaleString('en-US')} seconds; 0 turns it off. Nothing was changed.`;
       case 'reasonTooLong': return `A reason can have at most ${longestReason} characters. Nothing was done.`;
       case 'notTimedOut': return 'That member has no timeout. Nothing was done.';
+      case 'notWarning': return 'Only a warning can be voided. Nothing was changed.';
       case 'unsupportedChannel': return 'Slow mode can be set on text, voice, stage, forum and media channels. Nothing was changed.';
       case 'notFound': return 'That member is not in this server. Nothing was done.';
       case 'notApplied': return error.cause.code === 'unavailable' && error.cause.mayHaveHappened
@@ -76,7 +78,7 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
 
   return {
     /** `POST .../members/:member/:what`. */
-    async member(call: Call, server: string, member: string, what: 'timeout' | 'untimeout' | 'kick'): Promise<void> {
+    async member(call: Call, server: string, member: string, what: 'warn' | 'timeout' | 'untimeout' | 'kick'): Promise<void> {
       const given = only(await body(call), 'reason', ...(what === 'timeout' ? ['durationMs'] : []));
       const reason = given?.reason ?? '';
       const who = parseSnowflake(member) as UserId | null;
@@ -84,9 +86,29 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
       if (who === null) return notFound(call);
       const durationMs = typeof given.durationMs === 'number' ? given.durationMs : Number.NaN;
       // Both the member and the person asking are fetched from Discord.
-      await inServer(call, server, async (actor, guild) => reply(call, actor, guild, await (what === 'timeout'
-        ? moderation.timeout(actor, who, durationMs, reason.trim())
+      await inServer(call, server, async (actor, guild) => reply(call, actor, guild, await (what === 'warn' ? moderation.warn(actor, who, reason.trim())
+        : what === 'timeout' ? moderation.timeout(actor, who, durationMs, reason.trim())
         : what === 'untimeout' ? moderation.removeTimeout(actor, who, reason.trim()) : moderation.kick(actor, who, reason.trim()))), 2);
+    },
+
+    /** `GET .../history?member=&after=`. */
+    async history(call: Call, server: string): Promise<void> {
+      const member = call.url.searchParams.get('member') ?? '';
+      const after = call.url.searchParams.get('after') ?? undefined;
+      const who = member === '' ? null : parseSnowflake(member) as UserId | null;
+      if (member !== '' && who === null) return notFound(call);
+      await inServer(call, server, async (actor, guild) => reply(call, actor, guild,
+        await moderation.history(actor, who === null ? {} : { member: who }, after === undefined ? {} : { after })));
+    },
+
+    /** `POST .../warnings/:id/void`. */
+    async voidWarning(call: Call, server: string, warning: string): Promise<void> {
+      if (only(await body(call)) === null) return refuse(call, 400, 'invalid', notARequest);
+      await inServer(call, server, async (actor, guild) => {
+        const voided = await moderation.voidWarning(actor, warning as EntityId);
+        if (!voided.ok && voided.error.code === 'notFound') return refuse(call, 404, 'notFound', 'I cannot find that warning in this server. Nothing was changed.');
+        reply(call, actor, guild, voided);
+      }, 2);
     },
 
     /** `PUT .../channels/:channel/slow-mode`. */

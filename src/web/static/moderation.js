@@ -1,7 +1,17 @@
-// The dashboard's part for timeouts, kicks and slow mode. Who may do what is judged by the server; this only asks and shows.
+// The dashboard's part for warnings, timeouts, kicks, the history and slow mode. Who may do what is judged by the server; this only asks and shows.
 // Names that come from Discord go into the page as text only.
 
 const units = [['60000', 'minutes'], ['3600000', 'hours'], ['86400000', 'days']];
+const kinds = { warn: 'Warning', timeout: 'Timeout', untimeout: 'Timeout ended', kick: 'Kick', ban: 'Ban', unban: 'Unban' };
+const states = { applied: 'done', failed: 'failed', uncertain: 'may not have happened', requested: 'being done', due: 'waiting', withdrawn: 'withdrawn' };
+const erased = 'someone whose data was erased';
+// An ID, or a mention of one, and nothing else: digits in a name are not an ID.
+const idIn = (text) => /^\s*(?:<@!?)?(\d+)>?\s*$/.exec(text)?.[1];
+
+function lasting(ms) {
+  const [size, unit] = [...units].reverse().find(([one]) => ms % Number(one) === 0) ?? ['1000', 'seconds'];
+  return `${ms / Number(size)} ${unit}`;
+}
 
 export function moderationSection({ element, ask, grouped, labelled, marks }, server, channels, may) {
   const said = element('p', '', { role: 'status' });
@@ -33,13 +43,17 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
   const reason = element('input', [], { type: 'text', name: 'reason', maxlength: '400' });
 
   const onMember = (what, extra, done) => {
-    // An ID, or a mention of one, and nothing else: digits in a name are not an ID.
-    const who = /^\s*(?:<@!?)?(\d+)>?\s*$/.exec(member.value)?.[1];
+    const who = idIn(member.value);
     if (who === undefined) return say('Give the ID of the member.');
     return send(`members/${who}/${what}`, 'POST', { reason: reason.value, ...extra }, done);
   };
 
   const onMembers = [];
+  if (may.includes('warn')) {
+    const warn = button('Warn');
+    warn.addEventListener('click', () => onMember('warn', {}, 'Warned.'));
+    onMembers.push(warn, ' ');
+  }
   if (may.includes('timeout')) {
     const timeout = button('Time out');
     timeout.addEventListener('click', () => onMember('timeout', { durationMs: Number(amount.value) * Number(unit.value) }, 'Timed out.'));
@@ -58,6 +72,69 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
     ...onMembers,
   ]);
 
+  const history = may.includes('viewHistory') ? historySection() : [];
+
+  function historySection() {
+    const of = element('input', [], { type: 'text', name: 'historyOf', inputmode: 'numeric', maxlength: '32' });
+    const list = element('ul', []);
+    const show = button('Show history');
+    const older = button('Show older');
+    older.hidden = true;
+    let shown = '';
+    let next = null;
+
+    /** Shows the newest page, or adds the page after the last one shown. */
+    async function load(more) {
+      say('');
+      for (const one of buttons) one.disabled = true;
+      try {
+        const query = new URLSearchParams({ ...(shown === '' ? {} : { member: shown }), ...(more ? { after: next } : {}) });
+        const { status, body } = await ask(`api/servers/${server}/history?${query}`);
+        if (status !== 200) say(body.message ?? 'The history could not be read.');
+        else {
+          const items = body.items.map(record);
+          if (more) list.append(...items);
+          else list.replaceChildren(...items.length === 0 ? [element('li', 'Nothing is recorded.')] : items);
+          next = body.next;
+          older.hidden = next === null;
+        }
+      } catch {
+        say('The dashboard cannot be reached.');
+      }
+      for (const one of buttons) one.disabled = false;
+    }
+
+    function record({ id, kind, member: whom, actor, automatic, reason: why, durationMs, state, at, voided }) {
+      const by = actor !== null ? `by ${actor}` : automatic ? 'by the bot, automatically' : `by ${erased}`;
+      const now = voided ? `voided by ${voided.by ?? erased} on ${new Date(voided.at).toLocaleString()}, no longer counts`
+        : kind === 'warn' && state === 'applied' ? 'active' : states[state];
+      const voids = kind === 'warn' && !voided && may.includes('warn') ? button('Void') : null;
+      const item = element('li', [
+        element('time', new Date(at).toLocaleString(), { datetime: new Date(at).toISOString() }),
+        ` ${kinds[kind]}${durationMs === null ? '' : ` for ${lasting(durationMs)}`} of ${whom} ${by} (${now})${why === '' ? '' : `: ${why}`} `,
+        voids,
+      ]);
+      voids?.addEventListener('click', async () => {
+        await send(`warnings/${id}/void`, 'POST', {}, 'Voided.');
+        const told = said.textContent;
+        await load(false);
+        if (said.textContent === '') say(told);
+      });
+      return item;
+    }
+
+    show.addEventListener('click', () => {
+      const given = of.value.trim();
+      const who = idIn(given);
+      if (given !== '' && who === undefined) return say('Give the ID of the member, or leave it empty for everyone.');
+      shown = who ?? '';
+      return load(false);
+    });
+    older.addEventListener('click', () => load(true));
+
+    return [element('h3', 'History'), element('p', [labelled('Member ID, or empty for everyone', of), ' ', show]), list, older];
+  }
+
   // Slow mode can be allowed in one channel alone, so it is offered to everyone and the server answers.
   const channel = element('select', grouped(channels).filter((one) => one.kind !== 'category' && one.kind !== 'announcement')
     .map((one) => element('option', `${marks[one.kind]} ${one.name}`, { value: one.id })), { name: 'slowChannel' });
@@ -74,5 +151,6 @@ export function moderationSection({ element, ask, grouped, labelled, marks }, se
     members,
     element('p', [labelled('Slow mode in', channel), ' ', labelled('Seconds', seconds), ' ', set]),
     said,
+    ...history,
   ];
 }

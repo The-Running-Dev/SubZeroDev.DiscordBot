@@ -302,3 +302,200 @@ test('S15.7 the dashboard refuses those without rights, hidden channels and othe
   assert.equal(await send(discord.moderator, 'POST', `/members/${discord.member}/kick`, { reason: 'bad \ud800 text' }), 200);
   assert.deepEqual(records(bot).map((one) => [one.state, one.reason]), [['applied', 'bad \ufffd text']]);
 });
+
+const banMembers = 1n << 2n;
+const manageServer = 1n << 5n;
+const serverB = '2000' as Snowflake;
+
+/** What the moderators' role allows from now on. */
+function moderatorsMay({ discord }: Running, permissions: bigint) {
+  discord.rolePermissions.set(discord.moderatorRole, permissions);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+}
+const warn = async (bot: Running, reason: string, user: Snowflake = bot.discord.moderator) => (await said(bot, 'warn', { member: bot.discord.member, reason }, user)).text;
+/** The dashboard of one server, for someone signed in. */
+async function dashboard(bot: Running, user: Snowflake = bot.discord.moderator, guild: Snowflake = bot.discord.guildId) {
+  const page = browser(bot);
+  await page.signIn(user, [bot.discord.guildId, guild]);
+  const send = async (method: string, path: string, body?: object) => {
+    const answer = await page.open(`/api/servers/${guild}${path}`, { method, headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' }, ...(body ? { body } : {}) });
+    return { status: answer.status, body: JSON.parse(answer.text) };
+  };
+  return { history: (query = '') => send('GET', `/history${query}`), post: (path: string, body: object = {}) => send('POST', path, body) };
+}
+const id = (bot: Running, reason: string) => String(query(bot, `SELECT id FROM moderation_action WHERE reason = '${reason}'`)[0]?.id);
+
+test('S16.1 /warn adds a warning and says how many are active', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const first = await said(bot, 'warn', { member: discord.member, reason: 'first' });
+  assert.equal(first.text, `Warned <@${discord.member}>. They now have 1 active warning.`);
+  assert.equal(first.private, true);
+  assert.equal(await warn(bot, 'second'), `Warned <@${discord.member}>. They now have 2 active warnings.`);
+
+  const done = { kind: 'warn', state: 'applied', member_id: discord.member, actor_id: discord.moderator, duration_ms: null };
+  assert.deepEqual(records(bot), [{ reason: 'first', ...done }, { reason: 'second', ...done }]);
+  assert.deepEqual(entries(bot)[0], { summary: 'A member was warned', details: { actor: discord.moderator, member: discord.member, reason: 'first' } });
+  assert.deepEqual(sent(bot), []);
+
+  const web = await dashboard(bot);
+  const third = await web.post(`/members/${discord.member}/warn`, { reason: 'third' });
+  assert.deepEqual([third.status, third.body.activeWarnings, third.body.punishment, third.body.warning.kind, third.body.warning.reason], [200, 3, null, 'warn', 'third']);
+
+  assert.match(await warn(bot, 'mine', discord.member), /You need .*Timeout Members.*Nothing was done\./);
+  assert.match((await said(bot, 'warn', { member: owner })).text, /cannot be used on the server owner/);
+  assert.match((await said(bot, 'warn', { member: peer })).text, /ranks equal to or above you/);
+  assert.match((await said(bot, 'warn', { member: discord.member, reason: 'x'.repeat(401) })).text, /at most 400 characters/);
+  assert.equal(records(bot).length, 3);
+});
+
+test('S16.2 the history lists warnings and actions, newest first, in Discord and on the dashboard', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const before = Math.trunc(discord.now() / 1000);
+  await said(bot, 'timeout', { member: discord.member, duration: '10m', reason: 'too loud' });
+  await warn(bot, 'spamming');
+  await said(bot, 'untimeout', { member: discord.member });
+
+  const shown = await said(bot, 'history', { member: discord.member });
+  assert.equal(shown.private, true);
+  const lines = shown.text.split('\n');
+  const who = `of <@${discord.member}> by <@${discord.moderator}>`;
+  assert.deepEqual(lines.map((line) => line.replace(/<t:\d+:f>/, 'WHEN')), [
+    `WHEN Timeout ended ${who} (done)`,
+    `**1.** WHEN Warning ${who} (active): spamming`,
+    `WHEN Timeout for 10 minutes ${who} (done): too loud`,
+  ]);
+  const at = Number(/<t:(\d+):f>/.exec(lines[2] ?? '')?.[1]);
+  assert.ok(at >= before && at <= before + 30, String(at));
+  assert.deepEqual(shown.buttons.map((b) => b.label), ['Void 1', 'Refresh']);
+  assert.equal((await said(bot, 'history', {})).text, shown.text);
+  assert.equal((await said(bot, 'history', { member: peer })).text, `Nothing is recorded about <@${peer}>.`);
+
+  const web = await dashboard(bot);
+  const { status, body } = await web.history(`?member=${discord.member}`);
+  assert.equal(status, 200);
+  assert.equal(body.next, null);
+  assert.deepEqual(body.items.map((one: Record<string, unknown>) => [one.kind, one.reason, one.actor, one.member, one.state, one.voided]), [
+    ['untimeout', '', discord.moderator, discord.member, 'applied', null],
+    ['warn', 'spamming', discord.moderator, discord.member, 'applied', null],
+    ['timeout', 'too loud', discord.moderator, discord.member, 'applied', null],
+  ]);
+  assert.deepEqual((await web.history(`?member=${peer}`)).body, { items: [], next: null });
+  assert.equal((await web.history()).body.items.length, 3);
+});
+
+test('S16.2 a long history comes in pages', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  for (let i = 1; i <= 10; i += 1) await warn(bot, `number ${i}`);
+  const first = await bot.ask(discord.moderator, 'history', { member: discord.member });
+  assert.match(first.reply.text, /number 10\n/);
+  assert.doesNotMatch(first.reply.text, /number 2\n/);
+  const older = first.reply.buttons.find((b) => b.label === 'Older');
+  assert.ok(older);
+  discord.press(discord.moderator, older.id, first.token);
+  await until('the older ones', () => /number 1$/.test(bot.text(first.token) ?? ''));
+  assert.match(bot.text(first.token) ?? '', /number 2\n/);
+  assert.doesNotMatch(bot.text(first.token) ?? '', /number 3/);
+});
+
+test('S16.3 a voided warning stays in the history, marked, and no longer counts', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await warn(bot, 'kept');
+  await warn(bot, 'by mistake');
+  const listed = await bot.ask(discord.moderator, 'history', { member: discord.member });
+  const button = listed.reply.buttons.find((b) => b.label === 'Void 1');
+  assert.ok(button);
+  discord.press(discord.moderator, button.id, listed.token);
+  await until('the mark', () => /voided/.test(bot.text(listed.token) ?? ''));
+  const lines = (bot.text(listed.token) ?? '').split('\n').map((line) => line.replace(/<t:\d+:f>/g, 'WHEN'));
+  const who = `of <@${discord.member}> by <@${discord.moderator}>`;
+  assert.deepEqual(lines, [
+    `WHEN Warning ${who} (voided by <@${discord.moderator}> WHEN, no longer counts): by mistake`,
+    `**1.** WHEN Warning ${who} (active): kept`,
+  ]);
+  assert.equal(await warn(bot, 'next'), `Warned <@${discord.member}>. They now have 2 active warnings.`);
+  assert.deepEqual(records(bot).map((one) => one.reason), ['kept', 'by mistake', 'next']);
+  assert.deepEqual(entries(bot).map((one) => one.summary), ['A member was warned', 'A member was warned', 'A warning was voided', 'A member was warned']);
+
+  const web = await dashboard(bot);
+  const voided = await web.post(`/warnings/${id(bot, 'kept')}/void`);
+  assert.equal(voided.status, 200);
+  assert.equal(voided.body.voided.by, discord.moderator);
+  assert.ok(voided.body.voided.at > 0);
+  // Voiding it again changes nothing.
+  assert.deepEqual((await web.post(`/warnings/${id(bot, 'kept')}/void`)).body, voided.body);
+  assert.equal(entries(bot).filter((one) => one.summary === 'A warning was voided').length, 2);
+  assert.equal(await warn(bot, 'last'), `Warned <@${discord.member}>. They now have 2 active warnings.`);
+
+  await said(bot, 'kick', { member: discord.member, reason: 'not a warning' });
+  const other = await web.post(`/warnings/${id(bot, 'not a warning')}/void`);
+  assert.deepEqual([other.status, other.body.code], [409, 'notWarning']);
+  assert.deepEqual(query(bot, 'SELECT reason FROM moderation_action WHERE voided_at IS NOT NULL ORDER BY id').map((row) => row.reason), ['kept', 'by mistake']);
+});
+
+test('S16.3 nobody voids a warning of a member who ranks with them or above', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await warn(bot, 'before the promotion');
+  discord.memberRoles.set(discord.member, [discord.moderatorRole]);
+  const web = await dashboard(bot);
+  const refused = await web.post(`/warnings/${id(bot, 'before the promotion')}/void`);
+  assert.deepEqual([refused.status, refused.body.code], [403, 'actorOutranked']);
+  assert.deepEqual(query(bot, 'SELECT voided_at FROM moderation_action'), [{ voided_at: null }]);
+});
+
+test('S16.4 only those who may time out, kick, ban or manage the server see the history', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await warn(bot, 'secret reason');
+
+  const refused = await said(bot, 'history', { member: discord.member }, discord.member);
+  assert.match(refused.text, /You need one of .*Timeout Members.*Kick Members.*Ban Members.*Manage Server/);
+  assert.doesNotMatch(refused.text, /secret reason/);
+  const theirs = await (await dashboard(bot, discord.member)).history();
+  assert.ok(theirs.status === 403 || theirs.status === 404, String(theirs.status));
+  assert.equal(theirs.body.items, undefined);
+
+  // A moderator who may delete messages, and nothing else of these.
+  moderatorsMay(bot, view);
+  assert.match((await said(bot, 'history', { member: discord.member })).text, /You need one of/);
+  for (const one of [timeoutMembers, kickMembers, banMembers, manageServer]) {
+    moderatorsMay(bot, view | one);
+    const shown = await said(bot, 'history', { member: discord.member });
+    assert.match(shown.text, /secret reason/, String(one));
+    assert.equal(shown.buttons.some((b) => b.label === 'Void 1'), one === timeoutMembers, String(one));
+  }
+
+  moderatorsMay(bot, view | kickMembers);
+  const web = await dashboard(bot);
+  assert.equal((await web.history()).status, 200);
+  const void_ = await web.post(`/warnings/${id(bot, 'secret reason')}/void`);
+  assert.deepEqual([void_.status, void_.body.code], [403, 'actorMissing']);
+});
+
+test('S16.5 a record of one server is not found on another', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await warn(bot, 'in server A');
+  discord.invite(serverB);
+  const channel = discord.addChannel('b', { guildId: serverB });
+  const here = discord.commandsIn;
+
+  const web = await dashboard(bot, owner, serverB);
+  const elsewhere = await web.post(`/warnings/${id(bot, 'in server A')}/void`);
+  assert.deepEqual([elsewhere.status, elsewhere.body.code], [404, 'notFound']);
+  assert.deepEqual((await web.history()).body, { items: [], next: null });
+  assert.deepEqual((await web.history(`?member=${discord.member}`)).body.items, []);
+
+  const listed = await bot.ask(discord.moderator, 'history', { member: discord.member });
+  const button = listed.reply.buttons.find((b) => b.label === 'Void 1');
+  assert.ok(button);
+  discord.commandsIn = channel.id;
+  const pressed = discord.press(owner, button.id, listed.token);
+  await until('a refusal', () => discord.replies.get(pressed)?.some((reply) => /cannot find that warning/.test(reply.text)));
+  discord.commandsIn = here;
+  assert.deepEqual(query(bot, 'SELECT voided_at FROM moderation_action'), [{ voided_at: null }]);
+});
