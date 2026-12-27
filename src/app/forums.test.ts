@@ -263,6 +263,9 @@ test('with `last`, posts whose first message is gone are counted as kept, also w
   discord.thread({ daysOld: 5, by: robot });
   const person = discord.thread({ daysOld: 6, by: ann });
   assert.match(await clearForum({ from: 'bots', last: 5 }), /^Deleted 1 post from <#200>\. 2 posts kept, /);
+  // One that is newer than those meant takes the place of none of them.
+  for (const daysOld of [4, 7]) discord.thread({ daysOld, by: robot });
+  assert.match(await clearForum({ from: 'bots', last: 2 }), /^Deleted 2 posts from <#200>\. 1 post kept, /);
   assert.deepEqual(discord.threads, [...lost, person]);
 });
 
