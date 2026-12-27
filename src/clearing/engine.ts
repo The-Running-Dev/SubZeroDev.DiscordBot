@@ -198,10 +198,9 @@ export function createEngine({ discord, access, store, log, pace }: ClearingPart
         const problem = meant.ok ? null : problemOf(meant.error);
         if (problem && !isRejected(problem, unknownChannel)) return problem;
         posts.shift();
-        if (meant.ok && meant.value) {
-          left -= 1;
-          lowest = post.id;
-        }
+        if (meant.ok && meant.value) left -= 1;
+        // A post whose start is gone does not count as one of the N, but it is within reach, so the report names it as kept.
+        if (meant.ok && meant.value !== false) lowest = post.id;
         return next;
       }
       if (lowest === null) return 'done';

@@ -255,6 +255,31 @@ test('inside a post, `/clear` says how to clear the forum and does nothing, and 
   assert.deepEqual(discord.threads, []);
 });
 
+test('with `last`, posts whose first message is gone are counted as kept, also when no post matches', async (t) => {
+  const { discord, clearForum } = await beginForum(t);
+  const lost = [3, 9].map((daysOld) => discord.thread({ daysOld, replies: 1 }));
+  for (const post of lost) loseFirst(post);
+  assert.match(await clearForum({ from: 'bots', last: 5 }), /^Deleted 0 posts from <#200>\. 2 posts kept, /);
+  discord.thread({ daysOld: 5, by: robot });
+  const person = discord.thread({ daysOld: 6, by: ann });
+  assert.match(await clearForum({ from: 'bots', last: 5 }), /^Deleted 1 post from <#200>\. 2 posts kept, /);
+  assert.deepEqual(discord.threads, [...lost, person]);
+});
+
+test('confirming a second clear of the same forum names the forum, not the channel of the command', async (t) => {
+  const { discord, ask, channel, text } = await beginForum(t);
+  for (let i = 0; i < 5; i++) discord.thread({ daysOld: 2 + i });
+  discord.intercept = async (r) => {
+    if (r.method === 'DELETE') await wait(200);
+    return null;
+  };
+  const [first, second] = [await ask(discord.moderator, 'clear', { channel }), await ask(discord.moderator, 'clear', { channel })];
+  discord.press(discord.moderator, first.confirm, first.token);
+  await until('the first deletion', () => discord.deletes().length > 0);
+  const answer = discord.press(discord.moderator, second.confirm, second.token);
+  await until('the refusal', () => /^<#200> is already being cleared\./.test(text(answer) ?? ''));
+});
+
 for (const inside of [true, false]) {
   test(`once the reply has expired, progress is ${inside ? 'never posted in a post, where it would count as a newer reply' : 'posted in the channel of the command, in posts'}`, async (t) => {
     const { discord, ask, channel, logged } = await beginForum(t);
@@ -271,7 +296,7 @@ for (const inside of [true, false]) {
     const posted = discord.requests.filter((r) => r.method === 'POST' && /^\/channels\/\d+\/messages$/.test(r.path)).map((r) => r.path);
     assert.deepEqual(posted, inside ? [] : [`/channels/${discord.office.id}/messages`]);
     assert.deepEqual(discord.threads, []);
-    if (!inside) await until('the final count', () => /\b6 posts deleted/.test(discord.office.messages.at(-1)?.content ?? ''));
+    if (!inside) await until('the final count', () => /^Clearing another channel.*\b6 posts deleted/.test(discord.office.messages.at(-1)?.content ?? ''));
   });
 }
 

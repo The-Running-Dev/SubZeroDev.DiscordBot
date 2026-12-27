@@ -13,7 +13,7 @@ export { isWipe, type RoughCount } from './filter.ts';
 export type ClearingError = { module: 'clearing' } & (
   | { code: 'unsupportedChannel' }
   | { code: 'invalidFilter'; field: keyof ClearFilter }
-  | { code: 'channelBusy'; clearId: EntityId }
+  | { code: 'channelBusy'; channelId: ChannelId; clearId: EntityId }
   /** Used already, too old, or made before the bot restarted. */
   | { code: 'previewExpired' }
   | { code: 'notFound' }
@@ -159,7 +159,7 @@ export function createClearing(parts: ClearingParts): Clearing {
     }
     const busy = saving((tx) => tx.clears.holding(channelId));
     if (!busy.ok) return busy;
-    if (busy.value !== null) return fail({ module: 'clearing', code: 'channelBusy', clearId: busy.value });
+    if (busy.value !== null) return fail({ module: 'clearing', code: 'channelBusy', channelId, clearId: busy.value });
     return ok({ id: channelId, name: channel.name, kind: channel.kind, threadsKept });
   }
 

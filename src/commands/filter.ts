@@ -19,7 +19,7 @@ export const filterOptions: CommandOption[] = [
   },
   { name: optionOf.before, kind: 'text', description: `Only what was sent before this moment in UTC: ${example}. No time means 00:00.` },
   { name: optionOf.after, kind: 'text', description: `Only what was sent after this moment in UTC: ${example}. No time means 00:00.` },
-  { name: optionOf.keepPinned, kind: 'switch', description: 'Pinned messages stay, and so do pinned posts and threads that have a pinned message.' },
+  { name: optionOf.keepPinned, kind: 'switch', description: 'Pinned messages and posts stay, and so do threads and posts that have a pinned message.' },
 ];
 
 /** Reads `2026-12-31` (its first moment) and `2026-12-31 18:00`, in UTC. Null for anything else, also for a day that does not exist. */
