@@ -162,7 +162,16 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
         return;
       case 'actorMissing': refuse(call, 403, 'notAllowed', error.capability === 'kick' || error.capability === 'ban'
         ? `A rule that ${error.capability}s can only be changed by someone with ${error.capability === 'ban' ? 'Ban' : 'Kick'} Members. Nothing was changed.`
+        : error.capability === 'grantRoles' ? 'Choosing roles to give needs Manage Roles. Nothing was saved.'
         : 'You may not do this here. Nothing was changed.');
+        return;
+      case 'botMissing': refuse(call, 409, 'botMissing', error.capability === 'grantRoles' ? 'I need Manage Roles to give roles. Nothing was saved.' : 'I lack a permission for that. Nothing was saved.');
+        return;
+      case 'actorOutranked': refuse(call, 403, 'notAllowed', 'A chosen role ranks equal to or above your highest role. Nothing was saved.');
+        return;
+      case 'botOutranked': refuse(call, 409, 'botOutranked', 'A chosen role ranks equal to or above mine. Move my role higher first. Nothing was saved.');
+        return;
+      case 'roleNotGrantable': refuse(call, 400, 'invalid', 'A chosen role is gone or is managed by an integration. Nothing was saved.');
         return;
       case 'outdated': refuse(call, 409, 'outdated', 'Someone else saved first. These are their settings; yours were not saved.', { current: error.current });
         return;
@@ -233,7 +242,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
       name: guild.name,
       // A channel can be seen inside a category that cannot; not even that category's ID is told then.
       channels: shown.map(({ id, name, kind, parentId }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null })),
-      roles: [...guild.roles.values()].filter((role) => role.id !== (guildId as string)).sort((a, b) => b.position - a.position).map(({ id, name }) => ({ id, name })),
+      roles: [...guild.roles.values()].filter((role) => role.id !== (guildId as string)).sort((a, b) => b.position - a.position).map(({ id, name, managed }) => ({ id, name, managed })),
       may: capabilities.filter((_, at) => may[at]?.ok),
     });
   }

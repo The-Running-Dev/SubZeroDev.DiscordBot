@@ -21,7 +21,7 @@ export interface ModerationRoutesNeed<Call extends { request: IncomingMessage; u
 
 const statuses: Record<(AccessError | ModerationError)['code'], number> = {
   invalidDuration: 400, reasonTooLong: 400, unsupportedChannel: 400,
-  actorMissing: 403, actorOutranked: 403, protectedMember: 403,
+  actorMissing: 403, actorOutranked: 403, protectedMember: 403, roleNotGrantable: 403,
   notFound: 404, notInServer: 404,
   botMissing: 409, botOutranked: 409, featureOff: 409, notTimedOut: 409, notWarning: 409, alreadyBanned: 409, notDue: 409,
   notApplied: 502,
@@ -42,6 +42,7 @@ export function createModerationRoutes<Call extends { request: IncomingMessage; 
       case 'notInServer': return 'You are not in this server. Nothing was done.';
       case 'cannotCheck': return 'Discord is not answering, so your permissions could not be checked. Nothing was done. Try again shortly.';
       case 'protectedMember': return 'This cannot be used on the server owner, on me or on yourself. Nothing was done.';
+      case 'roleNotGrantable': return 'That role cannot be given. Nothing was done.';
       case 'actorOutranked': return 'That member ranks equal to or above you. Nothing was done.';
       case 'botOutranked': return 'That member ranks equal to or above me, so I cannot do that until my role is moved higher. Nothing was done.';
       case 'featureOff': return 'Moderation is turned off in this server. Nothing was done.';

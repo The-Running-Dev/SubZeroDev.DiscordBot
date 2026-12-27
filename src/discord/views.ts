@@ -9,7 +9,15 @@ export interface ChannelView { id: ChannelId; name: string; kind: ClearableKind 
 /** What a new channel needs to be like this one. `properties` are Discord's own fields for this kind of channel, such as the topic and the slow mode. */
 export interface ChannelSnapshot { name: string; kind: ClearableKind; parentId: ChannelId | null; position: number; overwrites: OverwriteView[]; properties: Record<string, unknown> }
 export interface RoleView { id: RoleId; name: string; position: number; permissions: bigint; managed: boolean }
-export interface MemberView { userId: UserId; roleIds: RoleId[]; timedOutUntil: Millis | null }
+export interface MemberView {
+  userId: UserId;
+  /** The nickname in this server, or else the name the person shows everywhere. */
+  displayName: string;
+  isBot: boolean; roleIds: RoleId[];
+  /** Has not yet agreed to the server's rules where it asks for that. */
+  pendingScreening: boolean;
+  timedOutUntil: Millis | null;
+}
 /** `starter` is the line at the top of a thread that shows the message it began with. */
 export interface MessageView {
   id: MessageId; pinned: boolean; deletable: boolean; starter: boolean;
@@ -26,7 +34,7 @@ export interface ThreadView {
   newestMessageId: MessageId | null;
 }
 export interface GuildView {
-  id: GuildId; name: string; ownerId: UserId; available: boolean;
+  id: GuildId; name: string; ownerId: UserId; memberCount: number; available: boolean;
   channels: ReadonlyMap<ChannelId, ChannelView>; roles: ReadonlyMap<RoleId, RoleView>; self: MemberView;
   /** Where people who fall silent in a voice channel are moved, and where Discord posts its own messages. */
   afkChannelId: ChannelId | null; systemChannelId: ChannelId | null;
@@ -61,7 +69,7 @@ export const isPassing = ({ code }: DiscordError): boolean => code === 'unavaila
  * At most 25 choices. The file is a text file. `needsFile` is on a choice that nobody can make without having seen the file:
  * where Discord refuses the file, the choice is left out and this text says why.
  */
-export interface OutgoingMessage { text: string; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean; needsFile?: string }[] }
+export interface OutgoingMessage { text: string; /** The one person the message may notify; without it, nobody. */ mention?: UserId; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean; needsFile?: string }[] }
 
 /** The targets with each category replaced by what is in it, in the order Discord shows them. */
 export function channelsOf(channels: ReadonlyMap<ChannelId, ChannelView> | undefined, targets: ChannelId[]): ChannelId[] {

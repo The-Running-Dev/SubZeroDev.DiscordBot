@@ -19,13 +19,13 @@ export interface ScheduleRoutesNeed<Call extends { request: IncomingMessage; url
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel',
-  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members',
+  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members', manageRoles: 'Manage Roles',
 };
 export const list = (permissions: DiscordPermission[]): string => permissions.map((p) => permissionNames[p]).join(', ').replace(/, ([^,]*)$/, ' and $1');
 
 const statuses: Record<(AccessError | ScheduleError)['code'], number> = {
   invalid: 400, unsupportedChannel: 400,
-  actorMissing: 403, actorOutranked: 403, protectedMember: 403,
+  actorMissing: 403, actorOutranked: 403, protectedMember: 403, roleNotGrantable: 403,
   notFound: 404, notInServer: 404,
   botMissing: 409, botOutranked: 409, featureOff: 409,
   tooMany: 429,
@@ -86,7 +86,7 @@ export function createScheduleRoutes<Call extends { request: IncomingMessage; ur
       case 'botMissing': return `I need ${list(access.botLacks(actor.guildId, error.capability, id))} ${there}.`;
       case 'notInServer': return 'You are not in this server.';
       // Schedules act on no member, so these do not come up.
-      case 'actorOutranked': case 'botOutranked': case 'protectedMember': return 'You may not do that.';
+      case 'actorOutranked': case 'botOutranked': case 'protectedMember': case 'roleNotGrantable': return 'You may not do that.';
       case 'cannotCheck': return 'Discord is not answering, so your permissions could not be checked. Try again shortly.';
       case 'unsupportedChannel': return 'Choose text or announcement channels, forums, voice channels or categories.';
       case 'invalid': return invalid[error.field];

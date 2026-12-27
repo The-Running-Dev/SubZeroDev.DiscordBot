@@ -38,7 +38,7 @@ const channelsNamed = 10;
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
-  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members',
+  manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members', manageRoles: 'Manage Roles',
 };
 const list = (permissions: readonly DiscordPermission[]): string => permissions.map((p) => `**${permissionNames[p]}**`).join(', ');
 const counted = (count: number, one: string): string => `${count.toLocaleString('en-US')} ${one}${count === 1 ? '' : 's'}`;
@@ -254,7 +254,7 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
       case 'botMissing': return `I need ${list(lacking(error.capability, error.channelId))} in ${there} to clear it. Nothing was deleted.`;
       case 'notInServer': return 'You are not in this server. Nothing was deleted.';
       // Nothing here acts on a member, so these do not come up.
-      case 'actorOutranked': case 'botOutranked': case 'protectedMember': return 'You may not do that. Nothing was deleted.';
+      case 'actorOutranked': case 'botOutranked': case 'protectedMember': case 'roleNotGrantable': return 'You may not do that. Nothing was deleted.';
       case 'cannotCheck': return `${unchecked(error.until)} Nothing was deleted. ${tryAgain(error.until)}`;
       case 'unsupportedChannel': return 'I can only clear text and announcement channels, forums, and the chat of voice channels. To clear the channel or forum a thread is in, name it with `channel`. Nothing was deleted.';
       case 'nothingToClear': return 'None of these channels can be cleared. To see why, name one alone with `channel`. Nothing was deleted.';

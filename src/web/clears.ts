@@ -22,14 +22,14 @@ const pageSize = 20;
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel',
-  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members',
+  readMessageHistory: 'Read Message History', manageThreads: 'Manage Threads', connect: 'Connect', manageChannels: 'Manage Channels', timeoutMembers: 'Timeout Members', kickMembers: 'Kick Members', banMembers: 'Ban Members', manageRoles: 'Manage Roles',
 };
 const list = (permissions: DiscordPermission[]): string => permissions.map((p) => permissionNames[p]).join(', ').replace(/, ([^,]*)$/, ' and $1');
 const whoMayCopy = (needsAdministrator: boolean): string => (needsAdministrator ? 'as only an administrator may' : 'as I do not have that permission myself');
 
 const statuses: Record<(AccessError | ClearingError)['code'], number> = {
   invalidFilter: 400, recreateWithFilter: 400, unsupportedChannel: 400, nothingToClear: 400,
-  actorMissing: 403, actorOutranked: 403, protectedMember: 403,
+  actorMissing: 403, actorOutranked: 403, protectedMember: 403, roleNotGrantable: 403,
   notFound: 404, notInServer: 404,
   botMissing: 409, botOutranked: 409, protectedChannel: 409, cannotCopyPermissions: 409, channelBusy: 409, previewExpired: 409, tooLateToCancel: 409, featureOff: 409,
   tooMany: 429,
@@ -87,7 +87,7 @@ export function createClearRoutes<Call extends { request: IncomingMessage; url: 
       case 'botMissing': return `I need ${list(access.botLacks(actor.guildId, error.capability, id))} there.`;
       case 'notInServer': return 'You are not in this server.';
       // Nothing here acts on a member, so these do not come up.
-      case 'actorOutranked': case 'botOutranked': case 'protectedMember': return 'You may not do that.';
+      case 'actorOutranked': case 'botOutranked': case 'protectedMember': case 'roleNotGrantable': return 'You may not do that.';
       case 'cannotCheck': return 'Discord is not answering, so your permissions could not be checked. Try again shortly.';
       case 'unsupportedChannel': return 'Only text and announcement channels, forums, and the chat of voice channels can be cleared.';
       case 'nothingToClear': return 'None of these channels can be cleared. To see why, choose one alone.';

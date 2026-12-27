@@ -36,7 +36,7 @@ export function requestFor(m: OutgoingMessage, edits: boolean): { body: RESTPatc
   return {
     body: {
       content: m.text,
-      allowed_mentions: { parse: [] },
+      allowed_mentions: { parse: [], ...(m.mention === undefined ? {} : { users: [m.mention] }) },
       components: Array.from({ length: Math.ceil(choices.length / buttonsInRow) }, (_, row) => ({
         type: ComponentType.ActionRow,
         components: choices.slice(row * buttonsInRow, (row + 1) * buttonsInRow).map((c) => ({

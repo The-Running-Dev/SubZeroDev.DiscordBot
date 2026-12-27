@@ -81,6 +81,10 @@ export class FakeDiscord {
   readonly memberRoles = new Map<Snowflake, Snowflake[]>([
     [this.moderator, [this.moderatorRole]], [this.helper, [this.helperRole]], [this.member, []], [this.botId, [this.moderatorRole]],
   ]);
+  /** Roles besides the three every server here starts with. Tell the bot with `GUILD_ROLE_CREATE`. */
+  readonly extraRoles: { id: Snowflake; name: string; position: number; managed: boolean }[] = [];
+  /** How many the server has, as Discord tells a bot when it connects. */
+  memberCount = 3;
   /** Until when a member is timed out, as Discord writes it. */
   readonly timeouts = new Map<Snowflake, string>();
   /** What each role allows. Changing it tells the bot nothing until `GUILD_ROLE_UPDATE` is dispatched. */
@@ -290,6 +294,25 @@ export class FakeDiscord {
     for (const socket of this.#ready) socket.send(JSON.stringify(event));
   }
 
+  /** Someone comes in. The same `joinedAt` again is the same join told twice. */
+  join(user: Snowflake, { name = 'Newcomer', bot = false, pending = false, joinedAt = new Date(this.now()).toISOString() } = {}): void {
+    if (!this.memberRoles.has(user)) this.memberCount += 1;
+    this.memberRoles.set(user, this.memberRoles.get(user) ?? []);
+    this.dispatch('GUILD_MEMBER_ADD', { guild_id: this.guildId, user: { id: user, username: 'handle', global_name: name, bot }, roles: [], joined_at: joinedAt, pending });
+  }
+
+  /** Discord tells the bot no more when someone is kicked or banned than when they leave. */
+  leave(user: Snowflake, { name = 'Newcomer', bot = false } = {}): void {
+    this.memberRoles.delete(user);
+    this.memberCount -= 1;
+    this.dispatch('GUILD_MEMBER_REMOVE', { guild_id: this.guildId, user: { id: user, username: 'handle', global_name: name, bot } });
+  }
+
+  /** A change to a member: with `pending` false, they have agreed to the server's rules. */
+  updateMember(user: Snowflake, { pending = false } = {}): void {
+    this.dispatch('GUILD_MEMBER_UPDATE', { guild_id: this.guildId, user: { id: user, username: 'handle' }, roles: this.memberRoles.get(user) ?? [], pending });
+  }
+
   /** Delivers the latest command or press once more, as a new event. */
   repeatInteraction(): void {
     const last = this.#events.findLast((event) => event.t === 'INTERACTION_CREATE');
@@ -342,7 +365,7 @@ export class FakeDiscord {
 
   #guild(id: Snowflake): object {
     return {
-      id, name: 'Server', owner_id: '700', member_count: 3, ...this.server,
+      id, name: 'Server', owner_id: '700', member_count: this.memberCount, ...this.server,
       roles: this.#roles(id),
       channels: this.#channelsOf(id), members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
@@ -354,11 +377,12 @@ export class FakeDiscord {
       { ...this.role(this.guildId, '@everyone', 0), id: server },
       this.role(this.moderatorRole, 'Moderator', 1),
       this.role(this.helperRole, 'Helper', 2),
+      ...this.extraRoles.map((one) => ({ ...this.role(one.id, one.name, one.position), managed: one.managed })),
     ];
   }
 
   role(id: Snowflake, name: string, position: number): object {
-    return { id, name, position, permissions: String(this.rolePermissions.get(id)), managed: false };
+    return { id, name, position, permissions: String(this.rolePermissions.get(id) ?? 0n), managed: false };
   }
 
   #botMay(bit: bigint): boolean {
@@ -450,6 +474,7 @@ export class FakeDiscord {
     if (kind === 'guilds' && !this.servers.has(id as Snowflake)) return this.#refuse(404, 10004);
     if (kind === 'channels' && !this.servers.has(this.#serverOf(id as Snowflake))) return this.#refuse(403, 50001);
     if (kind === 'guilds' && what === 'members') {
+      if (parts[4] === 'roles') return this.#memberRole(method, last as Snowflake, parts[5] as Snowflake);
       return this.#member(method, last as Snowflake, body);
     }
     if (kind === 'guilds' && what === 'bans') return this.#ban(method, last as Snowflake, reason);
@@ -523,7 +548,20 @@ export class FakeDiscord {
       if (until === null) this.timeouts.delete(user);
       else this.timeouts.set(user, until);
     }
-    return { status: 200, body: { user: { id: user }, roles, communication_disabled_until: this.timeouts.get(user) ?? null } };
+    return { status: 200, body: { user: { id: user, username: 'handle' }, roles, communication_disabled_until: this.timeouts.get(user) ?? null } };
+  }
+
+  /** Only a role below the bot's own highest can be given, and no managed one. */
+  #memberRole(method: string, user: Snowflake, role: Snowflake): Answer {
+    const roles = this.memberRoles.get(user);
+    if (!roles) return this.#refuse(404, 10007);
+    const all = this.#roles(this.guildId) as { id: Snowflake; position: number; managed: boolean }[];
+    const found = all.find((one) => one.id === role);
+    if (!found) return this.#refuse(404, 10011);
+    const highest = Math.max(0, ...(this.memberRoles.get(this.botId) ?? []).map((mine) => all.find((one) => one.id === mine)?.position ?? 0));
+    if (!this.#botMay(1n << 28n) || found.managed || found.position >= highest) return this.#refuse(403, 50013);
+    if (method === 'PUT' && !roles.includes(role)) this.memberRoles.set(user, [...roles, role]);
+    return { status: 204 };
   }
 
   #ban(method: string, user: Snowflake, reason: string | null): Answer {

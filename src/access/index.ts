@@ -1,9 +1,9 @@
-import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type Result, type UserId } from '../core/index.ts';
+import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type Result, type RoleId, type UserId } from '../core/index.ts';
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 /** `viewServer` is being a member; for a channel, being able to see it. */
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'ban' | 'slowMode';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers' | 'banMembers';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'ban' | 'slowMode' | 'grantRoles';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers' | 'banMembers' | 'manageRoles';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
@@ -11,6 +11,8 @@ export type AccessError = { module: 'access' } & (
   /** The person acted on ranks as high as, or higher than, the one acting. */
   | { code: 'actorOutranked' }
   | { code: 'botOutranked' }
+  /** The role is gone, is the one everyone has, or is managed by an integration. */
+  | { code: 'roleNotGrantable'; roleId: RoleId }
   /** The server owner, the bot, or the one acting. */
   | { code: 'protectedMember' }
   /** Discord could not be asked, so the answer is not known. Before `until`, asking again does not help. */
@@ -24,6 +26,10 @@ export interface Access {
   /** Whether this person, and the bot, may act on that one. Someone who is not in the server passes. */
   /** `actor` leaves the bot's own rank out, for what asks nothing of Discord. Someone not in the server passes. */
   checkRank(actor: Actor, member: UserId, side?: 'both' | 'actor'): Promise<Result<void, AccessError>>;
+  /** Whether this person may have these roles given to others: each ranks below them and below the bot, and no integration manages it. */
+  checkGrantable(actor: Actor, roles: RoleId[]): Promise<Result<void, AccessError>>;
+  /** Whether the bot can give this role now, from memory. */
+  botCanGrant(guild: GuildId, role: RoleId): Result<void, AccessError>;
   /**
    * Whether the bot could give a new channel the same rules as this one. Discord lets a bot set only permissions it has itself in the whole server, and
    * Manage Permissions only as an administrator.
@@ -35,8 +41,8 @@ export interface Access {
   visibleGuilds(user: UserId, candidates: GuildId[]): Promise<GuildId[]>;
 }
 
-/** Everything the bot asks to be allowed when it is invited: what clearing needs, sending messages, Timeout Members and Kick Members. */
-export const invitePermissions = 1116692622354n;
+/** Everything the bot asks to be allowed when it is invited: what clearing needs, sending messages, Timeout, Kick and Ban Members, and Manage Roles. */
+export const invitePermissions = 1116961057814n;
 
 const administrator = 1n << 3n;
 /** For a whole server, the same permission is called Manage Roles. */
@@ -44,6 +50,7 @@ const managePermissions = 1n << 28n;
 const bits: Record<DiscordPermission, bigint> = {
   manageChannels: 1n << 4n, manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
   timeoutMembers: 1n << 40n, kickMembers: 1n << 1n, banMembers: 1n << 2n,
+  manageRoles: managePermissions,
 };
 const everything = ~0n;
 /** Timeout, Kick and Ban Members. Any one of them is enough to read what the bot has done. */
@@ -62,6 +69,7 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   kick: ['kickMembers'],
   ban: ['banMembers'],
   slowMode: ['viewChannel', 'manageChannels'],
+  grantRoles: ['manageRoles'],
 };
 /** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
 export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPermission[] =>
@@ -104,6 +112,17 @@ export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>
 }
 
 const cannotCheck = (error?: DiscordError) => fail({ module: 'access', code: 'cannotCheck', ...(error?.code === 'refusalsPaused' ? { until: error.until } : {}) } as const);
+
+/** The position of the highest role the member has. */
+const rankOf = (guild: Pick<GuildView, 'roles'>, member: MemberView): number => Math.max(0, ...member.roleIds.map((role) => guild.roles.get(role)?.position ?? 0));
+
+/** A role nobody can give: one that is gone, the one everyone has, or one an integration manages. */
+function ungivable(guild: GuildView, role: RoleId): boolean {
+  const found = guild.roles.get(role);
+  return found === undefined || found.managed || role === (guild.id as string);
+}
+const notGrantable = (roleId: RoleId) => fail({ module: 'access', code: 'roleNotGrantable', roleId } as const);
+const botOutranked = () => fail({ module: 'access', code: 'botOutranked' } as const);
 
 export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember' | 'freshChannel' | 'serverTime'>): Access {
   const missing = (cap: Capability, channel: ChannelView | null, held: bigint): DiscordPermission[] =>
@@ -159,9 +178,33 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
       if (!theirs.ok) return theirs.error.code === 'notFound' ? ok(undefined) : cannotCheck(theirs.error);
       const guild = discord.guild(actor.guildId);
       if (!guild?.available) return cannotCheck();
-      const rank = (member: MemberView): number => Math.max(0, ...member.roleIds.map((role) => guild.roles.get(role)?.position ?? 0));
+      const rank = (member: MemberView): number => rankOf(guild, member);
       if (actor.userId !== guild.ownerId && rank(theirs.value) >= rank(mine.value)) return fail({ module: 'access', code: 'actorOutranked' } as const);
       return side === 'both' && rank(theirs.value) >= rank(guild.self) ? fail({ module: 'access', code: 'botOutranked' } as const) : ok(undefined);
+    },
+    async checkGrantable(actor, roles) {
+      const allowed = await access.check(actor, 'grantRoles');
+      if (!allowed.ok) return allowed;
+      const bot = access.checkBot(actor.guildId, 'grantRoles');
+      if (!bot.ok) return bot;
+      const mine = await memberNow(actor, undefined);
+      if (!mine.ok) return mine.error.code === 'notFound' ? fail({ module: 'access', code: 'notInServer' } as const) : cannotCheck(mine.error);
+      const guild = discord.guild(actor.guildId);
+      if (!guild?.available) return cannotCheck();
+      for (const role of roles) {
+        if (ungivable(guild, role)) return notGrantable(role);
+        const position = guild.roles.get(role)!.position;
+        if (actor.userId !== guild.ownerId && position >= rankOf(guild, mine.value)) return fail({ module: 'access', code: 'actorOutranked' } as const);
+        if (position >= rankOf(guild, guild.self)) return botOutranked();
+      }
+      return ok(undefined);
+    },
+    botCanGrant(guildId, role) {
+      const bot = access.checkBot(guildId, 'grantRoles');
+      if (!bot.ok) return bot;
+      const guild = discord.guild(guildId)!;
+      if (ungivable(guild, role)) return notGrantable(role);
+      return guild.roles.get(role)!.position >= rankOf(guild, guild.self) ? botOutranked() : ok(undefined);
     },
     canCopyRules(guildId, channelId) {
       const guild = discord.guild(guildId);

@@ -32,7 +32,7 @@ const isChannel = (key: string): boolean => /^channel\d*$/.test(key);
 const people = new Set(['member', 'actor', 'author']);
 const labels: Record<string, string> = {
   actor: 'Asked by', member: 'Member', punishment: 'Punishment', needs: 'Needs', author: 'Messages by', method: 'Method', deleted: 'Messages deleted', undeletable: 'Could not be deleted',
-  threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared',
+  threadsDeleted: 'Threads deleted', threadsKept: 'Threads kept', replaced: 'Channels replaced', channels: 'Number of channels', failed: 'Channels with a problem', notCleared: 'Channels not cleared', role: 'Role', cause: 'Cause',
 };
 
 function details(row: LogRow): LogDetails {

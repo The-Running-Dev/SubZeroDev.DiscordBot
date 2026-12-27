@@ -1,14 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Access, AccessError } from '../access/index.ts';
-import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, ok, parseSnowflake, type Result } from '../core/index.ts';
+import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, ok, parseSnowflake, type Result, type RoleId } from '../core/index.ts';
 import type { DiscordClient } from '../discord/index.ts';
 import { isNotWritable, type SettingRow, type Store, type Tx } from '../store/index.ts';
 
-export type Feature = 'general' | 'clearing' | 'moderation';
+export type Feature = 'general' | 'clearing' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles';
 export interface FeatureConfig {
   general: { logChannelId: ChannelId | null; timeZone: string };
   clearing: Record<string, never>;
   moderation: { rule: WarningRule | null };
+  /** `{member}`, `{server}` and `{count}` in the text are filled in. */
+  welcome: { channelId: ChannelId | null; text: string };
+  goodbye: { channelId: ChannelId | null; text: string };
+  autoRoles: { roleIds: RoleId[] };
 }
 export type Punishment = { kind: 'timeout'; durationMs: number } | { kind: 'kick' } | { kind: 'ban'; durationMs: number | null };
 /** What a member gets when their active warnings reach the number; null is no rule. */
@@ -21,6 +25,8 @@ export const shortestBanMs = 60_000;
 /** 5 years, with a leap day. */
 export const longestBanMs = 1826 * day;
 export const mostWarnings = 50;
+export const longestGreeting = 1500;
+export const mostAutoRoles = 10;
 export interface Setting<F extends Feature> { enabled: boolean; config: FeatureConfig[F]; revision: number }
 export type AllSettings = { [F in Feature]: Setting<F> };
 export type SettingsError = { module: 'settings' } & (
@@ -40,12 +46,15 @@ export interface Settings {
   channelReplaced(tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId): void;
 }
 
-export const features: readonly Feature[] = ['general', 'clearing', 'moderation'];
+export const features: readonly Feature[] = ['general', 'clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles'];
 /** What applies until the first change. */
 const defaults: AllSettings = {
   general: { enabled: true, config: { logChannelId: null, timeZone: 'UTC' }, revision: 0 },
   clearing: { enabled: true, config: {}, revision: 0 },
   moderation: { enabled: true, config: { rule: null }, revision: 0 },
+  welcome: { enabled: false, config: { channelId: null, text: 'Welcome to {server}, {member}!' }, revision: 0 },
+  goodbye: { enabled: false, config: { channelId: null, text: '{member} has left {server}.' }, revision: 0 },
+  autoRoles: { enabled: false, config: { roleIds: [] }, revision: 0 },
 };
 
 type Fields = Record<string, unknown>;
@@ -84,6 +93,15 @@ function readRule(value: unknown): Result<WarningRule | null, Problem> {
   return punishment.ok ? ok({ warnings, punishment: punishment.value }) : punishment;
 }
 
+function readGreeting(value: unknown): Result<FeatureConfig['welcome'], Problem> {
+  if (!isFields(value)) return wrong('config', 'is missing');
+  const { channelId, text } = value;
+  const channel = typeof channelId === 'string' ? parseSnowflake(channelId) : null;
+  if (channelId !== null && channel === null) return wrong('channelId', 'is not a channel');
+  if (typeof text !== 'string' || text.length > longestGreeting) return wrong('text', `must be at most ${longestGreeting} characters`);
+  return ok({ channelId: channel as ChannelId | null, text });
+}
+
 /** Each takes what a person or the database gave and answers the settings document, or what is wrong with it. */
 const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Problem> } = {
   general(value) {
@@ -100,9 +118,18 @@ const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Pr
     const rule = readRule(value.rule);
     return rule.ok ? ok({ rule: rule.value }) : rule;
   },
+  welcome: readGreeting,
+  goodbye: readGreeting,
+  autoRoles(value) {
+    if (!isFields(value) || !Array.isArray(value.roleIds)) return wrong('config', 'is missing');
+    const roles = value.roleIds.map((role) => (typeof role === 'string' ? parseSnowflake(role) : null));
+    if (roles.includes(null)) return wrong('roleIds', 'are not all roles');
+    const unique = [...new Set(roles)] as RoleId[];
+    return unique.length > mostAutoRoles ? wrong('roleIds', `can be at most ${mostAutoRoles} roles`) : ok({ roleIds: unique });
+  },
 };
 
-export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {
+export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {
   const handlers: Parameters<Settings['onSwitched']>[0][] = [];
   const reported = new Set<string>();
 
@@ -126,6 +153,11 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
     return { ...structuredClone(fallback), enabled: feature === 'general', revision: row.revision };
   }
 
+  function takesMessages(guild: GuildId, channel: ChannelId): boolean {
+    const kind = discord.guild(guild)?.channels.get(channel)?.kind;
+    return kind === 'text' || kind === 'announcement' || kind === 'voice';
+  }
+
   const read = <F extends Feature>(guild: GuildId, feature: F): Setting<F> => parse(guild, feature, store.read((tx) => tx.settings.get(guild, feature)));
 
   /** A rule hands out a kick or a ban, so it takes the right to do that to make, change or remove one. */
@@ -144,7 +176,7 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
     async view(actor) {
       const allowed = await access.check(actor, 'manageSettings');
       if (!allowed.ok) return allowed;
-      return ok({ general: read(actor.guildId, 'general'), clearing: read(actor.guildId, 'clearing'), moderation: read(actor.guildId, 'moderation') });
+      return ok(Object.fromEntries(features.map((feature) => [feature, read(actor.guildId, feature)])) as AllSettings);
     },
     async change(actor, feature, next, revision) {
       const allowed = await access.check(actor, 'manageSettings');
@@ -162,6 +194,15 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
         const may = await mayChangeRule(actor, before.config.rule, (config.value as FeatureConfig['moderation']).rule);
         if (!may.ok) return may;
       }
+      if (feature === 'autoRoles') {
+        const before = read(guild, 'autoRoles');
+        if (before.revision !== revision) return fail({ module: 'settings', code: 'outdated', current: before } as const);
+        // Switching it on has them all given out, so then each is judged; otherwise only those that are added.
+        const { roleIds } = config.value as FeatureConfig['autoRoles'];
+        const chosen = next.enabled && !before.enabled ? roleIds : roleIds.filter((role) => !before.config.roleIds.includes(role));
+        const may = chosen.length === 0 ? ok(undefined) : await access.checkGrantable(actor, chosen);
+        if (!may.ok) return may;
+      }
       try {
         return store.transaction((tx) => {
           const now = discord.serverTime();
@@ -170,9 +211,16 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
           if (feature === 'general') {
             const chosen = (config.value as FeatureConfig['general']).logChannelId;
             // One that is kept may have been deleted since; only a new choice has to be there.
-            if (chosen !== null && chosen !== (current.config as FeatureConfig['general']).logChannelId) {
-              const kind = discord.guild(guild)?.channels.get(chosen)?.kind;
-              if (kind !== 'text' && kind !== 'announcement' && kind !== 'voice') return wrong('logChannelId', 'is not a channel of this server that takes messages');
+            if (chosen !== null && chosen !== (current.config as FeatureConfig['general']).logChannelId && !takesMessages(guild, chosen)) {
+              return wrong('logChannelId', 'is not a channel of this server that takes messages');
+            }
+          }
+          if (feature === 'welcome' || feature === 'goodbye') {
+            const { channelId, text } = config.value as FeatureConfig['welcome'];
+            if (next.enabled && channelId === null) return wrong('channelId', 'has to be chosen first');
+            if (next.enabled && text.trim() === '') return wrong('text', 'is empty');
+            if (channelId !== null && channelId !== (current.config as FeatureConfig['welcome']).channelId && !takesMessages(guild, channelId)) {
+              return wrong('channelId', 'is not a channel of this server that takes messages');
             }
           }
           tx.guilds.ensure(guild, now);
@@ -191,11 +239,14 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
       handlers.push(handler);
     },
     channelReplaced(tx, guild, from, to) {
-      const row = tx.settings.get(guild, 'general');
-      if (row === null) return;
-      const current = parse(guild, 'general', row);
-      if (current.config.logChannelId !== from) return;
-      tx.settings.put(guild, 'general', { enabled: true, config: JSON.stringify({ ...current.config, logChannelId: to }), revision: current.revision + 1 });
+      for (const [feature, field] of [['general', 'logChannelId'], ['welcome', 'channelId'], ['goodbye', 'channelId']] as const) {
+        const row = tx.settings.get(guild, feature);
+        if (row === null) continue;
+        const current = parse(guild, feature, row);
+        const config = current.config as unknown as Fields;
+        if (config[field] !== from) continue;
+        tx.settings.put(guild, feature, { enabled: current.enabled, config: JSON.stringify({ ...config, [field]: to }), revision: current.revision + 1 });
+      }
     },
   };
 }
