@@ -21,7 +21,10 @@ export class FakeDiscord {
   readonly moderator = '400' as Snowflake;
   readonly member = '500' as Snowflake;
   readonly moderatorRole = '600' as Snowflake;
-  readonly token = 'secret-bot-token';
+  /** The token that works. */
+  token = 'secret-bot-token';
+  /** Whether "Server Members Intent" is switched on for the application. */
+  membersAccess = true;
   readonly requests: Seen[] = [];
   /** Newest last. */
   messages: FakeMessage[] = [];
@@ -50,7 +53,8 @@ export class FakeDiscord {
   readonly #http = createServer((request, response) => {
     void this.#read(request).then(async (seen) => {
       this.requests.push(seen);
-      const answer = (await this.intercept(seen)) ?? this.#answer(seen);
+      const allowed = /^\/(interactions|webhooks)\//.test(seen.path) || request.headers.authorization === `Bot ${this.token}`;
+      const answer = (await this.intercept(seen)) ?? (allowed ? this.#answer(seen) : this.#refuse(401, 0));
       response.writeHead(answer.status, answer.status === 204 ? {} : { 'content-type': 'application/json', ...answer.headers });
       response.end(answer.status === 204 ? undefined : JSON.stringify(answer.body ?? {}));
     });
@@ -70,8 +74,10 @@ export class FakeDiscord {
         this.#ready.delete(socket);
       });
       socket.on('message', (data) => {
-        const { op, d } = JSON.parse(String(data)) as { op: number; d: { session_id: string; seq: number } };
-        if (op === 1) socket.send(JSON.stringify({ op: 11 }));
+        const { op, d } = JSON.parse(String(data)) as { op: number; d: { token: string; intents: number; session_id: string; seq: number } };
+        if (op === 1) return socket.send(JSON.stringify({ op: 11 }));
+        if (d.token !== this.token) return socket.close(4004);
+        if (op === 2 && (d.intents & 2) !== 0 && !this.membersAccess) return socket.close(4014);
         if (op === 2) this.#identify(socket);
         if (op === 6) this.#resume(socket, d.session_id, d.seq);
       });

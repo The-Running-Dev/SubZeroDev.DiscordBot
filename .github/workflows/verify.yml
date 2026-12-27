@@ -32,3 +32,5 @@ jobs:
         run: npm run check:boundaries
       - name: Test # verification: true
         run: npm test
+      - name: Image # verification: true
+        run: npm run check:image

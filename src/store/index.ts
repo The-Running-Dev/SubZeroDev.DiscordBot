@@ -1,13 +1,17 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { fail, type GuildId, type Millis, ok, type Result } from '../core/index.ts';
 import { type ClearQueries, clearQueries } from './clears.ts';
+import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
 import { upgrades } from './schema.ts';
 
 export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, TargetRow, TargetState } from './clears.ts';
 
-export type StoreError = { module: 'store' } & ({ code: 'newerSchema'; found: number; supported: number } | { code: 'damaged' } | { code: 'notWritable' });
+export { type BackupError, backUp, newestCopy } from './copies.ts';
+
+export type StoreError = { module: 'store' } & (
+  | { code: 'alreadyOpen' } | { code: 'newerSchema'; found: number; supported: number }
+  | { code: 'damaged' } | { code: 'upgradeFailed'; copyAt: string } | { code: 'notWritable' });
 
 export interface Tx {
   guilds: {
@@ -22,6 +26,8 @@ export interface Store {
   transaction<T>(work: (tx: Tx) => T): T;
   /** Tries a real save. */
   writable(): boolean;
+  /** Of the copies saved before upgrades, keeps the newest, and that one for 30 days. */
+  removeOldCopies(now: Millis): void;
   close(): void;
 }
 
@@ -30,51 +36,69 @@ const cannotSave = new Set([5, 8, 10, 13, 14]);
 
 /** Whether a transaction failed because the database cannot be written now, which passes, and not because of a bug. */
 export function isNotWritable(problem: unknown): boolean {
-  return problem instanceof Error && 'errcode' in problem && typeof problem.errcode === 'number' && cannotSave.has(problem.errcode & 0xff);
+  return cannotSave.has(sqliteCode(problem) ?? 0);
 }
 
-export function openStore(dataDirectory: string): Result<Store, StoreError> {
-  let db: DatabaseSync;
+/** The version of the database file, read without changing the file or what a crash left beside it; 0 when there is none. */
+function savedVersion(file: string): number {
+  if (!existsSync(file)) return 0;
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
-    mkdirSync(dataDirectory, { recursive: true });
-    db = new DatabaseSync(join(dataDirectory, 'bot.sqlite'), { enableForeignKeyConstraints: true });
-  } catch {
-    return fail({ module: 'store', code: 'notWritable' });
+    return db.prepare('PRAGMA user_version').get()?.user_version as number;
+  } finally {
+    db.close();
   }
+}
+
+/** `released` is every upgrade this version knows, oldest first; only tests give another list. */
+export function openStore(dataDirectory: string, released: readonly string[] = upgrades): Result<Store, StoreError> {
+  const locked = lockFolder(dataDirectory);
+  if (!locked.ok) return locked;
+  const file = databaseFile(dataDirectory);
+  let db: DatabaseSync | undefined;
+  const refuse = (error: StoreError): Result<Store, StoreError> => {
+    db?.close();
+    locked.value.release();
+    return fail(error);
+  };
+  let copyAt: string | undefined;
   try {
-    const found = db.prepare('PRAGMA user_version').get()?.user_version as number;
-    if (found > upgrades.length) {
-      db.close();
-      return fail({ module: 'store', code: 'newerSchema', found, supported: upgrades.length });
-    }
+    const found = savedVersion(file);
+    if (found > released.length) return refuse({ module: 'store', code: 'newerSchema', found, supported: released.length });
+    db = new DatabaseSync(file, { enableForeignKeyConstraints: true });
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-    for (const [index, sql] of upgrades.entries()) {
-      if (index < found) continue;
-      db.exec(`BEGIN IMMEDIATE; ${sql} PRAGMA user_version = ${index + 1}; COMMIT;`);
+    if (found < released.length) {
+      if (found > 0) copyAt = copyBeforeUpgrade(db, dataDirectory, found);
+      // All of them or none, so that a failure leaves the version that was there.
+      db.exec(`BEGIN IMMEDIATE; ${released.slice(found).join('\n')} PRAGMA user_version = ${released.length}; COMMIT;`);
     }
   } catch (problem) {
-    db.close();
-    const text = problem instanceof Error ? problem.message : '';
-    return fail({ module: 'store', code: /malformed|not a database/.test(text) ? 'damaged' : 'notWritable' });
+    if (copyAt !== undefined) return refuse({ module: 'store', code: 'upgradeFailed', copyAt });
+    if (isDamaged(problem)) return refuse({ module: 'store', code: 'damaged' });
+    // Copying before an upgrade also uses ordinary file calls, which fail with a system error.
+    if (isNotWritable(problem) || (problem instanceof Error && 'syscall' in problem)) return refuse({ module: 'store', code: 'notWritable' });
+    refuse({ module: 'store', code: 'notWritable' });
+    throw problem;
   }
+  const database = db;
 
-  const guildInsert = db.prepare('INSERT INTO guild (id, joined_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING');
+  const guildInsert = database.prepare('INSERT INTO guild (id, joined_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING');
   const tx: Tx = {
     guilds: {
       ensure(id, at) {
         guildInsert.run(id, at);
       },
     },
-    clears: clearQueries(db),
+    clears: clearQueries(database),
   };
   const transaction = <T>(work: () => T): T => {
-    db.exec('BEGIN IMMEDIATE');
+    database.exec('BEGIN IMMEDIATE');
     try {
       const value = work();
-      db.exec('COMMIT');
+      database.exec('COMMIT');
       return value;
     } catch (problem) {
-      if (db.isTransaction) db.exec('ROLLBACK');
+      if (database.isTransaction) database.exec('ROLLBACK');
       throw problem;
     }
   };
@@ -82,15 +106,19 @@ export function openStore(dataDirectory: string): Result<Store, StoreError> {
     transaction: (work) => transaction(() => work(tx)),
     writable() {
       try {
-        transaction(() => db.exec(`PRAGMA user_version = ${upgrades.length}`));
+        transaction(() => database.exec(`PRAGMA user_version = ${released.length}`));
         return true;
       } catch (problem) {
         if (isNotWritable(problem)) return false;
         throw problem;
       }
     },
+    removeOldCopies(now) {
+      removeOldCopies(dataDirectory, now);
+    },
     close() {
-      db.close();
+      database.close();
+      locked.value.release();
     },
   });
 }

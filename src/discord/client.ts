@@ -1,7 +1,7 @@
 import { type SessionInfo, WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
   type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType,
-  GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
+  GatewayCloseCodes, GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
   MessageFlags, MessageType, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
@@ -34,18 +34,25 @@ export interface InteractionView {
   tell(message: OutgoingMessage): Answer<void>;
 }
 
-export interface CommandDefinition { name: string; description: string; neededPermissions: bigint }
+/** Without `neededPermissions`, Discord shows the command to everyone. */
+export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null }
 
 export interface DiscordEvents {
+  /** Discord will not let the bot in, and trying again would not help. Comes once; the bot makes no further attempt. */
+  refused: DiscordError;
   ready: { guildIds: GuildId[] };
   guildJoined: { guildId: GuildId };
   interaction: InteractionView;
 }
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
 
+export type ConnectionStatus = 'connecting' | 'ready' | 'reconnecting' | 'refused';
+
 export interface DiscordClient {
   connect(): Answer<void>;
+  /** At once, nothing waits for its turn any more and nothing is sent again. */
   disconnect(): Promise<void>;
+  status(): ConnectionStatus;
   /** Discord's clock, as shown by the latest interaction. */
   serverTime(): Millis;
   guild(id: GuildId): GuildView | null;
@@ -63,6 +70,13 @@ const undeletable = new Set<MessageType>([
   MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
   MessageType.ThreadStarterMessage,
 ]);
+
+/** The reasons for closing a connection after which Discord wants no new attempt. */
+function refusalFor(closeCode: number): DiscordError | null {
+  if (closeCode === GatewayCloseCodes.AuthenticationFailed) return { module: 'discord', code: 'badToken' };
+  if (closeCode === GatewayCloseCodes.DisallowedIntents) return { module: 'discord', code: 'accessNotEnabled', which: 'serverMembers' };
+  return closeCode >= GatewayCloseCodes.InvalidShard && closeCode <= GatewayCloseCodes.InvalidIntents ? { module: 'discord', code: 'rejected', discordCode: closeCode } : null;
+}
 
 const buttonsInRow = 5;
 
@@ -105,11 +119,11 @@ function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) =>
 const nothing = (result: Result<unknown, DiscordError>): Result<void, DiscordError> => (result.ok ? ok(undefined) : result);
 
 export function createDiscord({ token, api, log }: { token: string; api?: string; log: Log }): DiscordClient {
-  const { rest, send } = createRest(token, api, log);
+  const { rest, send, stop } = createRest({ token, api, log, onBadToken: () => refuse({ module: 'discord', code: 'badToken' }) });
   const sessions = new Map<number, SessionInfo | null>();
   let stopping = false;
   const gateway = new WebSocketManager({
-    token, intents: GatewayIntentBits.Guilds, rest,
+    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers, rest,
     // The library waits a moment before it replaces a dropped connection, and `destroy` does nothing during that wait.
     // It asks for the session right before connecting, so not answering is what keeps a stopped bot from connecting again.
     retrieveSessionInfo: (shard) => (stopping ? new Promise<never>(() => {}) : (sessions.get(shard) ?? null)),
@@ -117,7 +131,9 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
   });
   const picture = new Picture();
   const firstTime = createRepeatFilter();
-  const handlers: Handlers = { ready: [], guildJoined: [], interaction: [] };
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], interaction: [] };
+  const refusal = Promise.withResolvers<Result<never, DiscordError>>();
+  let status: ConnectionStatus = 'connecting';
   let applicationId = '0' as Snowflake;
   let guildsAtReady = new Set<string>();
   let clock = { discord: Date.now(), local: performance.now() };
@@ -128,6 +144,15 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
         log('error', 'discord.handlerFailed', { event, problem: problem instanceof Error ? (problem.stack ?? problem.message) : typeof problem });
       });
     }
+  }
+
+  function refuse(reason: DiscordError): void {
+    if (status === 'refused' || stopping) return;
+    status = 'refused';
+    stopping = true;
+    refusal.resolve(fail(reason));
+    emit('refused', reason);
+    void Promise.resolve(gateway.destroy()).catch(() => undefined);
   }
 
   function interaction(data: APIInteraction): InteractionView | null {
@@ -178,10 +203,22 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     }
   }
   gateway.on(WebSocketShardEvents.Dispatch, dispatch);
-  gateway.on(WebSocketShardEvents.Closed, (code) => log('warn', 'discord.connectionClosed', { code }));
-  gateway.on(WebSocketShardEvents.Ready, () => log('info', 'discord.ready'));
-  gateway.on(WebSocketShardEvents.Resumed, () => log('info', 'discord.resumed'));
-  gateway.on(WebSocketShardEvents.Error, (problem) => log('error', 'discord.connectionError', { problem: problem.message }));
+  gateway.on(WebSocketShardEvents.Closed, (code) => {
+    log('warn', 'discord.connectionClosed', { code });
+    if (status === 'ready') status = 'reconnecting';
+    const reason = refusalFor(code);
+    if (reason) refuse(reason);
+  });
+  const connected = (event: string) => (): void => {
+    log('info', event);
+    if (status !== 'refused') status = 'ready';
+  };
+  gateway.on(WebSocketShardEvents.Ready, connected('discord.ready'));
+  gateway.on(WebSocketShardEvents.Resumed, connected('discord.resumed'));
+  gateway.on(WebSocketShardEvents.Error, (problem) => {
+    // After a refusal the library repeats in its own words what `refused` already said.
+    if (status !== 'refused') log('error', 'discord.connectionError', { problem: problem.message });
+  });
 
   const requests: DiscordRequests = {
     async listMessages(c, before, limit) {
@@ -208,19 +245,20 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       const information = await send('get', Routes.gatewayBot());
       if (!information.ok) return information;
       try {
-        await gateway.connect();
-        return ok(undefined);
+        // The library's own promise never settles when Discord refuses the bot.
+        return await Promise.race([gateway.connect().then(() => ok(undefined)), refusal.promise]);
       } catch (problem) {
+        if (status === 'refused') return refusal.promise;
         log('error', 'discord.connectFailed', { problem: problem instanceof Error ? problem.name : typeof problem });
         return fail({ module: 'discord', code: 'unavailable', mayHaveHappened: false });
       }
     },
     async disconnect() {
       stopping = true;
+      stop();
       await gateway.destroy();
-      rest.clearHashSweeper();
-      rest.clearHandlerSweeper();
     },
+    status: () => status,
     serverTime: () => Math.trunc(clock.discord + (performance.now() - clock.local)) as Millis,
     guild: (id) => picture.guild(id),
     async fetchMember(guild, user) {
@@ -243,7 +281,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
         repeatable: true,
         body: commands.map((c) => ({
           type: ApplicationCommandType.ChatInput, name: c.name, description: c.description,
-          default_member_permissions: c.neededPermissions.toString(),
+          default_member_permissions: c.neededPermissions?.toString() ?? null,
           contexts: [InteractionContextType.Guild], integration_types: [ApplicationIntegrationType.GuildInstall],
         })),
       }));

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import { begin, until } from '../testing/bot.ts';
+import { begin, goodSettings, until } from '../testing/bot.ts';
 
 const quick = { saving: 20, firstRetry: 10, longestRetry: 100, privateProgress: 0, publicProgress: 0 };
 const isBulk = (r: { path: string }) => r.path.endsWith('/bulk-delete');
@@ -20,7 +20,7 @@ test('S2.1: killed while clearing 1,000 messages, the bot finishes after a resta
   const { discord, folder, ask, stop, start, text } = await begin(t);
   discord.post(1000);
   await stop();
-  const program = `import { startBot } from './src/app/index.ts'; await startBot(${JSON.stringify({ token: discord.token, dataDirectory: folder.path, api: discord.api })}, () => {});`;
+  const program = `import { startBot } from './src/app/index.ts'; await startBot(${JSON.stringify(goodSettings(discord, folder.path))}, () => {}, ${JSON.stringify({ api: discord.api })});`;
   discord.requests.length = 0;
   const child = spawn(process.execPath, ['--input-type=module', '-e', program], { stdio: 'inherit' });
   folder.closeFirst(() => void child.kill('SIGKILL'));

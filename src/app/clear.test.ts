@@ -4,9 +4,6 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { begin, until } from '../testing/bot.ts';
-import { dataFolder } from '../testing/data-folder.ts';
-import { FakeDiscord } from '../testing/discord.ts';
-import { startBot } from './index.ts';
 
 for (const [count, sizes] of [[1, [1]], [2, [2]], [100, [100]], [101, [100, 1]], [250, [100, 100, 50]]] as const) {
   test(`S1.2: ${count} recent messages take delete requests of ${sizes.join(', ')}`, async (t) => {
@@ -195,14 +192,4 @@ test('server errors are waited out, and skipped messages are not counted twice',
     return { status: 502 };
   };
   assert.equal(await clear(), 'Deleted at least 2 messages from <#200>. 1 message could not be deleted.');
-});
-
-test('a wrong token stops the start with a clear reason', async (t) => {
-  const discord = new FakeDiscord();
-  const folder = dataFolder(t);
-  await discord.start();
-  folder.closeFirst(() => discord.stop());
-  discord.intercept = () => ({ status: 401, body: { code: 0, message: '401: Unauthorized' } });
-  const started = await startBot({ token: 'wrong', dataDirectory: folder.path, api: discord.api }, () => {});
-  assert.deepEqual(started, { ok: false, error: { module: 'discord', code: 'badToken' } });
 });

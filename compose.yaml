@@ -1,0 +1,20 @@
+services:
+  bot:
+    build: .
+    image: subzerodev-discordbot
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    ports:
+      # Only this computer can reach it. For everyone else, put a web server with https in front.
+      - "127.0.0.1:${PORT:-8080}:${PORT:-8080}"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  data:
