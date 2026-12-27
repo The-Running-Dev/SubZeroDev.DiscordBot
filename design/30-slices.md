@@ -63,7 +63,7 @@ Acceptance:
 Out of scope: publishing the image, builds for ARM, the health figures port
 
 ## S4 — Threads, pins, announcement channels and voice chat
-Status: todo
+Status: done
 Delivers: A full clear also removes threads, can keep pinned messages, and works in announcement channels and voice-channel chat.
 Touches: discord, access, clearing, commands
 Depends on: S2

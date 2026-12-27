@@ -4,14 +4,21 @@ import { type WebSocket, WebSocketServer } from 'ws';
 import { type Millis, type Snowflake, snowflakeAt } from '../core/index.ts';
 
 const day = 24 * 3_600_000;
-const bits = { view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n };
+const bits = { view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
 export interface Seen { method: string; path: string; body: unknown; at: number }
 interface Answer { status: number; body?: unknown; headers?: Record<string, string> }
 interface Event { op: 0; s: number; t: string; d: unknown }
 interface Reply { text: string; buttons: { id: string; label: string }[]; private: boolean }
-interface FakeMessage { id: Snowflake; type: number; content: string }
+interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean }
+export interface FakeThread {
+  id: Snowflake; parentId: Snowflake; private: boolean; locked: boolean; archived: boolean; createdAt: number; archivedAt: number;
+  /** Newest last. */
+  messages: FakeMessage[];
+  /** Stays as it is when that message is deleted. */
+  newest: Snowflake | null;
+}
 
 /** Behaves like Discord as far as the bot uses it, on this computer, with a clock that tests can move. */
 export class FakeDiscord {
@@ -21,6 +28,9 @@ export class FakeDiscord {
   readonly moderator = '400' as Snowflake;
   readonly member = '500' as Snowflake;
   readonly moderatorRole = '600' as Snowflake;
+  /** May manage messages, but not threads. */
+  readonly helper = '450' as Snowflake;
+  readonly helperRole = '650' as Snowflake;
   /** The token that works. */
   token = 'secret-bot-token';
   /** Whether "Server Members Intent" is switched on for the application. */
@@ -28,7 +38,16 @@ export class FakeDiscord {
   readonly requests: Seen[] = [];
   /** Newest last. */
   messages: FakeMessage[] = [];
-  readonly memberRoles = new Map<Snowflake, Snowflake[]>([[this.moderator, [this.moderatorRole]], [this.member, []], [this.botId, [this.moderatorRole]]]);
+  threads: FakeThread[] = [];
+  /** The most archived threads in one answer. */
+  threadsPerPage = 100;
+  readonly memberRoles = new Map<Snowflake, Snowflake[]>([
+    [this.moderator, [this.moderatorRole]], [this.helper, [this.helperRole]], [this.member, []], [this.botId, [this.moderatorRole]],
+  ]);
+  /** What each role allows. Changing it tells the bot nothing until `GUILD_ROLE_UPDATE` is dispatched. */
+  readonly rolePermissions = new Map<Snowflake, bigint>([
+    [this.guildId, bits.view | bits.history | bits.connect], [this.moderatorRole, bits.manage | bits.threads], [this.helperRole, bits.manage],
+  ]);
   /** Replies by interaction: the first is the private original, the rest came after it. */
   readonly replies = new Map<string, Reply[]>();
   channelType = 0;
@@ -135,10 +154,28 @@ export class FakeDiscord {
     this.#offset += ms;
   }
 
-  post(count: number, { daysOld = 0, type = 0, content = 'hello' }: { daysOld?: number; type?: number; content?: string } = {}): Snowflake[] {
-    const made = Array.from({ length: count }, () => ({ id: this.#id(this.now() - daysOld * day), type, content }));
-    this.messages = [...this.messages, ...made].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+  post(count: number, { daysOld = 0, type = 0, content = 'hello', pinned = false, to = this }: {
+    daysOld?: number; type?: number; content?: string; pinned?: boolean; to?: { messages: FakeMessage[] };
+  } = {}): Snowflake[] {
+    const made = Array.from({ length: count }, () => ({ id: this.#id(this.now() - daysOld * day), type, content, pinned }));
+    to.messages = [...to.messages, ...made].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+    const thread = this.threads.find((one) => one === to);
+    if (thread) thread.newest = thread.messages.at(-1)?.id ?? null;
     return made.map((m) => m.id);
+  }
+
+  /** A thread with `replies` messages as old as itself. One started `from` a message has that message's ID. */
+  thread({ daysOld = 0, replies = 0, from, parentId = this.channelId, ...rest }: {
+    daysOld?: number; replies?: number; from?: Snowflake; parentId?: Snowflake; private?: boolean; locked?: boolean; archived?: boolean;
+  } = {}): FakeThread {
+    const at = this.now() - daysOld * day;
+    const made: FakeThread = {
+      private: false, locked: false, archived: false, ...rest, id: from ?? this.#id(at), parentId, createdAt: at, archivedAt: at + this.threads.length, messages: [], newest: null,
+    };
+    this.threads.push(made);
+    if (from !== undefined) this.post(1, { daysOld, type: 21, to: made });
+    if (replies > 0) this.post(replies, { daysOld, to: made });
+    return made;
   }
 
   dispatch(t: string, d: unknown): void {
@@ -153,8 +190,9 @@ export class FakeDiscord {
     if (last) this.dispatch(last.t, last.d);
   }
 
-  command(user: Snowflake, name = 'clear'): string {
-    return this.#interact(user, { type: 2, data: { id: '1', name, type: 1 } });
+  command(user: Snowflake, name = 'clear', options: Record<string, boolean> = {}): string {
+    const given = Object.entries(options).map(([option, value]) => ({ name: option, type: 5, value }));
+    return this.#interact(user, { type: 2, data: { id: '1', name, type: 1, ...(given.length > 0 ? { options: given } : {}) } });
   }
   press(user: Snowflake, button: string, on: string): string {
     // An update edits the message the button is on, so both interactions share its replies.
@@ -202,9 +240,19 @@ export class FakeDiscord {
 
   #roles(): object[] {
     return [
-      { id: this.guildId, name: '@everyone', position: 0, permissions: String(bits.view | bits.history), managed: false },
-      { id: this.moderatorRole, name: 'Moderator', position: 1, permissions: String(bits.manage), managed: false },
+      this.role(this.guildId, '@everyone', 0),
+      this.role(this.moderatorRole, 'Moderator', 1),
+      this.role(this.helperRole, 'Helper', 2),
     ];
+  }
+
+  role(id: Snowflake, name: string, position: number): object {
+    return { id, name, position, permissions: String(this.rolePermissions.get(id)), managed: false };
+  }
+
+  #botMay(bit: bigint): boolean {
+    const roles = [this.guildId, ...(this.memberRoles.get(this.botId) ?? [])];
+    return roles.some((role) => ((this.rolePermissions.get(role) ?? 0n) & bit) !== 0n);
   }
 
   channel(): object {
@@ -248,9 +296,19 @@ export class FakeDiscord {
       return roles ? { status: 200, body: { user: { id: last }, roles } } : this.#refuse(404, 10007);
     }
     if (kind === 'guilds' && what === 'roles') return { status: 200, body: this.#roles() };
-    if (kind === 'channels' && id !== this.channelId) return this.#refuse(404, 10003);
+    if (kind === 'guilds' && what === 'threads') return { status: 200, body: { threads: this.threads.filter((one) => !one.archived).map((one) => this.#thread(one)), members: [] } };
+    const thread = kind === 'channels' ? this.threads.find((one) => one.id === id) : undefined;
+    // A thread has the ID of the message it was started from, never that of its channel.
+    const place = thread ?? this;
+    if (kind === 'channels' && !thread && id !== this.channelId) return this.#refuse(404, 10003);
+    if (thread && what === undefined) return this.#threadItself(method, thread, body);
     if (kind === 'channels' && what === undefined) return { status: 200, body: this.channel() };
-    if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages);
+    if (kind === 'channels' && what === 'threads') return this.#archivedThreads(parts.at(-1) === 'private', url.searchParams);
+    // Discord lets messages in an archived thread be deleted, unless it is locked too.
+    const closed = thread?.archived && thread.locked;
+    if (closed && (method === 'DELETE' || last === 'bulk-delete')) return this.#refuse(400, 50083);
+    if (this.channelType === 2 && what === 'messages' && !this.#botMay(bits.connect)) return this.#refuse(403, 50001);
+    if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages, place);
     if (kind === 'channels' && what === 'messages' && (method === 'POST' || method === 'PATCH')) {
       const { content } = body as { content: string };
       if (method === 'POST') return { status: 200, body: { id: this.post(1, { content })[0] } };
@@ -261,25 +319,57 @@ export class FakeDiscord {
     }
     if (kind === 'channels' && method === 'GET') {
       // Discord shows an empty channel, not an error, to whoever may not read its history.
-      if (this.overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n)) return { status: 200, body: [] };
+      const hidden = this.overwrites.some((o) => (BigInt(o.deny) & bits.history) !== 0n);
+      if (last === 'pins') return { status: 200, body: { items: hidden ? [] : place.messages.filter((m) => m.pinned).map((message) => ({ pinned_at: '', message })), has_more: false } };
+      if (hidden) return { status: 200, body: [] };
       const before = BigInt(url.searchParams.get('before') ?? 2n ** 64n);
-      const page = this.messages.filter((m) => BigInt(m.id) < before).slice(-Number(url.searchParams.get('limit') ?? 50));
-      return { status: 200, body: page.reverse().map((m) => ({ ...m, channel_id: this.channelId, author: { id: this.member, username: 'Secret Name' } })) };
+      const page = place.messages.filter((m) => BigInt(m.id) < before).slice(-Number(url.searchParams.get('limit') ?? 50));
+      return { status: 200, body: page.reverse().map((m) => ({ ...m, channel_id: id, author: { id: this.member, username: 'Secret Name' } })) };
     }
     if (kind === 'channels' && method === 'DELETE') {
-      const found = this.messages.find((m) => m.id === last);
+      const found = place.messages.find((m) => m.id === last);
       if (!found) return this.#refuse(404, 10008);
       if (systemTypes.has(found.type)) return this.#refuse(403, 50021);
-      this.messages = this.messages.filter((m) => m !== found);
+      place.messages = place.messages.filter((m) => m !== found);
       return { status: 204 };
     }
     return this.#refuse(404, 0);
   }
 
-  #bulkDelete(ids: Snowflake[]): Answer {
+  #thread(one: FakeThread): object {
+    return {
+      id: one.id, guild_id: this.guildId, parent_id: one.parentId, owner_id: this.member, name: 'Secret Thread', type: one.private ? 12 : 11, last_message_id: one.newest,
+      thread_metadata: {
+        archived: one.archived, locked: one.locked, auto_archive_duration: 60, archive_timestamp: new Date(one.archivedAt).toISOString(),
+        create_timestamp: new Date(one.createdAt).toISOString(),
+      },
+    };
+  }
+
+  #threadItself(method: string, one: FakeThread, body: unknown): Answer {
+    if (method !== 'GET' && !this.#botMay(bits.threads)) return this.#refuse(403, 50013);
+    if (method === 'DELETE') this.threads = this.threads.filter((other) => other !== one);
+    if (method === 'PATCH') {
+      one.archived = (body as { archived: boolean }).archived;
+      one.archivedAt = this.now();
+    }
+    return { status: 200, body: this.#thread(one) };
+  }
+
+  /** Those archived last come first. */
+  #archivedThreads(hidden: boolean, query: URLSearchParams): Answer {
+    if (hidden && !this.#botMay(bits.threads)) return this.#refuse(403, 50013);
+    const before = Date.parse(query.get('before') ?? '9999-01-01T00:00:00Z');
+    const limit = Math.min(Number(query.get('limit') ?? 50), this.threadsPerPage);
+    const found = this.threads.filter((one) => one.archived && one.private === hidden && one.parentId === this.channelId && one.archivedAt < before)
+      .sort((a, b) => b.archivedAt - a.archivedAt);
+    return { status: 200, body: { threads: found.slice(0, limit).map((one) => this.#thread(one)), members: [], has_more: found.length > limit } };
+  }
+
+  #bulkDelete(ids: Snowflake[], place: { messages: FakeMessage[] }): Answer {
     if (ids.length < 2 || ids.length > 100 || new Set(ids).size !== ids.length) return this.#refuse(400, 50035);
     if (ids.some((id) => BigInt(id) < BigInt(snowflakeAt((this.now() - 14 * day) as Millis)))) return this.#refuse(400, 50034);
-    this.messages = this.messages.filter((m) => !ids.includes(m.id));
+    place.messages = place.messages.filter((m) => !ids.includes(m.id));
     return { status: 204 };
   }
 }

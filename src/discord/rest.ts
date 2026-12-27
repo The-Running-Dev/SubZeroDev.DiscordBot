@@ -4,8 +4,8 @@ import { fail, type Log, ok, type Result } from '../core/index.ts';
 import type { DiscordError } from './views.ts';
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
-/** Once `halt` aborts, a failed request is not sent again. */
-interface Repeating { repeatable?: boolean; halt?: AbortSignal | undefined }
+/** Once `halt` aborts, a failed request is not sent again. With `once` it never is, not even after a wait for its turn. */
+interface Repeating { repeatable?: boolean; once?: boolean; halt?: AbortSignal | undefined }
 export type Send = <T>(method: Method, route: RouteLike, options?: RequestData & Repeating) => Promise<Result<T, DiscordError>>;
 
 const missingAccess = 50001;
@@ -79,7 +79,7 @@ export function createRest({ token, api, log, onBadToken = () => {} }: { token: 
     }
   }
 
-  const send: Send = async <T>(method: Method, route: RouteLike, { repeatable = method === 'get' || method === 'delete', halt, ...options }: RequestData & Repeating = {}) => {
+  const send: Send = async <T>(method: Method, route: RouteLike, { once = false, repeatable = !once && (method === 'get' || method === 'delete'), halt, ...options }: RequestData & Repeating = {}) => {
     let mayHaveHappened = false;
     for (let attempt = 1; ;) {
       if (refused) return fail({ module: 'discord', code: 'badToken' });
@@ -90,7 +90,7 @@ export function createRest({ token, api, log, onBadToken = () => {} }: { token: 
           // Discord did nothing with this request, so it can always be sent again and counts as no attempt.
           const waitMs = Math.max(problem.timeToReset, problem.retryAfter, problem.sublimitTimeout);
           log('info', 'discord.rateLimited', { method, waitMs, global: problem.global });
-          if (await pause(waitMs, halt)) continue;
+          if ((await pause(waitMs, halt)) && !once) continue;
           return fail({ module: 'discord', code: 'unavailable', mayHaveHappened });
         }
         const error = describe(problem, method);

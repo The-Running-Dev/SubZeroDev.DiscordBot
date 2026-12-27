@@ -1,16 +1,19 @@
 import { type SessionInfo, WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
-  type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType,
-  GatewayCloseCodes, GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
-  MessageFlags, MessageType, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
+  type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, type APIThreadChannel,
+  ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType, GatewayCloseCodes,
+  GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
+  MessageFlags, MessageType, type RESTGetAPIChannelMessagesPinsResult, type RESTGetAPIChannelThreadsArchivedPublicResult,
+  type RESTGetAPIGuildThreadsResult, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
 } from 'discord-api-types/v10';
-import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
+import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
 import { channelView, memberView, Picture, rolesView } from './picture.ts';
 import { createRest } from './rest.ts';
-import type { DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage } from './views.ts';
+import type { DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
 
 export type Lane = 'interactive' | 'events' | 'background';
 export type Purpose = 'clearing';
+export type ThreadSet = 'active' | 'archivedPublic' | 'archivedPrivate';
 type Answer<T> = Promise<Result<T, DiscordError>>;
 
 export interface DiscordRequests {
@@ -19,6 +22,14 @@ export interface DiscordRequests {
   /** 2–100 different IDs, all younger than 14 days. A failed delete is not sent again once `halt` aborts. */
   bulkDelete(c: ChannelId, ids: MessageId[], reason: string, halt?: AbortSignal): Answer<void>;
   deleteMessage(c: ChannelId, id: MessageId, reason: string, halt?: AbortSignal): Answer<void>;
+  /** `before` is the `next` of the page before. */
+  listThreads(parent: ChannelId, set: ThreadSet, before: string | null): Answer<Page<ThreadView>>;
+  getThread(id: ChannelId): Answer<ThreadView>;
+  setThreadArchived(id: ChannelId, archived: boolean, reason: string): Answer<void>;
+  /** Without Read Message History the answer is always false. */
+  hasPins(c: ChannelId): Answer<boolean>;
+  /** Also for a thread. Never sent again by itself, because what is in it may have changed meanwhile. */
+  deleteChannel(id: ChannelId, reason: string): Answer<void>;
   /** An ordinary message everyone in the channel can read. Never tried twice, because it could then appear twice. */
   post(c: ChannelId, message: OutgoingMessage): Answer<MessageId>;
   edit(c: ChannelId, id: MessageId, message: OutgoingMessage): Answer<void>;
@@ -27,7 +38,8 @@ export interface DiscordRequests {
 /** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
 export interface InteractionView {
   id: Snowflake; guildId: GuildId; channelId: ChannelId; userId: UserId;
-  what: { kind: 'command'; name: string } | { kind: 'choice'; id: string };
+  /** `options` are the names of those switched on. */
+  what: { kind: 'command'; name: string; options: ReadonlySet<string> } | { kind: 'choice'; id: string };
   /** Sets the private reply; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
   update(message: OutgoingMessage): Answer<void>;
   /** Sends one more private message and leaves the first as it is. */
@@ -35,7 +47,7 @@ export interface InteractionView {
 }
 
 /** Without `neededPermissions`, Discord shows the command to everyone. */
-export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null }
+export interface CommandDefinition { name: string; description: string; neededPermissions: bigint | null; switches?: { name: string; description: string }[] }
 
 export interface DiscordEvents {
   /** Discord will not let the bot in, and trying again would not help. Comes once; the bot makes no further attempt. */
@@ -76,6 +88,15 @@ function refusalFor(closeCode: number): DiscordError | null {
   if (closeCode === GatewayCloseCodes.AuthenticationFailed) return { module: 'discord', code: 'badToken' };
   if (closeCode === GatewayCloseCodes.DisallowedIntents) return { module: 'discord', code: 'accessNotEnabled', which: 'serverMembers' };
   return closeCode >= GatewayCloseCodes.InvalidShard && closeCode <= GatewayCloseCodes.InvalidIntents ? { module: 'discord', code: 'rejected', discordCode: closeCode } : null;
+}
+
+function threadView(c: APIThreadChannel): ThreadView {
+  const id = c.id as ChannelId;
+  const created = c.thread_metadata?.create_timestamp;
+  return {
+    id, parentId: c.parent_id as ChannelId, createdAt: (created ? Date.parse(created) : timeOf(id)) as Millis,
+    archived: c.thread_metadata?.archived ?? false, locked: c.thread_metadata?.locked ?? false, newestMessageId: (c.last_message_id ?? null) as MessageId | null,
+  };
 }
 
 const buttonsInRow = 5;
@@ -161,7 +182,10 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     clock = { discord: timeOf(id), local: performance.now() };
     if (data.guild_id === undefined || data.member === undefined || data.channel === undefined) return null;
     let what: InteractionView['what'];
-    if (data.type === InteractionType.ApplicationCommand && data.data.type === ApplicationCommandType.ChatInput) what = { kind: 'command', name: data.data.name };
+    if (data.type === InteractionType.ApplicationCommand && data.data.type === ApplicationCommandType.ChatInput) {
+      const on = (data.data.options ?? []).filter((o) => o.type === ApplicationCommandOptionType.Boolean && o.value);
+      what = { kind: 'command', name: data.data.name, options: new Set(on.map((o) => o.name)) };
+    }
     else if (data.type === InteractionType.MessageComponent) what = { kind: 'choice', id: data.data.custom_id };
     else return null;
 
@@ -220,16 +244,43 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     if (status !== 'refused') log('error', 'discord.connectionError', { problem: problem.message });
   });
 
-  const requests: DiscordRequests = {
+  const requests = (guild: GuildId): DiscordRequests => ({
     async listMessages(c, before, limit) {
       const found = await send<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
-      return found.ok ? ok(found.value.map((m): MessageView => ({ id: m.id as MessageId, deletable: !undeletable.has(m.type) }))) : found;
+      return found.ok ? ok(found.value.map((m): MessageView => ({
+        id: m.id as MessageId, pinned: m.pinned, deletable: !undeletable.has(m.type), starter: m.type === MessageType.ThreadStarterMessage,
+      }))) : found;
     },
     async bulkDelete(c, ids, reason, halt) {
       return nothing(await send('post', Routes.channelBulkDelete(c), { body: { messages: ids }, reason, repeatable: true, halt }));
     },
     async deleteMessage(c, id, reason, halt) {
       return nothing(await send('delete', Routes.channelMessage(c, id), { reason, halt }));
+    },
+    async listThreads(parent, set, before) {
+      if (set === 'active') {
+        const found = await send<RESTGetAPIGuildThreadsResult>('get', Routes.guildActiveThreads(guild));
+        return found.ok ? ok({ items: (found.value.threads as APIThreadChannel[]).filter((c) => c.parent_id === parent).map(threadView), next: null }) : found;
+      }
+      const query = new URLSearchParams({ limit: '100', ...(before === null ? {} : { before }) });
+      const found = await send<RESTGetAPIChannelThreadsArchivedPublicResult>('get', Routes.channelThreads(parent, set === 'archivedPublic' ? 'public' : 'private'), { query });
+      if (!found.ok) return found;
+      const threads = found.value.threads as APIThreadChannel[];
+      return ok({ items: threads.map(threadView), next: found.value.has_more ? (threads.at(-1)?.thread_metadata?.archive_timestamp ?? null) : null });
+    },
+    async getThread(id) {
+      const found = await send<APIThreadChannel>('get', Routes.channel(id));
+      return found.ok ? ok(threadView(found.value)) : found;
+    },
+    async setThreadArchived(id, archived, reason) {
+      return nothing(await send('patch', Routes.channel(id), { body: { archived }, reason, repeatable: true }));
+    },
+    async hasPins(c) {
+      const found = await send<RESTGetAPIChannelMessagesPinsResult>('get', Routes.channelMessagesPins(c), { query: new URLSearchParams({ limit: '1' }) });
+      return found.ok ? ok(found.value.items.length > 0) : found;
+    },
+    async deleteChannel(id, reason) {
+      return nothing(await send('delete', Routes.channel(id), { reason, once: true }));
     },
     async post(c, message) {
       const posted = await send<APIMessage>('post', Routes.channelMessages(c), { body: messageBody(message) });
@@ -238,7 +289,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
     async edit(c, id, message) {
       return nothing(await send('patch', Routes.channelMessage(c, id), { body: messageBody(message), repeatable: true }));
     },
-  };
+  });
 
   return {
     async connect() {
@@ -282,6 +333,7 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
         body: commands.map((c) => ({
           type: ApplicationCommandType.ChatInput, name: c.name, description: c.description,
           default_member_permissions: c.neededPermissions?.toString() ?? null,
+          options: (c.switches ?? []).map((o) => ({ type: ApplicationCommandOptionType.Boolean, ...o })),
           contexts: [InteractionContextType.Guild], integration_types: [ApplicationIntegrationType.GuildInstall],
         })),
       }));
@@ -290,6 +342,6 @@ export function createDiscord({ token, api, log }: { token: string; api?: string
       handlers[event].push(handler);
     },
     // One order for all requests is enough until automatic work competes with commands.
-    requests: () => requests,
+    requests: (guild) => requests(guild),
   };
 }

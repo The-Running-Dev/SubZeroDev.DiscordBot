@@ -23,9 +23,10 @@ You need Docker with Compose. `/clear` deletes for good, so try it first on a se
    ```
 
 5. Add the bot to your server, with your application's ID in this address:
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=76800`
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=17180994560`
 
-Then use `/clear` in a text channel. `/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop
+Then use `/clear` in a text or announcement channel, or in the chat of a voice channel. It deletes the threads too, if you have
+Manage Threads. With `keep-pinned`, pinned messages stay. `/clears` shows how far a clear is and can stop it. A clear that was cut off by a stop
 goes on at the next start.
 
 **If something is wrong,** `docker compose logs bot` names the setting and the fix. `http://localhost:8080/healthz` says whether

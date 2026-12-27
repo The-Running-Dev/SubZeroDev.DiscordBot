@@ -56,4 +56,5 @@ CREATE TABLE clear_target (
 );
 CREATE UNIQUE INDEX one_clear_per_channel ON clear_target(channel_id) WHERE state IN ('pending','running');
 `,
+  'ALTER TABLE clear_target ADD COLUMN thread_reopened INTEGER NOT NULL DEFAULT 0;',
 ];

@@ -1,8 +1,8 @@
 import { type Actor, type ChannelId, fail, type GuildId, ok, type Result } from '../core/index.ts';
 import type { ChannelView, DiscordClient, GuildView, MemberView } from '../discord/index.ts';
 
-export type Capability = 'clearInPlace' | 'manageSettings';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageServer';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'manageSettings';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'connect' | 'manageServer';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
@@ -20,13 +20,19 @@ export interface Access {
 }
 
 const administrator = 1n << 3n;
-const bits: Record<DiscordPermission, bigint> = { manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n };
+const bits: Record<DiscordPermission, bigint> = {
+  manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
+};
 const everything = ~0n;
 
-export const needs: Record<Capability, readonly DiscordPermission[]> = {
+const needs: Record<Capability, readonly DiscordPermission[]> = {
   clearInPlace: ['manageMessages', 'viewChannel', 'readMessageHistory'],
+  deleteThreads: ['manageThreads'],
   manageSettings: ['manageServer'],
 };
+/** The chat of a voice channel is closed to those who may not connect. */
+export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPermission[] =>
+  [...needs[cap], ...(cap === 'clearInPlace' && kind === 'voice' ? (['connect'] as const) : [])];
 
 /** The permissions a command needs before Discord shows it to someone. */
 export const manageMessages = bits.manageMessages;
@@ -56,13 +62,13 @@ export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>
 }
 
 export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember' | 'freshChannel' | 'serverTime'>): Access {
-  const missing = (cap: Capability, held: bigint): DiscordPermission[] => needs[cap].filter((p) => (held & bits[p]) === 0n);
+  const missing = (cap: Capability, channel: ChannelView | null, held: bigint): DiscordPermission[] => needed(cap, channel?.kind).filter((p) => (held & bits[p]) === 0n);
 
   /** A channel that is not in the picture is treated as one where nothing is allowed. */
   function lacks(guild: GuildView, member: MemberView, cap: Capability, channelId: ChannelId | undefined): DiscordPermission[] {
     const channel = channelId === undefined ? null : guild.channels.get(channelId);
-    if (channel === undefined) return [...needs[cap]];
-    return missing(cap, permissionsOf(guild, member, channel, discord.serverTime()));
+    if (channel === undefined) return needed(cap);
+    return missing(cap, channel, permissionsOf(guild, member, channel, discord.serverTime()));
   }
   const access: Access = {
     async check(actor, cap, channelId) {
@@ -81,7 +87,7 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
     },
     botLacks(guildId, cap, channelId) {
       const guild = discord.guild(guildId);
-      return guild ? lacks(guild, guild.self, cap, channelId) : [...needs[cap]];
+      return guild ? lacks(guild, guild.self, cap, channelId) : needed(cap);
     },
     async checkBotFresh(guildId, cap, channelId) {
       const fresh = await discord.freshChannel(guildId, channelId);
@@ -91,7 +97,7 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
       if (!guild?.available) return fail({ module: 'access', code: 'cannotCheck' });
       const { channel, roles, self } = fresh.value;
       const held = permissionsOf({ id: guildId, ownerId: guild.ownerId, roles }, self, channel, discord.serverTime());
-      return missing(cap, held).length === 0 ? ok(undefined) : botMissing;
+      return missing(cap, channel, held).length === 0 ? ok(undefined) : botMissing;
     },
   };
   return access;
