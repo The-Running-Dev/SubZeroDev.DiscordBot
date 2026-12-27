@@ -14,10 +14,10 @@ Context: A waiting punishment is withdrawn when voiding brings the count under t
 Chosen: A void with no rule set withdraws it.
 Rejected: **Leaving it** — nothing calls for it any more.
 
-### 2026-12-28 — S18: A rule counts up to 100 warnings
-Context: The number of warnings has no stated limit.
-Chosen: A whole number from 1 to 100.
-Rejected: **No limit** — a number nobody reaches is the same as no rule.
+### 2026-12-28 — S18: A warning never brings the end of a ban forward
+Context: A punishment can ban someone the bot has already banned for longer, or for good.
+Chosen: The longer end stays. `/ban` still sets whatever end it is given.
+Rejected: **Changing the end to the rule's** — a warning would lift a permanent ban that nobody asked to lift.
 
 ### 2026-12-28 — S17: Lifting does not listen for removed bans
 Context: A moderator can lift the bot's ban in Discord before it ends.

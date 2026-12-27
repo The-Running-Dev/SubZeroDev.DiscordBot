@@ -20,7 +20,7 @@ export const longestTimeoutMs = 28 * day;
 export const shortestBanMs = 60_000;
 /** 5 years, with a leap day. */
 export const longestBanMs = 1826 * day;
-export const mostWarnings = 100;
+export const mostWarnings = 50;
 export interface Setting<F extends Feature> { enabled: boolean; config: FeatureConfig[F]; revision: number }
 export type AllSettings = { [F in Feature]: Setting<F> };
 export type SettingsError = { module: 'settings' } & (

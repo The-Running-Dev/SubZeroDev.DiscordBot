@@ -253,10 +253,17 @@ export function createModeration({ access, discord, settings, journal, store, lo
       if (!ours) return refused('alreadyBanned');
       // Nothing is sent, so there is no call that can fail halfway: the new end is saved, or the old one stays.
       const saved = save((tx) => {
-        withEnd(tx, pendingFor(ref));
+        const current = tx.moderation.pendingUnban(guild, member);
+        const end = current?.banRef === ref ? current.dueAt : null;
+        // Nobody asks for a ban to end by giving a warning, so what warnings call for never brings an end forward.
+        const kept = row.causedBy !== null && (end === null || (unbanAt !== null && end >= unbanAt));
+        if (kept) record(tx);
+        else withEnd(tx, pendingFor(ref));
         tx.moderation.settle(row.id, 'applied');
+        const summary = kept ? 'A ban was already in place, and its end was left as it was'
+          : durationMs === null ? 'A ban was made permanent' : 'The end of a ban was changed';
         journal.add(tx, guild, {
-          kind: 'moderation', summary: durationMs === null ? 'A ban was made permanent' : 'The end of a ban was changed',
+          kind: 'moderation', summary,
           details: { actor: actorId, member, reason: reason || null, ...(durationMs === null ? {} : { duration: durationText(durationMs) }) },
         });
       });
@@ -417,6 +424,9 @@ export function createModeration({ access, discord, settings, journal, store, lo
       const guild = actor.guildId;
       return alone(guild, member, async () => {
         // Whether the person could give the rule's punishment is judged before anything is saved, for the rule that then holds.
+        // Only someone who could dismiss the one that waits takes it out of the way by warning.
+        const before = store.read((tx) => tx.moderation.due(guild, member));
+        const mayDrop = before !== undefined && (await access.check(actor, before.kind as PunishmentKind)).ok;
         let rule: WarningRule | null;
         let direct: Result<void, AccessError> | null;
         do {
@@ -451,7 +461,10 @@ export function createModeration({ access, discord, settings, journal, store, lo
             return;
           }
           // One that is given now takes the place of one that was waiting.
-          if (waiting) tx.moderation.takeUp(waiting.id, 'withdrawn', null);
+          if (waiting && mayDrop) {
+            tx.moderation.takeUp(waiting.id, 'withdrawn', null);
+            journal.add(tx, guild, { kind: 'moderation', summary: 'A waiting punishment was withdrawn', details: { member, punishment: waiting.kind } });
+          }
           punishment = {
             id: newEntityId(now), guildId: guild, memberId: member, actorId: null, automatic: giving, kind, durationMs,
             reason: `${activeWarnings} active warning${activeWarnings === 1 ? '' : 's'}`, state: giving ? 'requested' : 'due', causedBy: row.id, createdAt: now,

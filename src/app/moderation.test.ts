@@ -998,6 +998,32 @@ test('S18.5 a later warning by someone who may ban applies it in place of the wa
   await warn(bot, 'twice', owner);
   assert.deepEqual(states(bot), ['ban withdrawn', 'ban applied']);
   assert.equal(banSent(bot).length, 1);
+  assert.equal(logged(bot, 'A waiting punishment was withdrawn'), 1);
+});
+
+test('S18.5 a warning by someone who could not dismiss the waiting ban leaves it waiting', async (t) => {
+  const bot = await running(t);
+  await rule(bot, { warnings: 1, punishment: banForGood });
+  withoutBan(bot);
+  await warn(bot, 'once');
+  await rule(bot, { warnings: 1, punishment: inAnHour });
+  await warn(bot, 'twice');
+  assert.deepEqual(states(bot), ['ban due', 'timeout applied']);
+});
+
+test('what warnings call for never brings the end of a ban forward', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  await rule(bot, { warnings: 1, punishment: { kind: 'ban', durationMs: 86_400_000 } });
+  withoutBan(bot);
+  await warn(bot, 'once');
+  await ban(bot, {}, owner);
+  const web = await dashboard(bot, owner);
+  const applied = await web.post(`/punishments/${punishments(bot)[0]?.id}/apply`);
+  assert.deepEqual([applied.status, applied.body.state], [200, 'applied']);
+  assert.deepEqual(pending(bot), [], 'it stays for good');
+  assert.equal(discord.bans.has(discord.member), true);
+  assert.equal(banSent(bot).length, 1);
 });
 
 test('S18.6 a rule that bans takes Manage Server and Ban Members, to make it and to take it away', async (t) => {
@@ -1017,7 +1043,7 @@ test('S18.6 a rule that bans takes Manage Server and Ban Members, to make it and
   assert.equal((await rule(bot, null, discord.moderator)).status, 200);
   assert.equal((await rule(bot, bans, discord.moderator)).status, 200);
 
-  for (const wrong of [{ warnings: 0, punishment: banForGood }, { warnings: 3, punishment: { kind: 'timeout', durationMs: null } }, { warnings: 3, punishment: { kind: 'warn' } }]) {
+  for (const wrong of [{ warnings: 0, punishment: banForGood }, { warnings: 51, punishment: banForGood }, { warnings: 3, punishment: { kind: 'timeout', durationMs: null } }, { warnings: 3, punishment: { kind: 'warn' } }]) {
     assert.equal((await rule(bot, wrong)).status, 400, JSON.stringify(wrong));
   }
 });
