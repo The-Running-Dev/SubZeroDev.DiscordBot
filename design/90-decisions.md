@@ -4,6 +4,11 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-27 — S2: A long clear that ends clean is reported in `/clears`
+Context: The private reply can be edited for 15 minutes, and not after a restart, because its token is never stored. S2.3 has the ordinary message that replaces it removed after a clean finish. The log channel and the dashboard do not exist yet, so nothing in the channel then says that the clear is done.
+Chosen: `/clears` shows the end, with "at least" before the count after a restart. A clear that did not end clean leaves its ordinary message in place, which points to `/clears`.
+Rejected: **Leaving a final message after a clean finish** — the channel would not end empty, which is what was asked for. **Storing the reply's token** — it is a secret, and it only helps within the same 15 minutes. **A direct message to whoever asked** — members can turn those off, and the bot sends none otherwise.
+
 ### 2026-12-27 — S1: A stopped live run is accepted for S1.1
 Context: S1.1 asks for a real channel with old and new messages to end up empty, with a reply giving the number deleted. The channel used was very large. 1,500 messages were deleted, none refused, some of them over 14 days old, and the user then had the bot stopped.
 Chosen: The user accepts that run. It answers the question S1.1 was there for: Discord lets the bot delete old messages singly. No clear has yet finished and shown its report on real Discord; only the automated tests cover that.

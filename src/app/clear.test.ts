@@ -163,7 +163,7 @@ test('losing the permission on the way stops at the first refusal and says so', 
   assert.deepEqual(discord.deleteSizes(), [1]);
 });
 
-test('losing Read Message History on the way is not taken for a clean channel, even before Discord announces it', async (t) => {
+test('S2.5: losing Read Message History on the way is not taken for a clean channel, even before Discord announces it', async (t) => {
   const { discord, clear } = await begin(t);
   discord.post(150);
   discord.intercept = (r) => {
