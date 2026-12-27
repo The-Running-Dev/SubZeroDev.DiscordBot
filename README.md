@@ -22,8 +22,9 @@ You need Docker with Compose. `/clear` deletes for good, so try it first on a se
    docker compose up -d --build
    ```
 
-5. Add the bot to your server, with your application's ID in this address:
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=17180994576`
+5. On the application's **OAuth2** page, add your web address with `/auth/callback` behind it as a redirect, for example
+   `http://localhost:8080/auth/callback`. The dashboard's sign-in needs it.
+6. Open the web address, sign in with Discord, and press **Invite the bot to a server**.
 
 Then use `/clear` in a text or announcement channel, or in the chat of a voice channel, or name another one with `channel`. It
 deletes the threads too, if you have Manage Threads. The confirmation says roughly how many messages there are. To delete only
@@ -58,6 +59,15 @@ clear stays, with only what is newer.
 
 `/clears` shows how far a clear is and can stop it, until an old channel is being deleted. A clear that was cut off by a stop
 goes on at the next start.
+
+## The dashboard
+
+At the web address, people sign in with Discord and see the servers that they and the bot are both in, with the channels they
+can see there, the roles, and what they may do. Nothing can be changed from it yet. A sign-in lasts 7 days; a server you join
+later appears after signing in again.
+
+To reach it from elsewhere, put a proxy with https in front of it and set `PUBLIC_URL` to the address people use. If that
+address has a path, the proxy has to take the path off before passing a request on.
 
 **If something is wrong,** `docker compose logs bot` names the setting and the fix. `http://localhost:8080/healthz` says whether
 the bot is connected and can save. After a refused token or a switch that is off, the bot does not try again by itself: fix it,

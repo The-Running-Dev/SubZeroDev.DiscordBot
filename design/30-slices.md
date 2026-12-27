@@ -155,7 +155,7 @@ Acceptance:
 Out of scope: more than one running copy, an operator page
 
 ## S10 — Sign in to the dashboard
-Status: todo
+Status: done
 Delivers: People sign in with Discord and see the servers they share with the bot, and nothing about any other.
 Touches: store, discord, access, identity, web, app
 Depends on: S9

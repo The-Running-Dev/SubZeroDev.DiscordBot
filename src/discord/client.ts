@@ -1,10 +1,11 @@
 import { type SessionInfo, WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
 import {
   type APIChannel, type APIGuildMember, type APIInteraction, type APIMessage, type APIRole, type APIThreadChannel,
-  ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ChannelFlags, ChannelType, GatewayCloseCodes,
+  type APIUser, ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, ChannelFlags, ChannelType, GatewayCloseCodes,
   GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
   MessageFlags, MessageType, type RESTGetAPIChannelMessagesPinsResult, type RESTGetAPIChannelThreadsArchivedPublicResult,
-  type RESTGetAPIGuildOnboardingResult, type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes, Routes,
+  type RESTGetAPICurrentUserGuildsResult, type RESTGetAPIGuildOnboardingResult, type RESTGetAPIGuildThreadsResult, RESTJSONErrorCodes,
+  type RESTPostOAuth2AccessTokenResult, Routes,
 } from 'discord-api-types/v10';
 import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, type Page, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
 import type { Lane } from './lanes.ts';
@@ -92,12 +93,21 @@ export interface DiscordClient {
   /** Asks Discord, not memory. `lane` is `interactive` when nothing else is given. */
   freshChannel(guild: GuildId, channel: ChannelId, lane?: Lane): Answer<FreshChannel>;
   leave(guild: GuildId): Answer<void>;
+  /** The ID of the bot's application; null before Discord has told it. */
+  applicationId(): Snowflake | null;
+  /** Trades the code of a finished sign-in for who signed in and the servers they are in. The token Discord gives for it is kept nowhere. */
+  signIn(grant: { code: string; redirectUri: string; clientSecret: string }): Answer<{ userId: UserId; guildIds: GuildId[] }>;
   registerCommands(commands: CommandDefinition[]): Answer<void>;
   /** The handler is entered before anything else happens, so `serverTime()` read at its start is the moment of the event. */
   on<K extends keyof DiscordEvents>(event: K, handler: (e: DiscordEvents[K]) => Promise<void>): void;
   requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests;
 }
 
+/**
+ * Signing in has a line of its own, as a server does: however many try, it takes turns with the servers instead of going ahead of them, and
+ * what Discord refuses there pauses signing in long before it could shut the bot out.
+ */
+const signingIn = { guild: 'sign-in' as GuildId, lane: 'interactive' } as const;
 const isFromBot = (m: APIMessage): boolean => m.author.bot === true || m.webhook_id !== undefined;
 
 const optionTypes = {
@@ -383,6 +393,20 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     status: () => status,
     serverTime,
     guild: (id) => picture.guild(id),
+    applicationId: () => (applicationId === '0' ? null : applicationId),
+    async signIn({ code, redirectUri, clientSecret }) {
+      const form = new URLSearchParams({ client_id: applicationId, client_secret: clientSecret, grant_type: 'authorization_code', code, redirect_uri: redirectUri });
+      // A code works once, so it is sent once.
+      const traded = await send<RESTPostOAuth2AccessTokenResult>('post', Routes.oauth2TokenExchange(), {
+        auth: false, origin: signingIn, once: true, body: form.toString(), passThroughBody: true, headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      });
+      if (!traded.ok) return traded;
+      const theirs = { auth: false, origin: signingIn, headers: { authorization: `Bearer ${traded.value.access_token}` } };
+      const [user, servers] = await Promise.all([send<APIUser>('get', Routes.user(), theirs), send<RESTGetAPICurrentUserGuildsResult>('get', Routes.userGuilds(), theirs)]);
+      if (!user.ok) return user;
+      if (!servers.ok) return servers;
+      return ok({ userId: user.value.id as UserId, guildIds: servers.value.map((g) => g.id as GuildId) });
+    },
     async fetchMember(guild, user, lane = 'interactive') {
       const found = await send<APIGuildMember>('get', Routes.guildMember(guild, user), { origin: { guild, lane } });
       return found.ok ? ok(memberView(user, found.value)) : found;

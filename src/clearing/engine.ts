@@ -17,7 +17,7 @@ const threadSets: ThreadSet[] = ['active', 'archivedPublic', 'archivedPrivate', 
 /** Announcement channels and forums have no private threads. */
 const setsIn = (kind: TargetRow['kind']): ThreadSet[] => threadSets.filter((set) => (kind !== 'announcement' && kind !== 'forum') || set !== 'archivedPrivate');
 
-type ClearCapability = Exclude<Capability, 'manageSettings'>;
+type ClearCapability = Exclude<Capability, 'manageSettings' | 'viewServer'>;
 type Step = { kind: 'next' } | { kind: 'later'; mayHaveHappened: boolean } | { kind: 'failed'; failure: StoredFailure } | { kind: 'stopped' };
 const next: Step = { kind: 'next' };
 /** The page is too old to go by; what is left of it is read again. */

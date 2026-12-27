@@ -1,0 +1,199 @@
+import { readFileSync } from 'node:fs';
+import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
+import { type Access, type Capability, invitePermissions } from '../access/index.ts';
+import { type GuildId, type Log, parseSnowflake } from '../core/index.ts';
+import type { DiscordClient, GuildView } from '../discord/index.ts';
+import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
+import { createGate } from './gate.ts';
+
+export interface WebNeeds {
+  identity: Identity;
+  access: Access;
+  discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
+  log: Log;
+  publicUrl: string;
+  sourceUrl: string;
+  version: string;
+}
+
+interface Call { request: IncomingMessage; response: ServerResponse; url: URL; cookies: Map<string, string> }
+
+/** How long someone has to agree at Discord. */
+const signingInLasts = 10 * 60;
+const signInFailed = "Sign-in didn't work, try again";
+/** What a person may do in a server as a whole. */
+const capabilities: Capability[] = ['manageSettings', 'clearInPlace', 'deleteThreads', 'recreateChannel'];
+
+const file = (name: string): string => readFileSync(new URL(`static/${name}`, import.meta.url), 'utf8');
+const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** Answers everything on the dashboard's port but the health address. */
+export function createWeb({ identity, access, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+  const own = new URL(publicUrl);
+  const base = `${own.pathname.replace(/\/$/, '')}/`;
+  const secure = own.protocol === 'https:';
+  // With this prefix a browser refuses a cookie of the same name that a neighbouring subdomain tries to set.
+  const sessionCookie = secure ? '__Host-session' : 'session';
+  const stateCookie = secure ? '__Host-sign-in' : 'sign-in';
+  const template = file('page.html');
+  const assets: Record<string, { type: string; body: string }> = {
+    '/dashboard.js': { type: 'text/javascript', body: file('dashboard.js') },
+    '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
+  };
+
+  // Anyone can send these, so only so much of what they make the bot ask Discord goes on; commands and clears need the rest.
+  // One sign-in asks three questions, and looking at the dashboard one for each server.
+  const signIns = createGate({ atOnce: 4, burst: 20, aSecond: 1 });
+  const questions = createGate({ atOnce: 8, burst: 100, aSecond: 10 });
+
+  const cookie = (name: string, value: string, seconds: number): string => `${name}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+  const inviteLink = (): string | null => {
+    const clientId = discord.applicationId();
+    return clientId === null ? null : `https://discord.com/oauth2/authorize?${new URLSearchParams({ client_id: clientId, scope: 'bot applications.commands', permissions: String(invitePermissions) })}`;
+  };
+
+  function send({ response }: Call, status: number, type: string, body: string, headers: Record<string, string | string[]> = {}): void {
+    response.writeHead(status, {
+      'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin',
+      'content-security-policy': "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'", ...headers,
+    });
+    response.end(body);
+  }
+  const json = (call: Call, status: number, body: unknown, headers?: Record<string, string>): void => send(call, status, 'application/json', JSON.stringify(body), headers);
+  const refuse = (call: Call, status: number, code: string, message: string): void => json(call, status, { code, message, details: {} });
+  const notFound = (call: Call): void => refuse(call, 404, 'notFound', 'There is nothing here.');
+  const unavailable = (call: Call): void => refuse(call, 503, 'unavailable', 'Discord or the database cannot be reached. Try again in a moment.');
+
+  const tooMany = (call: Call): void => refuse(call, 429, 'tooMany', 'Too many requests just now. Try again in a moment.');
+
+  /** The dashboard itself, or with `message` a page that only says it and offers to sign in. */
+  function page(call: Call, status: number, message?: string, headers?: Record<string, string | string[]>): void {
+    const content = message === undefined ? '<p>Loading…</p>' : `<p>${escaped(message)}</p><p><a class="button" href="auth/sign-in">Sign in with Discord</a></p>`;
+    const script = message === undefined ? '<script type="module" src="dashboard.js"></script>' : '';
+    const body = template.replace(/\{\{(base|content|script|source)\}\}/g, (_, name: string) => ({ base: escaped(base), content, script, source: escaped(sourceUrl) })[name] as string);
+    send(call, status, 'text/html', body, headers);
+  }
+
+  function signIn(call: Call): void {
+    if (discord.applicationId() === null) {
+      page(call, 503, 'The bot is not connected to Discord yet. Try again in a moment.');
+      return;
+    }
+    const { redirectTo, stateCookie: state } = identity.beginSignIn(call.url.searchParams.get('returnTo') ?? '/');
+    send(call, 303, 'text/plain', '', { location: redirectTo, 'set-cookie': cookie(stateCookie, state, signingInLasts) });
+  }
+
+  async function callback(call: Call): Promise<void> {
+    // Only a code is taken to Discord; whoever said no there is answered without asking it.
+    if (!call.url.searchParams.get('code')) return finishSignIn(call);
+    // The cookie stays, so that loading the same address again can still finish.
+    if (!(await signIns(1, () => finishSignIn(call)))) page(call, 429, 'Too many people are signing in just now. Try again in a moment.');
+  }
+
+  async function finishSignIn(call: Call): Promise<void> {
+    const given = (name: string): string => call.url.searchParams.get(name) ?? '';
+    const done = await identity.completeSignIn(given('code'), given('state'), call.cookies.get(stateCookie) ?? '');
+    const forget = cookie(stateCookie, '', 0);
+    if (!done.ok) return page(call, done.error.code === 'unavailable' ? 503 : 400, signInFailed, { 'set-cookie': forget });
+    const session = cookie(sessionCookie, done.value.token, sessionLasts / 1000);
+    send(call, 303, 'text/plain', '', { location: publicUrl + done.value.returnTo, 'set-cookie': [session, forget] });
+  }
+
+  function signOut(call: Call): void {
+    const token = call.cookies.get(sessionCookie);
+    if (token !== undefined) identity.signOut(token);
+    send(call, 204, 'text/plain', '', { 'set-cookie': cookie(sessionCookie, '', 0) });
+  }
+
+  /** The session of whoever asks; without one the request is already answered. */
+  function signedIn(call: Call): Session | null {
+    const token = call.cookies.get(sessionCookie);
+    const session = token === undefined ? null : identity.session(token);
+    if (!session) refuse(call, 401, 'noSession', 'Sign in first.');
+    return session;
+  }
+
+  async function me(call: Call): Promise<void> {
+    const session = signedIn(call);
+    if (!session) return;
+    if (discord.status() !== 'ready') return unavailable(call);
+    const asked = session.guildIds.filter((id) => discord.guild(id) !== null).length;
+    if (!(await questions(asked, () => listServers(call, session)))) tooMany(call);
+  }
+
+  async function listServers(call: Call, session: Session): Promise<void> {
+    const visible = await access.visibleGuilds(session.userId, session.guildIds);
+    const servers = visible.map((id) => ({ id, name: discord.guild(id)?.name ?? '' })).sort((a, b) => a.name.localeCompare(b.name));
+    json(call, 200, { userId: session.userId, servers, inviteLink: inviteLink() });
+  }
+
+  async function server(call: Call, id: string): Promise<void> {
+    const session = signedIn(call);
+    if (!session) return;
+    if (discord.status() !== 'ready') return unavailable(call);
+    const guildId = parseSnowflake(id) as GuildId | null;
+    const guild = guildId === null ? null : discord.guild(guildId);
+    // Discord is asked only about servers the person was in at sign-in, so nobody can make the bot ask about others.
+    if (guildId === null || !guild || !session.guildIds.includes(guildId)) return notFound(call);
+    if (!(await questions(1, () => showServer(call, session, guild)))) tooMany(call);
+  }
+
+  async function showServer(call: Call, session: Session, guild: GuildView): Promise<void> {
+    const { id: guildId } = guild;
+    const actor = { guildId, userId: session.userId, via: 'dashboard' } as const;
+    const channels = [...guild.channels.values()].sort((a, b) => a.position - b.position);
+    const [member, may, seen] = await Promise.all([
+      access.check(actor, 'viewServer'),
+      Promise.all(capabilities.map((cap) => access.check(actor, cap))),
+      Promise.all(channels.map((channel) => access.check(actor, 'viewServer', channel.id))),
+    ]);
+    // A server the person is not in must look like one that does not exist.
+    if (!member.ok) return member.error.code === 'notInServer' ? notFound(call) : unavailable(call);
+    const shown = channels.filter((_, at) => seen[at]?.ok);
+    const shownIds = new Set(shown.map((channel) => channel.id));
+    json(call, 200, {
+      id: guildId,
+      name: guild.name,
+      // A channel can be seen inside a category that cannot; not even that category's ID is told then.
+      channels: shown.map(({ id, name, kind, parentId }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null })),
+      roles: [...guild.roles.values()].filter((role) => role.id !== (guildId as string)).sort((a, b) => b.position - a.position).map(({ id, name }) => ({ id, name })),
+      may: capabilities.filter((_, at) => may[at]?.ok),
+    });
+  }
+
+  async function answer(call: Call): Promise<void> {
+    const { method = '' } = call.request;
+    const read = method === 'GET' || method === 'HEAD';
+    // A browser names the website a changing request comes from, and no page can make it say another.
+    if (!read && call.request.headers.origin !== own.origin) return refuse(call, 403, 'wrongOrigin', 'Changes are taken only from this dashboard.');
+    const path = call.url.pathname;
+    if (path === '/auth/sign-out' && method === 'POST') return signOut(call);
+    if (!read) return notFound(call);
+    if (path === '/') return page(call, 200);
+    const asset = Object.hasOwn(assets, path) ? assets[path] : undefined;
+    if (asset) return send(call, 200, asset.type, asset.body);
+    if (path === '/auth/sign-in') return signIn(call);
+    if (path === '/auth/callback') return callback(call);
+    if (path === '/api/about') return json(call, 200, { version, sourceUrl, inviteLink: inviteLink() });
+    if (path === '/api/me') return me(call);
+    const [, id] = /^\/api\/servers\/([^/]+)$/.exec(path) ?? [];
+    if (id !== undefined) return server(call, id);
+    notFound(call);
+  }
+
+  return (request, response) => {
+    const cookies = new Map((request.headers.cookie ?? '').split(';').map((pair) => {
+      const at = pair.indexOf('=');
+      return [pair.slice(0, at).trim(), pair.slice(at + 1).trim()] as const;
+    }));
+    // The base only makes a path into an address; a path that starts with two slashes must stay a path.
+    const url = new URL(`http://dashboard${request.url?.startsWith('/') ? request.url : '/'}`);
+    const call = { request, response, url, cookies };
+    answer(call).catch((problem: unknown) => {
+      // The address is left out: a sign-in's holds its code.
+      log('error', 'web.failed', { problem: problem instanceof Error ? problem.message : typeof problem });
+      if (!response.headersSent) unavailable(call);
+      else response.destroy();
+    });
+  };
+}

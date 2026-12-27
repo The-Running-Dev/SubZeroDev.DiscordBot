@@ -1,0 +1,6 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+ul { padding-left: 1.25rem; }
+footer { margin-top: 2rem; border-top: 1px solid GrayText; padding-top: 0.5rem; font-size: 0.875rem; }
+button, .button { font: inherit; display: inline-block; padding: 0.4rem 0.9rem; border: 1px solid; border-radius: 0.4rem; background: none; color: inherit; cursor: pointer; text-decoration: none; }
