@@ -4,6 +4,21 @@ Append-only. Newest at the top. The rejected alternatives are the point — with
 
 Once the entries pass 64 KiB, `node tools/decisions.ts --rotate` moves the oldest word for word into `design/decisions/` and lists every entry in an `## Index` here; `--show "<words>"` prints an archived one.
 
+### 2026-12-28 — S16: Everyone is shown `/history`
+Context: The history needs any one of four permissions. Discord can only hide a command behind all of the ones it names.
+Chosen: The command is shown to everyone, and the bot refuses those without one of the four.
+Rejected: **Hiding it behind one permission** — moderators with only another of the four could not see it.
+
+### 2026-12-28 — S16: Voiding goes by rank, without the bot's
+Context: Voiding asks nothing of Discord, and invariant 28 forbids acting on someone who ranks with the actor or above.
+Chosen: The person voiding needs the warning permission and must rank above the member. The bot's rank and permissions are not asked about. Voiding twice changes and logs nothing.
+Rejected: **No rank check** — a junior moderator could clear a senior's warnings. **Checking the bot too** — a record could not be corrected while the bot's role is low.
+
+### 2026-12-28 — S16: The history can be read while moderation is off
+Context: The switch stops moderation from being done. The history is what was already done.
+Chosen: Reading it needs only the permission. Warning and voiding need the feature on.
+Rejected: **Hiding the history too** — a server could not look up its own past after turning the feature off.
+
 ### 2026-12-28 — S15: A length of time is typed as numbers with d, h, m or s
 Context: `/timeout` needs a duration. Discord has no option type for one, and neither the brief nor the contract says how it is written.
 Chosen: Text such as `10m`, `2h` or `1d 12h`. Anything else is refused. The dashboard takes a number and a unit.

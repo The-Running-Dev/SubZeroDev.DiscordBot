@@ -1,12 +1,23 @@
 import { type Access, type AccessError, kickMembers, manageChannels, needed, timeoutMembers } from '../access/index.ts';
-import type { Actor, ChannelId, Millis, UserId } from '../core/index.ts';
-import type { CommandDefinition, DiscordClient, DiscordError, InteractionView } from '../discord/index.ts';
-import { durationText, longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
+import type { Actor, ChannelId, EntityId, GuildId, Millis, UserId } from '../core/index.ts';
+import type { CommandDefinition, DiscordClient, DiscordError, InteractionView, OutgoingMessage } from '../discord/index.ts';
+import { type ActionView, durationText, longestReason, longestSlowModeSeconds, type Moderation, type ModerationError } from '../moderation/index.ts';
 
 const member = { name: 'member', kind: 'person', description: 'Who' } as const;
 const reason = { name: 'reason', kind: 'text', description: `Why, for the log and Discord's audit log. At most ${longestReason} characters.` } as const;
 
+/** How much of the history one reply shows at most. */
+const historyShown = 8;
+/** The longest text Discord shows in one message. */
+const longestReply = 2000;
+
 export const moderationDefinitions: CommandDefinition[] = [
+  { name: 'warn', description: 'Warn a member, and keep it in their history.', neededPermissions: timeoutMembers, options: [member, reason] },
+  // Discord cannot show a command to those with any one of several permissions, so everyone sees it and the bot decides.
+  {
+    name: 'history', description: 'See warnings and actions, and void a warning given by mistake.', neededPermissions: null,
+    options: [{ ...member, description: 'Whose history. Without this, everyone\'s.' }],
+  },
   {
     name: 'timeout', description: 'Stop a member from writing and speaking for a while.', neededPermissions: timeoutMembers,
     options: [member, { name: 'duration', kind: 'text', description: 'How long, like 10m, 2h or 7d. At most 28 days.' }, reason],
@@ -42,14 +53,46 @@ function causeText(cause: DiscordError): string {
 }
 
 export interface ModerationCommandParts {
-  discord: Pick<DiscordClient, 'guild'>; access: Pick<Access, 'botLacks'>; moderation: Moderation;
-  show(interaction: InteractionView, text: string): Promise<void>;
+  discord: Pick<DiscordClient, 'guild'>; access: Pick<Access, 'botLacks' | 'check'>; moderation: Moderation;
+  show(interaction: InteractionView, message: string | OutgoingMessage, choices?: OutgoingMessage['choices']): Promise<void>;
+  /** Whether moderation is turned on in the server. */
+  moderating(guild: GuildId): boolean;
   unchecked(until?: Millis): string; tryAgain(until?: Millis): string;
   permissionList(permissions: ReturnType<typeof needed>): string;
 }
 
-/** Answers whether the command was one of these. */
-export function moderationCommands({ discord, access, moderation, show, unchecked, tryAgain, permissionList }: ModerationCommandParts) {
+const kinds: Record<ActionView['kind'], string> = { warn: 'Warning', timeout: 'Timeout', untimeout: 'Timeout ended', kick: 'Kick', ban: 'Ban', unban: 'Unban' };
+const states: Record<ActionView['state'], string> = {
+  applied: 'done', failed: 'failed', uncertain: 'may not have happened', requested: 'being done', due: 'waiting', withdrawn: 'withdrawn',
+};
+const erased = 'someone whose data was erased';
+const moment = (at: Millis): string => `<t:${Math.trunc(at / 1000)}:f>`;
+
+function recordText(record: ActionView): string {
+  const by = record.actor !== null ? `by <@${record.actor}>` : record.automatic ? 'by me, automatically' : `by ${erased}`;
+  const state = record.voided ? `voided by ${record.voided.by === null ? erased : `<@${record.voided.by}>`} ${moment(record.voided.at)}, no longer counts`
+    : record.kind === 'warn' && record.state === 'applied' ? 'active' : states[record.state];
+  const lasting = record.durationMs === null ? '' : ` for ${durationText(record.durationMs)}`;
+  const why = record.reason.replace(/\s+/g, ' ').trim();
+  return `${moment(record.at)} ${kinds[record.kind]}${lasting} of <@${record.member}> ${by} (${state})${why === '' ? '' : `: ${why}`}`;
+}
+
+/**
+ * The records from the newest that one message can show whole, so that nobody voids what they could not read.
+ * Each is measured as if it were voided, which keeps a page the same after a warning on it is voided.
+ */
+function onePage(items: ActionView[]): ActionView[] {
+  let length = 0;
+  const after = items.findIndex((one) => {
+    const longest = one.kind === 'warn' && !one.voided ? { ...one, voided: { by: one.member, at: one.at } } : one;
+    length += `**${historyShown}.** ${recordText(longest)}\n`.length;
+    return length > longestReply;
+  });
+  return after < 0 ? items : items.slice(0, Math.max(after, 1));
+}
+
+/** Answers whether the command or button was one of these. */
+export function moderationCommands({ discord, access, moderation, show, moderating, unchecked, tryAgain, permissionList }: ModerationCommandParts) {
   /** `target` is the member or channel, as a mention. */
   function refusal(error: AccessError | ModerationError, actor: Actor, target: string, channel?: ChannelId): string {
     const there = channel === undefined ? '' : ` in <#${channel}>`;
@@ -67,6 +110,7 @@ export function moderationCommands({ discord, access, moderation, show, unchecke
         : `Slow mode takes 0 to ${longestSlowModeSeconds.toLocaleString('en-US')} seconds; 0 turns it off. Nothing was changed.`;
       case 'reasonTooLong': return `A reason can have at most ${longestReason} characters. Nothing was done.`;
       case 'notTimedOut': return `${target} has no timeout. Nothing was done.`;
+      case 'notWarning': return 'Only a warning can be voided. Nothing was changed.';
       case 'unsupportedChannel': return 'Slow mode can be set on text, voice, stage, forum and media channels. Nothing was changed.';
       case 'notFound': return `${target} is not in this server. Nothing was done.`;
       case 'notApplied': return error.cause.code === 'unavailable' && error.cause.mayHaveHappened
@@ -79,8 +123,49 @@ export function moderationCommands({ discord, access, moderation, show, unchecke
     }
   }
 
+  async function history(interaction: InteractionView, actor: Actor, who: UserId | null, after?: string): Promise<void> {
+    const found = await moderation.history(actor, who === null ? {} : { member: who }, { limit: historyShown, ...(after === undefined ? {} : { after }) });
+    if (!found.ok) {
+      return show(interaction, found.error.code === 'actorMissing'
+        ? 'You need one of **Timeout Members**, **Kick Members**, **Ban Members** or **Manage Server** to see the history.'
+        : refusal(found.error, actor, who === null ? '' : `<@${who}>`));
+    }
+    const items = onePage(found.value.items);
+    const next = items.length < found.value.items.length ? items.at(-1)?.id ?? null : found.value.next;
+    if (items.length === 0) {
+      return show(interaction, after !== undefined ? 'There is nothing older.' : who === null ? 'Nothing is recorded in this server yet.' : `Nothing is recorded about <@${who}>.`);
+    }
+    const mayVoid = moderating(actor.guildId) && (await access.check(actor, 'warn')).ok;
+    const voidable = mayVoid ? items.filter((one) => one.kind === 'warn' && !one.voided) : [];
+    const lines = items.map((one) => {
+      const number = voidable.indexOf(one) + 1;
+      return `${number > 0 ? `**${number}.** ` : ''}${recordText(one)}`;
+    });
+    await show(interaction, lines.join('\n'), [
+      ...voidable.map((one, i) => ({ id: `history:void:${one.id}:${who ?? ''}:${after ?? ''}`, label: `Void ${i + 1}`, danger: true })),
+      { id: `history:refresh:${who ?? ''}`, label: 'Refresh' },
+      ...(next === null ? [] : [{ id: `history:after:${who ?? ''}:${next}`, label: 'Older' }]),
+    ]);
+  }
+
+  async function pressed(interaction: InteractionView, actor: Actor, button: string): Promise<void> {
+    const [, verb, first = '', second = '', third = ''] = button.split(':');
+    if (verb === 'after') return history(interaction, actor, (first || null) as UserId | null, second);
+    if (verb === 'refresh') return history(interaction, actor, (first || null) as UserId | null);
+    const voided = await moderation.voidWarning(actor, first as EntityId);
+    // The page the button was on.
+    if (voided.ok) return history(interaction, actor, (second || null) as UserId | null, third || undefined);
+    await interaction.tell({
+      text: voided.error.code === 'notFound' ? 'I cannot find that warning in this server. Nothing was changed.' : refusal(voided.error, actor, 'That member'),
+    });
+  }
+
   return async (interaction: InteractionView, actor: Actor): Promise<boolean> => {
     const { what } = interaction;
+    if (what.kind === 'choice' && what.id.startsWith('history:')) {
+      await pressed(interaction, actor, what.id);
+      return true;
+    }
     if (what.kind !== 'command' || !moderationDefinitions.some((one) => one.name === what.name)) return false;
     const given = what.options;
 
@@ -98,15 +183,25 @@ export function moderationCommands({ discord, access, moderation, show, unchecke
     }
 
     const who = given.get('member') as UserId | undefined;
+    if (what.name === 'history') {
+      await history(interaction, actor, who ?? null);
+      return true;
+    }
     if (who === undefined) {
       await show(interaction, 'Choose a `member`. Nothing was done.');
       return true;
     }
     const why = String(given.get('reason') ?? '').trim();
+    const target = `<@${who}>`;
+    if (what.name === 'warn') {
+      const warned = await moderation.warn(actor, who, why);
+      await show(interaction, !warned.ok ? refusal(warned.error, actor, target)
+        : `Warned ${target}. They now have ${warned.value.activeWarnings} active warning${warned.value.activeWarnings === 1 ? '' : 's'}.`);
+      return true;
+    }
     const done = what.name === 'timeout' ? await moderation.timeout(actor, who, readDuration(String(given.get('duration') ?? '')), why)
       : what.name === 'untimeout' ? await moderation.removeTimeout(actor, who, why)
         : await moderation.kick(actor, who, why);
-    const target = `<@${who}>`;
     await show(interaction, !done.ok ? refusal(done.error, actor, target)
       : done.value.kind === 'timeout' ? `Timed out ${target} for ${durationText(done.value.durationMs ?? 0)}.`
         : done.value.kind === 'untimeout' ? `Ended the timeout of ${target}.` : `Kicked ${target}.`);

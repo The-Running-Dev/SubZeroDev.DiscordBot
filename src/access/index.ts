@@ -2,7 +2,7 @@ import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type R
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 /** `viewServer` is being a member; for a channel, being able to see it. */
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'timeout' | 'kick' | 'slowMode';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'slowMode';
 export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
@@ -22,7 +22,8 @@ export interface Access {
   checkBot(guild: GuildId, cap: Capability, channel?: ChannelId): Result<void, AccessError>;
   botLacks(guild: GuildId, cap: Capability, channel?: ChannelId): DiscordPermission[];
   /** Whether this person, and the bot, may act on that one. Someone who is not in the server passes. */
-  checkRank(actor: Actor, member: UserId): Promise<Result<void, AccessError>>;
+  /** `actor` leaves the bot's own rank out, for what asks nothing of Discord. Someone not in the server passes. */
+  checkRank(actor: Actor, member: UserId, side?: 'both' | 'actor'): Promise<Result<void, AccessError>>;
   /**
    * Whether the bot could give a new channel the same rules as this one. Discord lets a bot set only permissions it has itself in the whole server, and
    * Manage Permissions only as an administrator.
@@ -56,6 +57,7 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   /** Or a permission to moderate members: see `moderates`. */
   viewHistory: ['manageServer'],
   viewServer: [],
+  warn: ['timeoutMembers'],
   timeout: ['timeoutMembers'],
   kick: ['kickMembers'],
   slowMode: ['viewChannel', 'manageChannels'],
@@ -146,7 +148,7 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
       const guild = discord.guild(guildId);
       return guild ? lacks(guild, guild.self, cap, channelId) : needed(cap);
     },
-    async checkRank(actor, target) {
+    async checkRank(actor, target, side = 'both') {
       const picture = discord.guild(actor.guildId);
       if (!picture?.available) return cannotCheck();
       if (target === actor.userId || target === picture.self.userId || target === picture.ownerId) return fail({ module: 'access', code: 'protectedMember' } as const);
@@ -157,7 +159,7 @@ export function createAccess(discord: Pick<DiscordClient, 'guild' | 'fetchMember
       if (!guild?.available) return cannotCheck();
       const rank = (member: MemberView): number => Math.max(0, ...member.roleIds.map((role) => guild.roles.get(role)?.position ?? 0));
       if (actor.userId !== guild.ownerId && rank(theirs.value) >= rank(mine.value)) return fail({ module: 'access', code: 'actorOutranked' } as const);
-      return rank(theirs.value) >= rank(guild.self) ? fail({ module: 'access', code: 'botOutranked' } as const) : ok(undefined);
+      return side === 'both' && rank(theirs.value) >= rank(guild.self) ? fail({ module: 'access', code: 'botOutranked' } as const) : ok(undefined);
     },
     canCopyRules(guildId, channelId) {
       const guild = discord.guild(guildId);

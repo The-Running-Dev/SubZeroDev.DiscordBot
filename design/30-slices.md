@@ -249,7 +249,7 @@ Acceptance:
 Out of scope: warnings, bans, looking up history
 
 ## S16 — Warnings and history
-Status: todo
+Status: done
 Delivers: Moderators can warn members, void a warning given by mistake, and look up everything recorded about a member.
 Touches: moderation, commands, web
 Depends on: S15
