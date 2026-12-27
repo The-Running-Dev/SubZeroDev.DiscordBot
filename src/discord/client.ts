@@ -1,0 +1,198 @@
+import { WebSocketManager, WebSocketShardEvents } from '@discordjs/ws';
+import {
+  type APIGuildMember, type APIInteraction, type APIMessage, ApplicationCommandType, ApplicationIntegrationType, ButtonStyle, ComponentType,
+  GatewayDispatchEvents, type GatewayDispatchPayload, GatewayIntentBits, InteractionContextType, InteractionResponseType, InteractionType,
+  MessageFlags, MessageType, type RESTPostAPIWebhookWithTokenJSONBody, Routes,
+} from 'discord-api-types/v10';
+import { type ChannelId, fail, type GuildId, type Log, type MessageId, type Millis, ok, parseSnowflake, type Result, type Snowflake, timeOf, type UserId } from '../core/index.ts';
+import { memberView, Picture } from './picture.ts';
+import { createRest } from './rest.ts';
+import type { DiscordError, GuildView, MemberView, MessageView, OutgoingMessage } from './views.ts';
+
+export type Lane = 'interactive' | 'events' | 'background';
+export type Purpose = 'clearing';
+type Answer<T> = Promise<Result<T, DiscordError>>;
+
+export interface DiscordRequests {
+  /** Newest first, only messages older than `before`. */
+  listMessages(c: ChannelId, before: Snowflake, limit: number): Answer<MessageView[]>;
+  /** 2–100 different IDs, all younger than 14 days. */
+  bulkDelete(c: ChannelId, ids: MessageId[], reason: string): Answer<void>;
+  deleteMessage(c: ChannelId, id: MessageId, reason: string): Answer<void>;
+}
+
+/** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
+export interface InteractionView {
+  id: Snowflake; guildId: GuildId; channelId: ChannelId; userId: UserId;
+  what: { kind: 'command'; name: string } | { kind: 'choice'; id: string };
+  /** Sets the private reply; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
+  update(message: OutgoingMessage): Answer<void>;
+  /** Sends one more private message and leaves the first as it is. */
+  tell(message: OutgoingMessage): Answer<void>;
+}
+
+export interface CommandDefinition { name: string; description: string; neededPermissions: bigint }
+
+export interface DiscordEvents {
+  ready: { guildIds: GuildId[] };
+  guildJoined: { guildId: GuildId };
+  interaction: InteractionView;
+}
+type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
+
+export interface DiscordClient {
+  connect(): Answer<void>;
+  disconnect(): Promise<void>;
+  /** Discord's clock, as shown by the latest interaction. */
+  serverTime(): Millis;
+  guild(id: GuildId): GuildView | null;
+  /** Asks Discord, not memory. */
+  fetchMember(guild: GuildId, user: UserId): Answer<MemberView>;
+  registerCommands(commands: CommandDefinition[]): Answer<void>;
+  /** The handler is entered before anything else happens, so `serverTime()` read at its start is the moment of the event. */
+  on<K extends keyof DiscordEvents>(event: K, handler: (e: DiscordEvents[K]) => Promise<void>): void;
+  requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests;
+}
+
+const undeletable = new Set<MessageType>([
+  MessageType.RecipientAdd, MessageType.RecipientRemove, MessageType.Call, MessageType.ChannelNameChange, MessageType.ChannelIconChange,
+  MessageType.ThreadStarterMessage,
+]);
+
+function messageBody(m: OutgoingMessage): RESTPostAPIWebhookWithTokenJSONBody {
+  return {
+    content: m.text,
+    allowed_mentions: { parse: [] },
+    components: m.choices === undefined ? [] : [{
+      type: ComponentType.ActionRow,
+      components: m.choices.map((c) => ({
+        type: ComponentType.Button, custom_id: c.id, label: c.label, style: c.danger ? ButtonStyle.Danger : ButtonStyle.Secondary,
+      })),
+    }],
+  };
+}
+
+const nothing = (result: Result<unknown, DiscordError>): Result<void, DiscordError> => (result.ok ? ok(undefined) : result);
+
+export function createDiscord({ token, api, log }: { token: string; api?: string; log: Log }): DiscordClient {
+  const { rest, send } = createRest(token, api, log);
+  const gateway = new WebSocketManager({ token, intents: GatewayIntentBits.Guilds, rest });
+  const picture = new Picture();
+  const handlers: Handlers = { ready: [], guildJoined: [], interaction: [] };
+  let applicationId = '0' as Snowflake;
+  let guildsAtReady = new Set<string>();
+  let clock = { discord: Date.now(), local: performance.now() };
+
+  function emit<K extends keyof DiscordEvents>(event: K, value: DiscordEvents[K]): void {
+    for (const handler of handlers[event]) {
+      handler(value).catch((problem: unknown) => {
+        log('error', 'discord.handlerFailed', { event, problem: problem instanceof Error ? (problem.stack ?? problem.message) : typeof problem });
+      });
+    }
+  }
+
+  function interaction(data: APIInteraction): InteractionView | null {
+    const id = parseSnowflake(data.id);
+    if (id === null) return null;
+    clock = { discord: timeOf(id), local: performance.now() };
+    if (data.guild_id === undefined || data.member === undefined || data.channel === undefined) return null;
+    let what: InteractionView['what'];
+    if (data.type === InteractionType.ApplicationCommand && data.data.type === ApplicationCommandType.ChatInput) what = { kind: 'command', name: data.data.name };
+    else if (data.type === InteractionType.MessageComponent) what = { kind: 'choice', id: data.data.custom_id };
+    else return null;
+
+    const acknowledged = send('post', Routes.interactionCallback(data.id, data.token), {
+      auth: false,
+      body: what.kind === 'command'
+        ? { type: InteractionResponseType.DeferredChannelMessageWithSource, data: { flags: MessageFlags.Ephemeral } }
+        : { type: InteractionResponseType.DeferredMessageUpdate },
+    });
+    // Whoever replies sees a failure; until then it must not count as unhandled, which would stop the program.
+    acknowledged.catch(() => undefined);
+    return {
+      id, guildId: data.guild_id as GuildId, channelId: data.channel.id as ChannelId, userId: data.member.user.id as UserId, what,
+      async update(message) {
+        const first = await acknowledged;
+        if (!first.ok) return first;
+        return nothing(await send('patch', Routes.webhookMessage(applicationId, data.token, '@original'), { auth: false, body: messageBody(message), repeatable: true }));
+      },
+      async tell(message) {
+        const first = await acknowledged;
+        if (!first.ok) return first;
+        return nothing(await send('post', Routes.webhook(applicationId, data.token), { auth: false, body: { ...messageBody(message), flags: MessageFlags.Ephemeral } }));
+      },
+    };
+  }
+
+  function dispatch(event: GatewayDispatchPayload): void {
+    picture.apply(event);
+    if (event.t === GatewayDispatchEvents.Ready) {
+      applicationId = event.d.application.id as Snowflake;
+      guildsAtReady = new Set(event.d.guilds.map((g) => g.id));
+      emit('ready', { guildIds: [...guildsAtReady] as GuildId[] });
+    } else if (event.t === GatewayDispatchEvents.GuildCreate && !event.d.unavailable && !guildsAtReady.has(event.d.id)) {
+      emit('guildJoined', { guildId: event.d.id as GuildId });
+    } else if (event.t === GatewayDispatchEvents.InteractionCreate) {
+      const view = interaction(event.d);
+      if (view) emit('interaction', view);
+    }
+  }
+  gateway.on(WebSocketShardEvents.Dispatch, dispatch);
+  gateway.on(WebSocketShardEvents.Closed, (code) => log('warn', 'discord.connectionClosed', { code }));
+  gateway.on(WebSocketShardEvents.Ready, () => log('info', 'discord.ready'));
+  gateway.on(WebSocketShardEvents.Resumed, () => log('info', 'discord.resumed'));
+  gateway.on(WebSocketShardEvents.Error, (problem) => log('error', 'discord.connectionError', { problem: problem.message }));
+
+  const requests: DiscordRequests = {
+    async listMessages(c, before, limit) {
+      const found = await send<APIMessage[]>('get', Routes.channelMessages(c), { query: new URLSearchParams({ before, limit: String(limit) }) });
+      return found.ok ? ok(found.value.map((m): MessageView => ({ id: m.id as MessageId, deletable: !undeletable.has(m.type) }))) : found;
+    },
+    async bulkDelete(c, ids, reason) {
+      return nothing(await send('post', Routes.channelBulkDelete(c), { body: { messages: ids }, reason, repeatable: true }));
+    },
+    async deleteMessage(c, id, reason) {
+      return nothing(await send('delete', Routes.channelMessage(c, id), { reason }));
+    },
+  };
+
+  return {
+    async connect() {
+      const information = await send('get', Routes.gatewayBot());
+      if (!information.ok) return information;
+      try {
+        await gateway.connect();
+        return ok(undefined);
+      } catch (problem) {
+        log('error', 'discord.connectFailed', { problem: problem instanceof Error ? problem.name : typeof problem });
+        return fail({ module: 'discord', code: 'unavailable', mayHaveHappened: false });
+      }
+    },
+    async disconnect() {
+      await gateway.destroy();
+      rest.clearHashSweeper();
+      rest.clearHandlerSweeper();
+    },
+    serverTime: () => Math.trunc(clock.discord + (performance.now() - clock.local)) as Millis,
+    guild: (id) => picture.guild(id),
+    async fetchMember(guild, user) {
+      const found = await send<APIGuildMember>('get', Routes.guildMember(guild, user));
+      return found.ok ? ok(memberView(user, found.value)) : found;
+    },
+    async registerCommands(commands) {
+      return nothing(await send('put', Routes.applicationCommands(applicationId), {
+        repeatable: true,
+        body: commands.map((c) => ({
+          type: ApplicationCommandType.ChatInput, name: c.name, description: c.description,
+          default_member_permissions: c.neededPermissions.toString(),
+          contexts: [InteractionContextType.Guild], integration_types: [ApplicationIntegrationType.GuildInstall],
+        })),
+      }));
+    },
+    on(event, handler) {
+      handlers[event].push(handler);
+    },
+    // One order for all requests is enough until automatic work competes with commands.
+    requests: () => requests,
+  };
+}

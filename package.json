@@ -19,6 +19,13 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
     "@types/node": "24.19.5",
-    "typescript": "7.1.2"
+    "@types/ws": "8.18.2",
+    "typescript": "7.1.2",
+    "ws": "8.23.4"
+  },
+  "dependencies": {
+    "@discordjs/rest": "2.6.3",
+    "@discordjs/ws": "2.0.4",
+    "discord-api-types": "0.38.65"
   }
 }

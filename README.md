@@ -17,6 +17,22 @@ npm ci
 npm run check
 ```
 
+## Trying it on a test server
+
+`/clear` deletes for good. Use a server that holds nothing you want to keep.
+
+1. In the [Discord developer portal](https://discord.com/developers/applications), create an application and copy its bot token.
+2. Add the bot to your server, with your application's ID in this address:
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=76800`
+3. Make a settings file outside this folder and outside any synced folder. `DATA_DIR` must not be synced either:
+
+   ```ini
+   DISCORD_TOKEN=your bot token
+   DATA_DIR=C:/bot-data
+   ```
+
+4. Start it with `node --env-file=path/to/settings.env src/app/main.ts`, then use `/clear` in a text channel.
+
 The plan is in [design/](design/): the [brief](design/00-brief.md), the [design](design/10-design.md), the
 [contract](design/20-contract.md) and the [slices](design/30-slices.md) it is built in.
 

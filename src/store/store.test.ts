@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { type TestContext, test } from 'node:test';
+import type { EntityId, Millis, Snowflake } from '../core/index.ts';
+import { dataFolder } from '../testing/data-folder.ts';
+import { type ClearRow, openStore, type Store, type TargetRow } from './index.ts';
+
+const large = '9007199254740993' as Snowflake;
+const at = 1_798_000_000_000 as Millis;
+
+function open(path: string): Store {
+  const opened = openStore(path);
+  return opened.ok ? opened.value : assert.fail(opened.error.code);
+}
+function openTemporary(t: TestContext): Store {
+  const folder = dataFolder(t);
+  const store = open(folder.path);
+  folder.closeFirst(() => store.close());
+  return store;
+}
+const clear = (id: string): ClearRow => ({
+  id: id as EntityId, guildId: large, requestedBy: large, source: 'command', method: 'inPlace', filter: { keepPinned: false },
+  cutoffId: large, confirmation: 'confirmed', status: 'queued', createdAt: at, finishedAt: null,
+});
+const target = (id: string): TargetRow => ({
+  clearId: id as EntityId, position: 0, channelId: large, channelName: 'general', kind: 'text', state: 'pending', cursorId: large,
+  deleted: 0, undeletable: 0, countIsMinimum: false, failure: null,
+});
+
+test('S1.10 an ID too large for an ordinary number is stored and read back without change', (t) => {
+  const folder = dataFolder(t);
+  let store = open(folder.path);
+  store.transaction((tx) => {
+    tx.guilds.ensure(large, at);
+    tx.clears.insert(clear('a'), [target('a')]);
+  });
+  store.close();
+  store = open(folder.path);
+  folder.closeFirst(() => store.close());
+  const found = store.transaction((tx) => tx.clears.get('a' as EntityId));
+  assert.deepEqual(found, { clear: clear('a'), targets: [target('a')] });
+  assert.equal(found?.targets[0]?.channelId, '9007199254740993');
+  assert.equal(store.transaction((tx) => tx.clears.holding(large)), 'a');
+});
+
+test('a transaction that fails leaves nothing behind', (t) => {
+  const store = openTemporary(t);
+  assert.throws(() => store.transaction((tx) => {
+    tx.guilds.ensure(large, at);
+    tx.clears.insert(clear('a'), [target('a')]);
+    throw new Error('stop');
+  }), /stop/);
+  assert.equal(store.transaction((tx) => tx.clears.get('a' as EntityId)), null);
+});
+
+test('one channel never has two unfinished clears', (t) => {
+  const store = openTemporary(t);
+  store.transaction((tx) => {
+    tx.guilds.ensure(large, at);
+    tx.clears.insert(clear('a'), [target('a')]);
+  });
+  assert.throws(() => store.transaction((tx) => tx.clears.insert(clear('b'), [target('b')])), /UNIQUE/);
+  store.transaction((tx) => tx.clears.saveTarget({ ...target('a'), state: 'failed', failure: { code: 'rejected', discordCode: 10003 } }));
+  store.transaction((tx) => tx.clears.insert(clear('b'), [target('b')]));
+  assert.deepEqual(store.transaction((tx) => tx.clears.get('a' as EntityId))?.targets[0]?.failure, { code: 'rejected', discordCode: 10003 });
+});
+
+test('a database from a newer version, or a file that is not one, is refused', (t) => {
+  const newer = dataFolder(t).path;
+  const db = new DatabaseSync(join(newer, 'bot.sqlite'));
+  db.exec('PRAGMA user_version = 999');
+  db.close();
+  const refused = openStore(newer);
+  assert.deepEqual(refused, { ok: false, error: { module: 'store', code: 'newerSchema', found: 999, supported: 1 } });
+
+  const broken = dataFolder(t).path;
+  writeFileSync(join(broken, 'bot.sqlite'), 'this is not a database, and it is long enough to be read as one'.repeat(20));
+  const damaged = openStore(broken);
+  assert.deepEqual(damaged, { ok: false, error: { module: 'store', code: 'damaged' } });
+});
