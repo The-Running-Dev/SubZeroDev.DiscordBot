@@ -6,7 +6,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import type { Snowflake } from '../core/index.ts';
 import { begin, until } from '../testing/bot.ts';
 import { browser, type Running } from '../testing/browser.ts';
-import type { FakeChannel, Seen } from '../testing/discord.ts';
+import type { Seen } from '../testing/discord.ts';
 
 const day = 24 * 60 * 60 * 1000;
 const quick = { saving: 20, firstRetry: 10, longestRetry: 50, privateProgress: 0, publicProgress: 0 };
@@ -64,7 +64,7 @@ async function signedIn(bot: Running, userId: Snowflake = owner) {
   return { ...person, settings, save, logTo, log };
 }
 
-const postsTo = ({ discord }: Running, channel: FakeChannel) => discord.requests.filter((r) => r.method === 'POST' && r.path === `/channels/${channel.id}/messages`);
+const postsTo = ({ discord }: Running, channel: { id: Snowflake }) => discord.requests.filter((r) => r.method === 'POST' && r.path === `/channels/${channel.id}/messages`);
 
 test('S11.1 turning clearing off makes /clear answer that it is off, and stops a running clear', async (t) => {
   const bot = await running(t);
@@ -246,4 +246,67 @@ test('S11.9 a damaged settings row turns off only that feature in only that serv
   // Saving it again repairs it.
   await ask(owner, 'feature', { feature: 'clearing', state: 'on' });
   assert.match((await ask(discord.moderator, 'clear')).reply.text, /Method: in place/);
+});
+
+test('S11.1 a recreate cancelled before the old channel is deleted says that clearing was turned off', async (t) => {
+  const bot = await running(t);
+  const { discord, ask, text } = bot;
+  allowChannels(bot);
+  const old = discord.addChannel('old');
+  discord.post(3, { to: old });
+  const makes = (r: Seen): boolean => r.method === 'POST' && r.path === `/guilds/${discord.guildId}/channels`;
+  const release = holding(bot, makes);
+  const { confirm, token } = await ask(discord.moderator, 'clear', { channel: old.id, method: 'recreate' });
+  discord.press(discord.moderator, confirm, token);
+  await until('the new channel to be asked for', () => discord.requests.some(makes));
+  await ask(owner, 'feature', { feature: 'clearing', state: 'off' });
+  release();
+  await until('the report', () => /Clearing was turned off in this server\. Nothing was changed/.test(text(token) ?? ''), 10_000);
+  assert.ok(!discord.requests.some((r) => r.method === 'DELETE' && r.path === `/channels/${old.id}`), 'the old channel stays');
+});
+
+test('S11.4 an entry is posted once even while the database cannot note that it was', async (t) => {
+  const bot = await running(t);
+  const { discord, folder, clear } = bot;
+  const person = await signedIn(bot);
+  await person.logTo(discord.office.id);
+  let lock: DatabaseSync | null = null;
+  discord.intercept = (r) => {
+    if (lock === null && r.method === 'POST' && r.path === `/channels/${discord.office.id}/messages`) {
+      lock = new DatabaseSync(join(folder.path, 'bot.sqlite'));
+      lock.exec('BEGIN IMMEDIATE');
+    }
+    return null;
+  };
+  discord.post(2);
+  await clear();
+  await until('the first post', () => lock !== null);
+  await wait(1000);
+  const held = lock as unknown as DatabaseSync;
+  held.exec('ROLLBACK');
+  held.close();
+  await until('the post to be noted', () => query(folder, 'SELECT posted_at FROM log_entry')[0]?.posted_at !== null, 10_000);
+  await wait(200);
+  assert.equal(postsTo(bot, discord.office).length, 1);
+});
+
+const waiting = (folder: { path: string }, id: string, guild: string, summary = id) =>
+  query(folder, `INSERT INTO log_entry (id, guild_id, kind, summary, details, created_at, posted_at, attempts, next_attempt_at) VALUES ('${id}', '${guild}', 'clear', '${summary}', '{}', ${Date.now()}, NULL, 0, 0)`);
+
+test('S11.4 one server waiting on Discord does not hold back the log of another', async (t) => {
+  const bot = await running(t);
+  const { discord, folder } = bot;
+  const person = await signedIn(bot);
+  await person.logTo(discord.office.id);
+  discord.invite(serverB);
+  const other = discord.addChannel('b', { guildId: serverB });
+  await wait(200);
+  const release = holding(bot, (r) => r.method === 'POST' && r.path === `/channels/${discord.office.id}/messages`);
+  waiting(folder, 'a1', discord.guildId);
+  await until('the post for the first server to be waiting', () => postsTo(bot, discord.office).length === 1);
+  query(folder, `INSERT INTO guild (id, joined_at) VALUES ('${serverB}', 0) ON CONFLICT DO NOTHING`);
+  query(folder, `INSERT INTO feature_setting (guild_id, feature, enabled, config, revision) VALUES ('${serverB}', 'general', 1, '{"logChannelId":"${other.id}","timeZone":"UTC"}', 1)`);
+  waiting(folder, 'b1', serverB);
+  await until('the other server’s post', () => postsTo(bot, other).length === 1);
+  release();
 });

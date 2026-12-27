@@ -58,18 +58,33 @@ export function createJournal({ access, discord, settings, store, log }: {
 }): Journal {
   /** The channel each server's last post went to. A newly chosen one is tried at once, without waiting out the retry. */
   const tried = new Map<GuildId, ChannelId>();
-  let posting: Promise<void> | null = null;
+  const posting = new Map<GuildId, Promise<void>>();
+  /** Posted, but not yet noted as such because the database could not be written. Noted later, not posted again. */
+  const unnoted = new Map<EntityId, Millis>();
+
+  function note(id: EntityId, at: Millis): void {
+    unnoted.set(id, at);
+    store.transaction((tx) => tx.log.posted(id, at));
+    unnoted.delete(id);
+  }
 
   async function postFor(guild: GuildId, now: Millis): Promise<void> {
     for (let sent = 0; sent < atOnce; sent += 1) {
       const row = store.read((tx) => tx.log.oldestWaiting(guild));
       if (!row || !discord.guild(guild)) return;
+      const sentAt = unnoted.get(row.id);
+      if (sentAt !== undefined) {
+        note(row.id, sentAt);
+        continue;
+      }
       const channel = settings.read(guild, 'general').config.logChannelId;
       if (channel === null || now - row.createdAt > day) {
         store.transaction((tx) => tx.log.giveUp(row.id));
         continue;
       }
       if (tried.get(guild) === channel && (row.nextAttemptAt ?? 0) > now) return;
+      // Where the outcome could not be noted, the next round would send the same again.
+      if (!store.writable()) return;
       tried.set(guild, channel);
       const posted = await discord.requests(guild, 'events', 'journal').post(channel, fitMessage(text(row)));
       if (!posted.ok) {
@@ -78,20 +93,16 @@ export function createJournal({ access, discord, settings, store, log }: {
         log('warn', 'log.notPosted', { guildId: guild, entryId: row.id, reason: posted.error.code });
         return;
       }
-      store.transaction((tx) => tx.log.posted(row.id, now));
+      note(row.id, now);
     }
   }
 
-  async function postAll(now: Millis): Promise<void> {
-    const guilds = store.read((tx) => tx.log.waitingGuilds());
-    await Promise.all(guilds.map(async (guild) => {
-      try {
-        await postFor(guild, now);
-      } catch (problem) {
-        // What could not be noted as posted is posted again, which is allowed.
-        log(isNotWritable(problem) ? 'warn' : 'error', 'log.postingStopped', { guildId: guild, problem: problem instanceof Error ? problem.message : typeof problem });
-      }
-    }));
+  async function postSafely(guild: GuildId, now: Millis): Promise<void> {
+    try {
+      await postFor(guild, now);
+    } catch (problem) {
+      log(isNotWritable(problem) ? 'warn' : 'error', 'log.postingStopped', { guildId: guild, problem: problem instanceof Error ? problem.message : typeof problem });
+    }
   }
 
   return {
@@ -121,11 +132,12 @@ export function createJournal({ access, discord, settings, store, log }: {
       return ok({ items, next: rows.length > size ? (items.at(-1)?.id ?? null) : null });
     },
 
-    postPending(now) {
-      posting ??= postAll(now).finally(() => {
-        posting = null;
-      });
-      return posting;
+    async postPending(now) {
+      // Each server on its own, so that one waiting on Discord does not hold back the others.
+      for (const guild of store.read((tx) => tx.log.waitingGuilds())) {
+        if (!posting.has(guild)) posting.set(guild, postSafely(guild, now).finally(() => posting.delete(guild)));
+      }
+      await Promise.all(posting.values());
     },
 
     prune(now) {

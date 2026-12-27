@@ -567,7 +567,8 @@ export function createEngine(parts: ClearingParts): Engine {
       const closed = await closeThread(work, ending !== 'stopped' && ending.failure?.code === 'forbidden', signal);
       if (!closed || (ending === 'stopped' && signal.aborted)) return false;
       const cancelled: Ending = { state: 'cancelled', failure: switchedOff(clear.guildId) ? { code: 'featureOff' } : null };
-      return await end(work, targets, ending === 'stopped' ? cancelled : ending, signal);
+      // A recreate ends itself when told to stop, without knowing whether it was this switch.
+      return await end(work, targets, ending === 'stopped' || (ending.state === 'cancelled' && ending.failure === null) ? cancelled : ending, signal);
     } catch (problem) {
       log('error', 'clear.broke', { clearId: clear.id, channelId: target.channelId, problem: describe(problem) });
       target.countIsMinimum = !recreating;
