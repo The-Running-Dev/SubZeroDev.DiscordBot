@@ -1,4 +1,4 @@
-import type { Access, AccessError } from '../access/index.ts';
+import { type Access, type AccessError, cannotGive } from '../access/index.ts';
 import type { GuildId, Log } from '../core/index.ts';
 import { type DiscordClient, type DiscordError, type DiscordEvents, fitMessage, type GuildView, type MemberView, type OutgoingMessage } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
@@ -36,14 +36,6 @@ const asWritten = (name: string): string => name.replace(/[\\`*_~|<>[\]#]/g, '\\
 function cannotPost(error: DiscordError): string {
   if (error.code === 'forbidden') return 'I may not post in that channel';
   return error.code === 'notFound' ? 'The channel is gone' : 'Discord did not take it';
-}
-
-function cannotGive(error: AccessError | DiscordError): string {
-  if (error.code === 'botMissing') return 'I do not have Manage Roles';
-  if (error.code === 'botOutranked') return 'The role ranks equal to or above mine';
-  if (error.code === 'roleNotGrantable') return 'The role is gone or is managed by an integration';
-  if (error.code === 'forbidden') return 'Discord says I may not give it';
-  return error.code === 'notFound' ? 'The member or the role is gone' : 'Discord did not take it';
 }
 
 export function createRoles({ access, discord, settings, journal, store, log }: {

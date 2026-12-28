@@ -4,8 +4,15 @@ import { type GuildId, type Millis, parseSnowflake, type UserId } from '../core/
 export interface XpRow { userId: UserId; xp: number; rank: number }
 
 export interface LevelQueries {
-  /** Adds the XP unless a message was credited less than `cooldownMs` before this one. One step, so that no credit is lost. */
-  creditMessage(guild: GuildId, user: UserId, amount: number, at: Millis, cooldownMs: number): void;
+  /**
+   * Adds the XP unless a message was credited less than `cooldownMs` before this one. One step, so that no credit is lost.
+   * Answers the member's XP afterwards, or null if nothing was added.
+   */
+  creditMessage(guild: GuildId, user: UserId, amount: number, at: Millis, cooldownMs: number): number | null;
+  /** Adds the XP of voice time and answers the member's XP afterwards. */
+  creditVoice(guild: GuildId, user: UserId, amount: number): number;
+  /** What a member has earned here, 0 for nothing. */
+  xp(guild: GuildId, user: UserId): number;
   /** Null for someone who has no XP here. */
   standing(guild: GuildId, user: UserId): XpRow | null;
   /** Those with XP, most first and then by member ID, after the given rank. */
@@ -25,14 +32,20 @@ export function levelQueries(db: DatabaseSync): LevelQueries {
   // A message that is as old as the last credit, or older, is one that was already counted or came late.
   const credit = db.prepare(`INSERT INTO member_xp (guild_id, user_id, xp, last_message_credit_at) VALUES (?, ?, ?, ?)
     ON CONFLICT (guild_id, user_id) DO UPDATE SET xp = xp + excluded.xp, last_message_credit_at = excluded.last_message_credit_at
-    WHERE last_message_credit_at IS NULL OR excluded.last_message_credit_at - last_message_credit_at >= max(?, 1)`);
+    WHERE last_message_credit_at IS NULL OR excluded.last_message_credit_at - last_message_credit_at >= max(?, 1) RETURNING xp`);
+  const voice = db.prepare(`INSERT INTO member_xp (guild_id, user_id, xp) VALUES (?, ?, ?)
+    ON CONFLICT (guild_id, user_id) DO UPDATE SET xp = xp + excluded.xp RETURNING xp`);
+  const total = db.prepare('SELECT xp FROM member_xp WHERE guild_id = ? AND user_id = ?');
   const ranked = `SELECT user_id, xp, row_number() OVER (ORDER BY ${order}) AS rank FROM member_xp WHERE guild_id = ? AND xp > 0`;
   const one = db.prepare(`SELECT * FROM (${ranked}) WHERE user_id = ?`);
   const page = db.prepare(`SELECT * FROM (${ranked}) WHERE rank > ? ORDER BY rank LIMIT ?`);
   return {
     creditMessage(guild, user, amount, at, cooldownMs) {
-      credit.run(guild, user, amount, at, cooldownMs);
+      const row = credit.get(guild, user, amount, at, cooldownMs);
+      return row ? (row.xp as number) : null;
     },
+    creditVoice: (guild, user, amount) => voice.get(guild, user, amount)!.xp as number,
+    xp: (guild, user) => (total.get(guild, user)?.xp as number | undefined) ?? 0,
     standing(guild, user) {
       const row = one.get(guild, user);
       return row ? readRow(row) : null;

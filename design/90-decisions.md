@@ -389,7 +389,7 @@ Rejected: **A command for every setting** — builds and maintains everything tw
 
 ### 2026-12-28 — Rule screening is noticed only for joins seen since the bot started
 Context: Discord sends no event for passing screening, only a member update, and the bot keeps no member list.
-Chosen: Remember who joined pending while the bot runs. Someone who joined before a restart and passes after it gets no automatic roles, like other missed joins.
+Chosen: Remember who joined pending while the bot runs. Someone who joined before a restart and passes after it gets no automatic roles and no level rewards, like other missed joins.
 Rejected: **Saving pending joins** — a table and its erasure for a narrow case. **Giving roles on any member update** — would hand back roles an admin took away.
 
 ### 2026-12-28 — A goodbye uses the account's display name, not the server nickname
@@ -451,6 +451,16 @@ Rejected: **Asking for each name** — a page of 50 members would be 50 requests
 Context: Discord may deliver a message again after a restart, and the bot keeps no list of messages it has counted.
 Chosen: Only a message later than the last one that earned earns, even with no wait between messages.
 Rejected: **Keeping the counted message IDs** — a row for every message, to tell apart two that a person cannot send.
+
+### 2026-12-28 — A reward added after a level was passed is not given at once
+Context: Rewards are given when a level is reached, and an administrator may add one for a level that members have passed.
+Chosen: Give it to such a member when they join again. Whoever reaches the level from then on gets it at once.
+Rejected: **Giving it to everyone past the level** — one save could ask Discord for thousands of role changes.
+
+### 2026-12-28 — Voice presence is told only for people
+Context: Voice time counts only where two people who are not bots are together.
+Chosen: The `discord` module leaves bots out of `voicePresence`.
+Rejected: **A flag on each event** — nothing else needs to know where a bot is.
 
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.

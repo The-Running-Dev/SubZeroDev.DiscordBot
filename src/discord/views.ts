@@ -80,3 +80,6 @@ export function channelsOf(channels: ReadonlyMap<ChannelId, ChannelView> | undef
     .sort((a, b) => Number(a.kind === 'voice') - Number(b.kind === 'voice') || a.position - b.position)
     .map((c) => c.id))))];
 }
+
+/** Where a person is now, or that they are in no voice channel. Never a bot. */
+export interface VoicePresence { guildId: GuildId; userId: UserId; channelId: ChannelId | null }

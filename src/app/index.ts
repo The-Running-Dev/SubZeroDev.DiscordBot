@@ -65,7 +65,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   const journal = createJournal({ access, discord, settings: featureSettings, store, log });
   // Schedules need clearing, so they are reached through a function that is called only later.
   let schedules: Schedules;
-  const levels = createLevels({ access, settings: featureSettings, store, log });
+  const levels = createLevels({ access, discord, settings: featureSettings, journal, store, log });
   const roles = createRoles({ access, discord, settings: featureSettings, journal, store, log });
   const clearing = createClearing({
     discord, access, settings: featureSettings, journal, store, log, pace,
@@ -151,9 +151,25 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
+  /** Voice time that is being credited. Giving a reward role can take longer than until the next look. */
+  const counting = new Set<Promise<void>>();
+  function countVoice(): void {
+    if (discord.status() !== 'ready') return;
+    const made: Promise<void> = levels.tick(discord.serverTime())
+      .catch((problem: unknown) => log('warn', 'levels.voiceNotCounted', { problem: problem instanceof Error ? problem.message : typeof problem }))
+      .finally(() => counting.delete(made));
+    counting.add(made);
+  }
+
   registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
   discord.on('reactionChanged', (e) => roles.onReaction(e));
   discord.on('messagePosted', (e) => levels.onMessage(e));
+  discord.on('voicePresence', async (e) => levels.onVoicePresence(e));
+  // A role given before someone has agreed to the server's rules would let them past them.
+  discord.on('memberJoined', async ({ guildId, member }) => {
+    if (!member.pendingScreening) await levels.onMemberJoined(guildId, member.userId);
+  });
+  discord.on('memberPassedScreening', ({ guildId, member }) => levels.onMemberJoined(guildId, member.userId));
   discord.on('messageDeleted', async ({ guildId, channelId, messageIds }) => roles.onMessagesDeleted(guildId, channelId, messageIds));
   discord.on('memberJoined', ({ guildId, member }) => roles.onMemberJoined(guildId, member));
   discord.on('memberLeft', (left) => roles.onMemberLeft(left));
@@ -178,7 +194,9 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   });
 
   removeOldCopies();
-  const cleaning = [setInterval(removeOldCopies, day), setInterval(removeOld, day), setInterval(forgetServers, hour), setInterval(postLog, posting), setInterval(startDue, ticking)];
+  const cleaning = [setInterval(removeOldCopies, day), setInterval(removeOld, day), setInterval(forgetServers, hour), setInterval(postLog, posting), setInterval(startDue, ticking),
+    // Well within a minute, so that each minute of voice time is seen.
+    setInterval(countVoice, Math.min(ticking, 5_000))];
   const engine = clearing.run(stopping.signal);
   const bot = stoppable(served.value, async () => {
     for (const timer of cleaning) clearInterval(timer);
@@ -188,6 +206,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     await engine;
     await logPosted;
     await lifting;
+    await Promise.all(counting);
     store.close();
   });
   const connected = await discord.connect();

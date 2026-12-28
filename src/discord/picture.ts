@@ -3,7 +3,7 @@ import {
   type GatewayGuildCreateDispatchData, GuildFeature, OverwriteType,
 } from 'discord-api-types/v10';
 import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
-import type { ChannelView, GuildView, MemberView, OverwriteView, RoleView } from './views.ts';
+import type { ChannelView, GuildView, MemberView, OverwriteView, RoleView, VoicePresence } from './views.ts';
 
 interface GuildState extends GuildView { memberCount: number; channels: Map<ChannelId, ChannelView>; roles: Map<RoleId, RoleView>; /** Each active thread and the channel it is in. */ threads: Map<ChannelId, ChannelId> }
 
@@ -55,6 +55,8 @@ export function memberView(userId: UserId, m: MemberData): MemberView {
 /** What Discord has told the bot about its servers, kept current by events. */
 export class Picture {
   readonly #guilds = new Map<GuildId, GuildState>();
+  /** Which people are in which voice channel, by server. Bots are left out. */
+  readonly #voice = new Map<GuildId, Map<UserId, ChannelId>>();
   #self = '0' as UserId;
 
   guild(id: GuildId): GuildView | null {
@@ -71,6 +73,45 @@ export class Picture {
     if (parent) this.#guilds.get(guild as GuildId)?.threads.set(thread.id as ChannelId, parent as ChannelId);
   }
 
+  #move(guildId: GuildId, userId: UserId, channelId: ChannelId | null): VoicePresence[] {
+    const here = this.#voice.get(guildId) ?? new Map<UserId, ChannelId>();
+    if ((here.get(userId) ?? null) === channelId) return [];
+    this.#voice.set(guildId, here);
+    if (channelId === null) here.delete(userId);
+    else here.set(userId, channelId);
+    return [{ guildId, userId, channelId }];
+  }
+
+  /** Puts these in place of who was known to be in the server's voice channels. */
+  #moveAll(guildId: GuildId, now: Map<UserId, ChannelId>): VoicePresence[] {
+    const gone = [...(this.#voice.get(guildId)?.keys() ?? [])].filter((user) => !now.has(user));
+    return [...gone.flatMap((user) => this.#move(guildId, user, null)), ...[...now].flatMap(([user, channel]) => this.#move(guildId, user, channel))];
+  }
+
+  #voiceChanges(event: GatewayDispatchPayload): VoicePresence[] {
+    switch (event.t) {
+      // What a fresh session no longer knows of has to be told as left.
+      case GatewayDispatchEvents.Ready:
+        return [...this.#voice.keys()].flatMap((guild) => this.#moveAll(guild, new Map()));
+      case GatewayDispatchEvents.GuildCreate: {
+        if (event.d.unavailable) return [];
+        // Discord sends the members who are in voice channels along with their places.
+        const people = new Set(event.d.members.filter((m) => m.user.bot !== true).map((m) => m.user.id));
+        const now = event.d.voice_states.flatMap((v) => (v.channel_id && people.has(v.user_id) ? [[v.user_id as UserId, v.channel_id as ChannelId] as const] : []));
+        return this.#moveAll(event.d.id as GuildId, new Map(now));
+      }
+      case GatewayDispatchEvents.GuildDelete:
+        return this.#moveAll(event.d.id as GuildId, new Map());
+      case GatewayDispatchEvents.VoiceStateUpdate: {
+        const { guild_id: guild, user_id: user, channel_id: channel, member } = event.d;
+        if (guild === undefined || member?.user.bot === true) return [];
+        return this.#move(guild as GuildId, user as UserId, channel as ChannelId | null);
+      }
+      default:
+        return [];
+    }
+  }
+
   #add(data: GatewayGuildCreateDispatchData): void {
     const id = data.id as GuildId;
     const self = data.members.find((m) => m.user.id === this.#self);
@@ -83,7 +124,14 @@ export class Picture {
     });
   }
 
-  apply(event: GatewayDispatchPayload): void {
+  /** Takes in an event and tells who has thereby moved between voice channels. */
+  apply(event: GatewayDispatchPayload): VoicePresence[] {
+    const moved = this.#voiceChanges(event);
+    this.#update(event);
+    return moved;
+  }
+
+  #update(event: GatewayDispatchPayload): void {
     switch (event.t) {
       case GatewayDispatchEvents.Ready:
         // A fresh session sends every server again; anything kept from before may be out of date.

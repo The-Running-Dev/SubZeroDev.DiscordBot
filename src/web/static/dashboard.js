@@ -154,10 +154,50 @@ function autoRolesForm(id, saved, roles, note) {
   return made;
 }
 
-function levelsForm(id, saved, channels, note) {
+/** One row for each role that is given at a level. */
+function rewardList(rewards, roles) {
+  const rows = [];
+  const list = element('ul', []);
+  const add = element('button', 'Add a reward', { type: 'button' });
+  function show() {
+    list.replaceChildren(...rows.map((one) => one.made));
+    add.disabled = rows.length >= 50;
+  }
+  function row({ level, roleId }) {
+    const at = element('input', [], { type: 'number', name: 'rewardLevel', min: '1', max: '1000', step: '1', value: `${level}`, required: '' });
+    const option = (value, name, off = false) => element('option', name, { value, ...(value === roleId ? { selected: '' } : {}), ...(off ? { disabled: '' } : {}) });
+    const role = element('select', [
+      option('', 'Choose a role'),
+      ...roles.map((one) => option(one.id, one.name, one.managed && one.id !== roleId)),
+      // A chosen role that is gone stays chosen until somebody picks another or removes the reward.
+      roleId !== '' && !roles.some((one) => one.id === roleId) ? option(roleId, 'A role that is gone') : null,
+    ], { name: 'rewardRole', required: '' });
+    const remove = element('button', 'Remove', { type: 'button' });
+    const one = { made: element('li', [labelled('At level', at), ' ', labelled('give', role), ' ', remove]), read: () => ({ level: Number(at.value), roleId: role.value }) };
+    remove.addEventListener('click', () => {
+      rows.splice(rows.indexOf(one), 1);
+      show();
+    });
+    rows.push(one);
+  }
+  for (const reward of rewards) row(reward);
+  show();
+  add.addEventListener('click', () => {
+    row({ level: '', roleId: '' });
+    show();
+  });
+  return {
+    fields: element('fieldset', [element('legend', 'Roles given at a level, at most 50. None is taken away again.'), list, add]),
+    value: () => rows.map((one) => one.read()),
+  };
+}
+
+function levelsForm(id, saved, channels, roles, note) {
   const on = element('input', [], { type: 'checkbox' });
   on.checked = saved.enabled;
-  const { xpPerMessage, cooldownSeconds, excludedChannelIds } = saved.config;
+  const { xpPerMessage, cooldownSeconds, xpPerVoiceMinute, excludedChannelIds } = saved.config;
+  const rewards = rewardList(saved.config.rewards, roles);
+  const voice = element('input', [], { type: 'number', name: 'xpPerVoiceMinute', min: '0', max: '1000', step: '1', value: `${xpPerVoiceMinute}`, required: '' });
   const rate = element('input', [], { type: 'number', name: 'xpPerMessage', min: '0', max: '1000', step: '1', value: `${xpPerMessage}`, required: '' });
   const wait = element('input', [], { type: 'number', name: 'cooldownSeconds', min: '0', max: '3600', step: '1', value: `${cooldownSeconds}`, required: '' });
   const holding = channels.filter((one) => one.holdsMessages);
@@ -172,12 +212,14 @@ function levelsForm(id, saved, channels, note) {
     element('p', labelled('Levels are on', on)),
     element('p', labelled('XP for a message', rate)),
     element('p', labelled('Seconds before a member earns again', wait)),
+    element('p', labelled('XP for a minute in a voice channel with someone else (0 turns it off)', voice)),
     element('fieldset', [element('legend', 'Channels where nothing is earned, with their threads'), ...listed.map((channel, at) => element('p', element('label', [boxes[at], ` ${marks[channel.kind]} ${channel.name}`])))]),
+    rewards.fields,
   ], () => ({
     enabled: on.checked,
-    config: { ...saved.config, xpPerMessage: Number(rate.value), cooldownSeconds: Number(wait.value), excludedChannelIds: boxes.filter((box) => box.checked).map((box) => box.value) },
+    config: { xpPerMessage: Number(rate.value), cooldownSeconds: Number(wait.value), xpPerVoiceMinute: Number(voice.value), rewards: rewards.value(), excludedChannelIds: boxes.filter((box) => box.checked).map((box) => box.value) },
   }),
-  (next, message) => made.replaceWith(levelsForm(id, next, channels, message)));
+  (next, message) => made.replaceWith(levelsForm(id, next, channels, roles, message)));
   if (note !== undefined) made.append(element('p', note, { role: 'status' }));
   return made;
 }
@@ -278,7 +320,7 @@ function server({ id, name, channels, roles, may }, settings, log, schedules, se
       greetingForm(id, 'welcome', 'Welcome', '{member} mentions the new member, {server} is the server and {count} its members.', settings.welcome, channels),
       greetingForm(id, 'goodbye', 'Goodbye', '{member} is their name, {server} is the server and {count} its members.', settings.goodbye, channels),
       autoRolesForm(id, settings.autoRoles, roles), switchForm(id, 'selfRoles', 'Self roles are on', settings.selfRoles),
-      levelsForm(id, settings.levels, channels)]),
+      levelsForm(id, settings.levels, channels, roles)]),
     ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
     ...moderationSection({ element, ask, grouped, labelled, marks }, id, channels, may),
     schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),

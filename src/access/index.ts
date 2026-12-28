@@ -112,6 +112,15 @@ export function permissionsOf(guild: Pick<GuildView, 'id' | 'ownerId' | 'roles'>
   return held;
 }
 
+/** Why a role was not given, as a server's log says it. */
+export function cannotGive(error: AccessError | DiscordError): string {
+  if (error.code === 'botMissing') return 'I do not have Manage Roles';
+  if (error.code === 'botOutranked') return 'The role ranks equal to or above mine';
+  if (error.code === 'roleNotGrantable') return 'The role is gone or is managed by an integration';
+  if (error.code === 'forbidden') return 'Discord says I may not give it';
+  return error.code === 'notFound' ? 'The member or the role is gone' : 'Discord did not take it';
+}
+
 const cannotCheck = (error?: DiscordError) => fail({ module: 'access', code: 'cannotCheck', ...(error?.code === 'refusalsPaused' ? { until: error.until } : {}) } as const);
 
 /** The position of the highest role the member has. */
