@@ -7,6 +7,8 @@ import { browser } from '../testing/browser.ts';
 import { dataFolder } from '../testing/data-folder.ts';
 import { openPage } from '../testing/page.ts';
 import { createLevels, levelForXp } from './index.ts';
+import type { GatewayDispatchPayload } from 'discord-api-types/v10';
+import { Picture } from '../discord/picture.ts';
 
 const owner = '700' as Snowflake;
 const [ann, bea, marker] = ['600', '10000', '999'] as Snowflake[] as [Snowflake, Snowflake, Snowflake];
@@ -380,7 +382,17 @@ test('S23.4 S23.5 reward roles are set on the dashboard, given for voice time an
   assert.match(outranked.text, /your highest role/);
   const many = await put(Array.from({ length: 51 }, (_, level) => ({ level: level + 1, roleId: low })));
   assert.equal(many.status, 400, many.text);
+  // Switching levels on judges every reward's role; saving while they are on judges only the new ones.
   await change({ rewards: [{ level: 1, roleId: low }], xpPerVoiceMinute: 100 });
+  const putAsLower = async (enabled: boolean) => {
+    const now = ((await lower.open(`${at}/settings`)).json() as { levels: { config: object; revision: number } }).levels;
+    return lower.open(`${at}/settings/levels`, { method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' }, body: { enabled, config: now.config, revision: now.revision } });
+  };
+  assert.equal((await putAsLower(true)).status, 200);
+  await change({}, false);
+  const switched = await putAsLower(true);
+  assert.equal(switched.status, 403, switched.text);
+  await change({}, true);
   const page = await openPage(t, person, `#/servers/${discord.guildId}`);
   const chosen = () => page.all((one) => one.attributes.get('name') === 'rewardRole').map((one) => one.value);
   await until('the reward on the dashboard', () => chosen().includes(low));
@@ -388,6 +400,17 @@ test('S23.4 S23.5 reward roles are set on the dashboard, given for voice time an
   assert.deepEqual(chosen(), [low, '']);
   await page.all((one) => one.tag === 'button' && one.text === 'Remove')[1]!.click();
   assert.deepEqual(chosen(), [low]);
+  // What the form holds is what is saved.
+  await page.button('Add a reward').click();
+  page.all((one) => one.attributes.get('name') === 'rewardLevel')[1]!.value = '7';
+  page.all((one) => one.attributes.get('name') === 'rewardRole')[1]!.value = low;
+  page.named('xpPerVoiceMinute').value = '150';
+  const form = page.one((one) => one.tag === 'form' && one.all((inner) => inner.attributes.get('name') === 'xpPerVoiceMinute').length === 1);
+  await Promise.all((form.listeners.get('submit') ?? []).map((listener) => listener({ shiftKey: false, preventDefault: () => {} })));
+  await until('the form to be saved', async () => {
+    const { config } = ((await person.open(`${at}/settings`)).json() as { levels: { config: { xpPerVoiceMinute: number; rewards: unknown[] } } }).levels;
+    return config.xpPerVoiceMinute === 150 && config.rewards.length === 2;
+  });
   discord.inVoice(ann, discord.channelId);
   discord.inVoice(bea, discord.channelId);
   // Someone who is not a person is no company, and earns nothing.
@@ -407,6 +430,14 @@ test('S23.4 S23.5 reward roles are set on the dashboard, given for voice time an
   discord.memberRoles.set(ann, []);
   discord.join(ann);
   await until('the reward again', () => discord.memberRoles.get(ann)?.includes(low));
+  // Nobody is given a role before agreeing to the server's rules.
+  discord.leave(ann);
+  discord.memberRoles.set(ann, []);
+  discord.join(ann, { pending: true });
+  await new Promise((done) => setTimeout(done, 150));
+  assert.ok(!discord.memberRoles.get(ann)?.includes(low));
+  discord.updateMember(ann);
+  await until('the reward after agreeing', () => discord.memberRoles.get(ann)?.includes(low));
   // Who is in a voice channel already is known after a restart too.
   const before = (await xp())[bea]!;
   await bot.stop();
@@ -414,4 +445,36 @@ test('S23.4 S23.5 reward roles are set on the dashboard, given for voice time an
   await bot.signInAgain();
   await minutes(3);
   await until('voice time to be counted after a restart', async () => (await xp())[bea]! > before);
+});
+
+const event = (t: string, d: object) => ({ op: 0, s: 1, t, d }) as unknown as GatewayDispatchPayload;
+const state = (user: string, channel: string | null, bot = false) => event('VOICE_STATE_UPDATE', { guild_id: '100', user_id: user, channel_id: channel, member: { user: { id: user, bot } } });
+const left = (user: string) => ({ guildId: '100', userId: user, channelId: null });
+
+/** A server as Discord sends it, with these in one voice channel. */
+const server = (there: { id: string; bot?: boolean }[]) => event('GUILD_CREATE', {
+  id: '100', name: 'Office', owner_id: '700', member_count: 3, features: [], channels: [], roles: [], threads: [],
+  members: there.map(({ id, bot = false }) => ({ user: { id, bot }, roles: [] })),
+  voice_states: there.map(({ id }) => ({ user_id: id, channel_id: '11' })),
+});
+
+test('S23.1 who is in voice when a server arrives is told, without the bots', () => {
+  const picture = new Picture();
+  assert.deepEqual(picture.apply(server([{ id: '1' }, { id: '2', bot: true }])), [{ guildId: '100', userId: '1', channelId: '11' }]);
+  assert.deepEqual(picture.apply(state('2', '12', true)), []);
+  // Muting is no move.
+  assert.deepEqual(picture.apply(state('1', '11')), []);
+});
+
+test('S23.1 who is in voice is forgotten when the server cannot be seen', () => {
+  const lost = [event('GUILD_DELETE', { id: '100', unavailable: true }), event('GUILD_DELETE', { id: '100' }), event('READY', { user: { id: '300' }, guilds: [] })];
+  for (const how of lost) {
+    const picture = new Picture();
+    picture.apply(server([{ id: '1' }]));
+    assert.deepEqual(picture.apply(how), [left('1')], how.t ?? '');
+  }
+  // A server sent again takes the place of what was known.
+  const picture = new Picture();
+  picture.apply(server([{ id: '1' }]));
+  assert.deepEqual(picture.apply(server([{ id: '2' }])), [left('1'), { guildId: '100', userId: '2', channelId: '11' }]);
 });

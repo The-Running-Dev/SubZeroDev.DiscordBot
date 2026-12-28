@@ -389,7 +389,7 @@ Rejected: **A command for every setting** — builds and maintains everything tw
 
 ### 2026-12-28 — Rule screening is noticed only for joins seen since the bot started
 Context: Discord sends no event for passing screening, only a member update, and the bot keeps no member list.
-Chosen: Remember who joined pending while the bot runs. Someone who joined before a restart and passes after it gets no automatic roles, like other missed joins.
+Chosen: Remember who joined pending while the bot runs. Someone who joined before a restart and passes after it gets no automatic roles and no level rewards, like other missed joins.
 Rejected: **Saving pending joins** — a table and its erasure for a narrow case. **Giving roles on any member update** — would hand back roles an admin took away.
 
 ### 2026-12-28 — A goodbye uses the account's display name, not the server nickname
