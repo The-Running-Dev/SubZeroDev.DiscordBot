@@ -12,11 +12,13 @@ Start with an empty data volume: a clear left unfinished in old data goes on, an
 ```sh
 npm ci
 npm run build:release
-BOT_IMAGE=subzerodev-discordbot:0.0.0-amd64 docker compose -f compose.release.yaml up -d
+export COMPOSE_FILE=compose.release.yaml BOT_IMAGE=subzerodev-discordbot:0.0.0-amd64
+docker compose up -d
 ```
 
-Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM machine. In PowerShell, set the image with
-`$env:BOT_IMAGE = 'subzerodev-discordbot:0.0.0-amd64'` first.
+Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM machine. In PowerShell, set the two with
+`$env:COMPOSE_FILE = 'compose.release.yaml'` and `$env:BOT_IMAGE = 'subzerodev-discordbot:0.0.0-amd64'` instead of the
+`export` line. Do every step below in that same shell: elsewhere `docker compose` runs the image built from source.
 
 ## Clearing
 
@@ -83,7 +85,7 @@ Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM mac
 
 | Step | Do | Expect | Result |
 | --- | --- | --- | --- |
-| 7.1 | Clear a channel with several thousand messages; watch `/clears` | Progress rises, recreating is pointed out as faster, and it finishes |  |
+| 7.1 | Clear a channel with several thousand messages, at least 100 of them older than 14 days; watch `/clears` | Progress rises, recreating is pointed out as faster, and it finishes |  |
 
 ### 8
 
@@ -154,8 +156,8 @@ Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM mac
 
 | Step | Do | Expect | Result |
 | --- | --- | --- | --- |
-| 15.1 | On the dashboard set a timeout after 3 warnings; warn a member 3 times | The third warning times them out |  |
-| 15.2 | Do the same as a moderator who may not give that punishment | The warning counts, and the log channel asks someone who can |  |
+| 15.1 | On the dashboard set a timeout after 3 warnings; warn a member who has no standing warnings 3 times (void earlier ones with `/history`) | The third warning times them out |  |
+| 15.2 | Do the same, again with a member who has no standing warnings, as a moderator who may not give that punishment | The warning counts, and the log channel asks someone who can |  |
 
 ### 16
 
@@ -332,7 +334,7 @@ Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM mac
 | Step | Do | Expect | Result |
 | --- | --- | --- | --- |
 | 35.1 | First save the log, which recreating the container discards: `docker compose logs bot > bot-1.log`. Open `/healthz`; set `METRICS_PORT`, publish it to this machine and open `/metrics` | Both answer |  |
-| 35.2 | Cut the network for a minute, clear a channel, let a schedule be late | The figures show the reconnect, rate limits, the clear and the late schedule |  |
+| 35.2 | Set a schedule due in a minute, then take this machine off the internet for 8 minutes and read `/metrics` meanwhile. Reconnect, clear a large channel and read `/metrics` again | During the cut a schedule is late; afterwards the figures show the reconnect, rate limits and the clear |  |
 
 ### 36
 

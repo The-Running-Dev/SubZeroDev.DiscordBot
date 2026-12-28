@@ -8,6 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createReadStream, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { parseArgs } from 'node:util';
 
 /** What a secret looks like, wherever it came from. */
@@ -22,7 +23,7 @@ export const patterns: [string, RegExp][] = [
 /** The values worth looking for in a .env file: those of the settings that are secret. */
 export const secretsIn = (env: string): [string, string][] =>
   env.split('\n').flatMap((line): [string, string][] => {
-    const [, name, value] = /^\s*(DISCORD_TOKEN|DISCORD_CLIENT_SECRET)\s*=\s*["']?([^"'\s]{8,})/.exec(line) ?? [];
+    const [, name, value] = /^\s*(?:export\s+)?(DISCORD_TOKEN|DISCORD_CLIENT_SECRET)\s*=\s*["']?([^"'\s]{8,})/.exec(line) ?? [];
     return name === undefined || value === undefined ? [] : [[`the value of ${name}`, value]];
   });
 
@@ -96,8 +97,11 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: { history: { type: 'boolean' }, image: { type: 'string' }, env: { type: 'string' }, text: { type: 'string', multiple: true } },
   });
+  if (!values.history && values.image === undefined && positionals.length === 0) throw new Error('there is nothing to look in: give --history, --image or a file');
+  const own = values.env === undefined ? [] : secretsIn(readFileSync(values.env, 'utf8'));
+  if (values.env !== undefined && own.length === 0) throw new Error(`${values.env}: no value of DISCORD_TOKEN or DISCORD_CLIENT_SECRET in it`);
   const exact: [string, string][] = [
-    ...(values.env === undefined ? [] : secretsIn(readFileSync(values.env, 'utf8'))),
+    ...own,
     // Files are read byte by byte, so what is looked for is turned into the bytes it has there.
     ...(values.text ?? []).map((words): [string, string] => ['the message text looked for', Buffer.from(words).toString('latin1')]),
   ];
@@ -115,7 +119,13 @@ async function main(): Promise<void> {
     if ((await done) !== 0) throw new Error(`${command} ${parameters[0]} failed`);
   };
 
-  if (values.history) await output('the source history', 'git', ['-C', resolve(import.meta.dirname, '..'), 'log', '--all', '--format=%B', '--patch', '--text']);
+  if (values.history) {
+    const root = resolve(import.meta.dirname, '..');
+    // `-m` shows what a merge itself changed, which is otherwise left out.
+    await output('the source history', 'git', ['-C', root, 'log', '--all', '--format=%B', '--patch', '-m', '--text']);
+    const notes = execFileSync('git', ['-C', root, 'for-each-ref', '--format=%(contents)', 'refs/tags']);
+    if (notes.toString().trim() !== '') await look('the messages of the tags', Readable.from([notes]));
+  }
   if (values.image !== undefined) {
     const name = `find-secrets-${process.pid}`;
     execFileSync('docker', ['create', '--name', name, values.image], { stdio: 'ignore' });

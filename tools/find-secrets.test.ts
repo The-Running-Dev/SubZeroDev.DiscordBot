@@ -49,6 +49,16 @@ test('S29.4: a log that Windows PowerShell wrote, and text that is not English, 
   assert.match(run.stdout, /plain\.log: \d+ bytes, FOUND the message text looked for/);
 });
 
+test('S29.4: a run that has nothing to look for, or nowhere to look, fails', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'bot-test-env-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(join(folder, '.env'), 'PUBLIC_URL=http://localhost:8080\n');
+  writeFileSync(join(folder, 'clean.log'), 'started\n');
+  assert.notEqual(spawnSync(process.execPath, [tool, '--env', join(folder, '.env'), join(folder, 'clean.log')]).status, 0);
+  assert.notEqual(spawnSync(process.execPath, [tool]).status, 0);
+  assert.deepEqual(secretsIn('export DISCORD_TOKEN=abcdefghij'), [['the value of DISCORD_TOKEN', 'abcdefghij']]);
+});
+
 test('S29.4: the files of an archive are read one by one, and only the known test keys are let through', (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'bot-test-tar-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));

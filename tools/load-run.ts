@@ -35,6 +35,11 @@ const say = (line: string) => {
 const discord = new FakeDiscord();
 await discord.start();
 
+// The moderator may also warn members and change settings, so that no command of the run is turned away.
+const manageServer = 1n << 5n;
+const timeOutMembers = 1n << 40n;
+discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | manageServer | timeOutMembers);
+
 const places: { server: Snowflake; channel: Snowflake; to: { messages: unknown[] } }[] = [];
 for (let n = 0; n < servers; n++) {
   if (n === 0) {
@@ -68,7 +73,7 @@ while (!discord.requests.some((r) => r.method === 'PUT')) {
 }
 await wait(5000);
 
-const totals = { answers: 0, late: 0, unanswered: 0, slowest: 0, slowestOf: '', slowestResult: 0, clears: 0, stuck: 0 };
+const totals = { answers: 0, late: 0, unanswered: 0, refused: 0, slowest: 0, slowestOf: '', slowestResult: 0, clears: 0, stuck: 0 };
 
 /** When the bot first answered each interaction. */
 const heard = new Map<string, number>();
@@ -92,6 +97,11 @@ async function answered(what: string, token: string, since: number, result = () 
       }
       if (took > totals.slowest) Object.assign(totals, { slowest: took, slowestOf: what });
       totals.slowestResult = Math.max(totals.slowestResult, Date.now() - since);
+      // A command the bot turns away proves nothing about how fast it does the work.
+      if (/turned off|^You (need|cannot)|Nothing was (changed|deleted)|went wrong/i.test(text)) {
+        totals.refused += 1;
+        if (totals.refused <= 20) say(`refused: ${what}: ${text.split('\n')[0]}`);
+      }
       heard.delete(token);
       return text;
     }
@@ -167,6 +177,9 @@ const others: [string, Snowflake, Record<string, string>][] = [
   ['warn', discord.moderator, { member: discord.member, reason: 'load run' }],
 ];
 
+/** The commands whose answer is still awaited. */
+const awaited = new Set<Promise<unknown>>();
+
 /** A command and a chat message every half second, each in another server. */
 async function commands(): Promise<void> {
   for (let n = 0; Date.now() < end && ended === null; n++) {
@@ -174,13 +187,17 @@ async function commands(): Promise<void> {
     const [name, user, options] = others[n % others.length] as (typeof others)[number];
     const since = Date.now();
     const token = command(place, user, name, options);
-    void answered(`/${name}`, token, since).then(() => discord.replies.delete(token));
+    const answer: Promise<unknown> = answered(`/${name}`, token, since).then(() => {
+      discord.replies.delete(token);
+      awaited.delete(answer);
+    });
+    awaited.add(answer);
     discord.say(discord.member, { channelId: place.channel });
     await wait(500);
   }
 }
 
-const summary = () => `${totals.answers} answers, ${totals.late} later than ${target} ms, ${totals.unanswered} missing, slowest ${totals.slowest} ms (${totals.slowestOf}), slowest result ${totals.slowestResult} ms; ${totals.clears} clears finished, ${totals.stuck} not; ${clearing.size} running`;
+const summary = () => `${totals.answers} answers, ${totals.late} later than ${target} ms, ${totals.unanswered} missing, ${totals.refused} refused, slowest ${totals.slowest} ms (${totals.slowestOf}), slowest result ${totals.slowestResult} ms; ${totals.clears} clears finished, ${totals.stuck} not; ${clearing.size} running`;
 const report = setInterval(() => say(summary()), Math.min(600_000, (hours * 3_600_000) / 4));
 // The stand-in keeps every request it got, which a long run has no memory for.
 const forget = setInterval(() => {
@@ -188,12 +205,18 @@ const forget = setInterval(() => {
 }, 60_000);
 
 say(`started: ${servers} servers, ${atOnce} clears at a time, ${hours} hours, folder ${out}`);
+// Levels are off until a server turns them on; without them chat is not counted.
+for (const place of places) {
+  const since = Date.now();
+  await answered('/feature', command(place, discord.moderator, 'feature', { feature: 'levels', state: 'on' }), since);
+}
 await Promise.all([commands(), ...Array.from({ length: atOnce }, clears)]);
-await wait(target);
+// The last commands are waited for too, so that none is left out of the count.
+await Promise.all(awaited);
 clearInterval(report);
 clearInterval(forget);
 
-const met = ended === null && totals.answers > 0 && totals.clears > 0 && totals.late === 0 && totals.unanswered === 0 && totals.stuck === 0;
+const met = ended === null && totals.answers > 0 && totals.clears > 0 && totals.late === 0 && totals.unanswered === 0 && totals.refused === 0 && totals.stuck === 0;
 say(summary());
 say(met ? 'met: every command was answered in time' : `not met${ended === null ? '' : `: the bot stopped with status ${ended}`}`);
 bot.kill('SIGKILL');

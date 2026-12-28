@@ -18,11 +18,12 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/the-running-dev/subzerodev-discordbot
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Nothing the build or the tests run can write to the repository.
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -41,16 +42,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           node tools/find-secrets.ts --history --image "subzerodev-discordbot:$version-amd64"
           node tools/find-secrets.ts --image "subzerodev-discordbot:$version-arm64"
-      - name: Publish the images that were built above
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          for architecture in amd64 arm64; do
-            docker tag "subzerodev-discordbot:$version-$architecture" "$IMAGE:$version-$architecture"
-            docker push "$IMAGE:$version-$architecture"
-          done
-          docker buildx imagetools create --tag "$IMAGE:$version" --tag "$IMAGE:latest" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
-      - name: Release, with what it is built from and the checklist's results
+      - name: Put together what goes with the release, before anything is published
         run: |
           version="${GITHUB_REF_NAME#v}"
           mkdir out
@@ -60,5 +52,21 @@ jobs:
           cp compose.release.yaml out/compose.yaml
           cp .env.example out/env.example
           cp release/checklist.md out/checklist.md
+      - name: Publish the images that were built above
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for architecture in amd64 arm64; do
+            docker tag "subzerodev-discordbot:$version-$architecture" "$IMAGE:$version-$architecture"
+            docker push "$IMAGE:$version-$architecture"
+          done
+          docker buildx imagetools create --tag "$IMAGE:$version" --tag "$IMAGE:latest" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+      - name: Release, with what it is built from and the checklist's results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --verify-tag \
             --notes "Image: $IMAGE:$version. To run it, see the README: save env.example as .env and use compose.yaml."
