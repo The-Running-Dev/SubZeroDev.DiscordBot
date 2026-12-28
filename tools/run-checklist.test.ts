@@ -109,6 +109,32 @@ test('the checklist script waits for a channel added to a scheduled category to 
   assert.equal(results().get('4.3'), '', output);
 });
 
+test('the checklist script does not take messages an earlier run deleted for a new scheduled run', { skip, timeout: 120_000 }, async (t) => {
+  const { discord, root, run, results } = await set(t);
+  const saved = join(root, 'release/.run/state.json');
+  /** As if a day had passed since the messages were posted. */
+  const age = () => {
+    const state = JSON.parse(readFileSync(saved, 'utf8'));
+    state.agedAt = new Date(Date.now() - 26 * 3_600_000).toISOString();
+    writeFileSync(saved, JSON.stringify(state));
+    return state.agedSent as string[];
+  };
+  const first = await run(['-GuildId', discord.guildId, '-Only', '4.1']);
+  assert.match(first.output, /4\.1 LATER/);
+  const sent = age();
+  const second = await run(['-Only', '4.1'], (line) => {
+    const place = discord.others.find((one) => one.name === 'checklist-4-1');
+    if (place && line.includes('/schedule add channel: #checklist-4-1')) place.messages = place.messages.filter((one) => !sent.includes(one.id));
+  });
+  assert.equal(results().get('4.1'), 'pass', second.output);
+
+  age();
+  const third = await run(['-Only', '4.1']);
+  assert.equal(third.code, 0, third.output);
+  assert.match(third.output, /4\.1 LATER/);
+  assert.doesNotMatch(third.output, /Run: \/schedule add/);
+});
+
 test('the checklist script writes fail when the wrong messages went, and keeps what only eyes can judge', { skip, timeout: 120_000 }, async (t) => {
   const { discord, root, channel, run, results } = await set(t);
   const first = await run(['-GuildId', discord.guildId, '-Only', '3.1,9.2,1.1'], (line) => {

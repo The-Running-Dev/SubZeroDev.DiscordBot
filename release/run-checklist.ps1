@@ -426,7 +426,11 @@ $steps = [ordered]@{
     }
     '4.1'  = @{ Run = {
             $channel = Get-Kept 'aged' { (New-Channel 'checklist-4-1').id }
-            if (-not $state.agedSent) { $state.agedSent = New-Sent $channel 3; $state.agedAt = [DateTime]::UtcNow.ToString('o'); Save-State }
+            # Only messages still there can show a run: an earlier one, or anything else, may have taken them.
+            if (-not $state.agedSent -or @(Get-Left $channel $state.agedSent).Count -lt 3) {
+                if ($state.agedSent) { Say 'The day-old messages are gone already, so new ones are posted. Remove any schedule on #checklist-4-1.' }
+                $state.agedSent = New-Sent $channel 3; $state.agedAt = [DateTime]::UtcNow.ToString('o'); Save-State
+            }
             $ready = ([DateTimeOffset]$state.agedAt).AddHours(25)
             if ([DateTimeOffset]::UtcNow -lt $ready) { throw [TimeoutException]"LATER: its messages have to be a day old. Run -Only 4.1 after $($ready.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))" }
             $new = New-Sent $channel 2
