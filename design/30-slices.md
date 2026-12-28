@@ -333,7 +333,7 @@ Acceptance:
 Out of scope: changing the style of a message that is already posted
 
 ## S22 — XP for chatting, rank and leaderboard
-Status: todo
+Status: done
 Delivers: Members earn XP by chatting and can see their rank and the server's leaderboard.
 Touches: store, discord, settings, levels, commands, web, app
 Depends on: S11

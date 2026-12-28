@@ -98,6 +98,7 @@ export class FakeDiscord {
   ]);
   /** Replies by interaction: the first is the private original, the rest came after it. */
   readonly replies = new Map<string, Reply[]>();
+  #publicReplies = new Set<string>();
   /** 15 makes it a forum: it has no messages then, only posts, which are threads. */
   channelType = 0;
   /** Where commands are given: a channel or a thread. */
@@ -229,6 +230,7 @@ export class FakeDiscord {
       private: false, locked: false, archived: false, pinned: false, ...rest, owner: by.id, id: from ?? this.#id(at), parentId, createdAt: at, archivedAt: at + this.threads.length, messages: [], newest: null,
     };
     this.threads.push(made);
+    this.dispatch('THREAD_CREATE', { ...this.#threadStub(made), guild_id: this.#serverOf(parentId) });
     if (this.#typeOf(parentId) === 15) {
       made.messages.push({ id: made.id, type: 0, content: 'first', pinned: false, author: by });
       made.newest = made.id;
@@ -259,6 +261,23 @@ export class FakeDiscord {
   endOutage(id: Snowflake): void {
     this.outage.delete(id);
     this.dispatch('GUILD_CREATE', this.#guild(id));
+  }
+
+  /**
+   * A member chatting, as the gateway tells it. Returns what was sent, so that a test can have it delivered again. The text
+   * is left out, as Discord does for a bot without the message content intent.
+   */
+  say(by: Snowflake, { channelId = this.channelId, bot = false, webhook = false }: { channelId?: Snowflake; bot?: boolean; webhook?: boolean } = {}): object {
+    const sent = {
+      id: this.#id(this.now()), type: 0, channel_id: channelId, guild_id: this.#serverOf(this.threads.find((one) => one.id === channelId)?.parentId ?? channelId),
+      author: { id: by, bot }, ...(webhook ? { webhook_id: by } : {}), content: '',
+    };
+    this.dispatch('MESSAGE_CREATE', sent);
+    return sent;
+  }
+
+  #threadStub(thread: FakeThread): object {
+    return { id: thread.id, parent_id: thread.parentId, type: 11 };
   }
 
   /** The bot hears of it at once when it is connected. */
@@ -412,7 +431,7 @@ export class FakeDiscord {
     return {
       id, name: 'Server', owner_id: '700', member_count: this.memberCount, ...this.server,
       roles: this.#roles(id),
-      channels: this.#channelsOf(id), members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
+      channels: this.#channelsOf(id), threads: this.threads.filter((one) => this.#serverOf(one.parentId) === id && !one.archived).map((one) => this.#threadStub(one)), members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
     };
   }
 
@@ -494,7 +513,12 @@ export class FakeDiscord {
       return { status: 200, body: { url: this.#gatewayUrl, shards: 1, session_start_limit: { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 } } };
     }
     if (kind === 'applications') return { status: 200, body: [] };
-    if (kind === 'interactions') return { status: 204 };
+    if (kind === 'interactions') {
+      // The acknowledgement says whether the reply to come is one everyone sees.
+      const ack = body as { type?: number; data?: { flags?: number } } | undefined;
+      if (ack?.type === 5 && ack.data?.flags !== 64) this.#publicReplies.add(what ?? '');
+      return { status: 204 };
+    }
     if (kind === 'webhooks') {
       const replies = this.replies.get(what ?? '');
       if (!replies) return this.#refuse(404, 10015);
@@ -504,7 +528,7 @@ export class FakeDiscord {
       const reply: Reply = {
         // An edit that names no attachments leaves the earlier file where it is.
         file: file ?? (method === 'PATCH' && sent.attachments === undefined ? (replies[0]?.file ?? null) : null),
-        text: sent.content, private: method === 'PATCH' || sent.flags === 64,
+        text: sent.content, private: method === 'PATCH' ? !this.#publicReplies.has(what ?? '') : sent.flags === 64,
         buttons: sent.components.flatMap((row) => row.components.map((b) => ({ id: b.custom_id, label: b.label }))),
       };
       if (method === 'PATCH') replies[0] = reply;

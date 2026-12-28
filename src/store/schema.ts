@@ -165,4 +165,13 @@ CREATE TABLE self_role_option (
   UNIQUE (self_role_id, role_id)
 );
 `,
+  `CREATE TABLE member_xp (
+  guild_id TEXT NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  xp INTEGER NOT NULL CHECK (xp >= 0),
+  last_message_credit_at INTEGER,
+  PRIMARY KEY (guild_id, user_id)
+);
+CREATE INDEX xp_ranking ON member_xp(guild_id, xp DESC, user_id);
+`,
 ];

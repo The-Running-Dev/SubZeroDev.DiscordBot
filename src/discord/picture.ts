@@ -5,7 +5,7 @@ import {
 import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
 import type { ChannelView, GuildView, MemberView, OverwriteView, RoleView } from './views.ts';
 
-interface GuildState extends GuildView { memberCount: number; channels: Map<ChannelId, ChannelView>; roles: Map<RoleId, RoleView> }
+interface GuildState extends GuildView { memberCount: number; channels: Map<ChannelId, ChannelView>; roles: Map<RoleId, RoleView>; /** Each active thread and the channel it is in. */ threads: Map<ChannelId, ChannelId> }
 
 const kinds: Partial<Record<ChannelType, ChannelView['kind']>> = {
   [ChannelType.GuildText]: 'text', [ChannelType.GuildAnnouncement]: 'announcement', [ChannelType.GuildForum]: 'forum',
@@ -61,6 +61,16 @@ export class Picture {
     return this.#guilds.get(id) ?? null;
   }
 
+  /** Null for what is not a thread the bot was told of. */
+  threadParent(id: GuildId, channel: ChannelId): ChannelId | null {
+    return this.#guilds.get(id)?.threads.get(channel) ?? null;
+  }
+
+  #thread(guild: string | undefined, thread: APIChannel): void {
+    const parent = 'parent_id' in thread ? thread.parent_id : null;
+    if (parent) this.#guilds.get(guild as GuildId)?.threads.set(thread.id as ChannelId, parent as ChannelId);
+  }
+
   #add(data: GatewayGuildCreateDispatchData): void {
     const id = data.id as GuildId;
     const self = data.members.find((m) => m.user.id === this.#self);
@@ -68,6 +78,7 @@ export class Picture {
       id, name: data.name, ownerId: data.owner_id as UserId, memberCount: data.member_count, available: true, ...namedChannels(data),
       channels: new Map(data.channels.map((c) => [c.id as ChannelId, channelView(c)])),
       roles: rolesView(data.roles),
+      threads: new Map(data.threads.flatMap((t) => ('parent_id' in t && t.parent_id ? [[t.id as ChannelId, t.parent_id as ChannelId] as const] : []))),
       self: memberView(this.#self, self ?? { roles: [] }),
     });
   }
@@ -104,6 +115,16 @@ export class Picture {
         return;
       case GatewayDispatchEvents.ChannelDelete:
         this.#guilds.get(event.d.guild_id as GuildId)?.channels.delete(event.d.id as ChannelId);
+        return;
+      case GatewayDispatchEvents.ThreadCreate:
+      case GatewayDispatchEvents.ThreadUpdate:
+        this.#thread(event.d.guild_id, event.d);
+        return;
+      case GatewayDispatchEvents.ThreadListSync:
+        for (const thread of event.d.threads) this.#thread(event.d.guild_id, thread);
+        return;
+      case GatewayDispatchEvents.ThreadDelete:
+        this.#guilds.get(event.d.guild_id as GuildId)?.threads.delete(event.d.id as ChannelId);
         return;
       case GatewayDispatchEvents.GuildRoleCreate:
       case GatewayDispatchEvents.GuildRoleUpdate:

@@ -1,11 +1,12 @@
 import { type Access, type AccessError, type Capability, type DiscordPermission, manageMessages, manageServer, needed } from '../access/index.ts';
 import { type Clearing, type ClearingError, type ClearPreview, type ClearView, type Confirmation, isWipe, mostUnfinished, type RoughCount } from '../clearing/index.ts';
-import type { Actor, ChannelId, EntityId, Log, Millis, RoleId } from '../core/index.ts';
+import type { Actor, ChannelId, EntityId, Log, Millis, RoleId, UserId } from '../core/index.ts';
 import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, isPassing, type OutgoingMessage } from '../discord/index.ts';
 import type { Settings, SettingsError } from '../settings/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 import type { Roles } from '../roles/index.ts';
 import type { Schedules } from '../schedules/index.ts';
+import type { Levels, LevelsError } from '../levels/index.ts';
 import type { Moderation } from '../moderation/index.ts';
 import { moderationCommands, moderationDefinitions } from './moderation.ts';
 import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated, selfRoleLines } from './recreate.ts';
@@ -27,21 +28,28 @@ export const definitions: CommandDefinition[] = [
       { name: 'feature', kind: 'text', description: 'Which feature', choices: [
         { name: 'clearing', value: 'clearing' }, { name: 'moderation', value: 'moderation' }, { name: 'welcome', value: 'welcome' },
         { name: 'goodbye', value: 'goodbye' }, { name: 'automatic roles', value: 'autoRoles' }, { name: 'self roles', value: 'selfRoles' },
+        { name: 'levels', value: 'levels' },
       ] },
       { name: 'state', kind: 'text', description: 'On or off', choices: [{ name: 'on', value: 'on' }, { name: 'off', value: 'off' }] },
     ],
   },
+  {
+    name: 'rank', description: 'Show your level and XP, or those of another member.', neededPermissions: null, public: true,
+    options: [{ name: 'member', kind: 'person', description: 'Whose. Yours when left out.' }],
+  },
+  { name: 'leaderboard', description: 'Show who has the most XP in this server.', neededPermissions: null, public: true },
   { name: 'settings', description: 'Open the settings of this server on the dashboard.', neededPermissions: manageServer },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
 
-const switchable = ['clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles', 'selfRoles'] as const;
-const switchedNames = { moderation: 'Moderation is', welcome: 'The welcome is', goodbye: 'The goodbye is', autoRoles: 'Automatic roles are', selfRoles: 'Self roles are' };
+const switchable = ['clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles', 'selfRoles', 'levels'] as const;
+const switchedNames = { moderation: 'Moderation is', welcome: 'The welcome is', goodbye: 'The goodbye is', autoRoles: 'Automatic roles are', selfRoles: 'Self roles are', levels: 'Levels are' };
 
 /** As many as surely fit in one message. */
 const clearsShown = 8;
 /** With more channels than this, only their number is said when a clear starts. */
 const channelsNamed = 10;
+const leadersShown = 10;
 
 const permissionNames: Record<DiscordPermission, string> = {
   manageServer: 'Manage Server', manageMessages: 'Manage Messages', viewChannel: 'View Channel', readMessageHistory: 'Read Message History',
@@ -231,9 +239,9 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; settings: Settings; publicUrl: string; log: Log; about: About }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; levels: Pick<Levels, 'rank' | 'leaderboard'>; settings: Settings; publicUrl: string; log: Log; about: About }
 
-export function registerCommands({ discord, access, clearing, schedules, moderation, roles, settings, publicUrl, log, about }: CommandsNeed): void {
+export function registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
@@ -429,6 +437,32 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
 
   const moderate = moderationCommands({ discord, access, moderation, show, moderating: (guild) => settings.read(guild, 'moderation').enabled, unchecked, tryAgain, permissionList: list });
 
+  const refusedLevels = (error: AccessError | LevelsError): string => {
+    if (error.code === 'featureOff') return 'Levels are turned off in this server. Someone with **Manage Server** can turn them on with `/feature`.';
+    if (error.code === 'cannotCheck') return `${unchecked(error.until)} ${tryAgain(error.until)}`;
+    return 'You cannot see that here.';
+  };
+
+  async function rank(interaction: InteractionView, actor: Actor, given: ReadonlyMap<string, string | number | boolean>): Promise<void> {
+    const user = (given.get('member') as UserId | undefined) ?? actor.userId;
+    const found = await levels.rank(actor, user);
+    if (!found.ok) return show(interaction, refusedLevels(found.error));
+    const view = found.value;
+    if (view === null) return show(interaction, `<@${user}> has no XP yet.`);
+    const missing = view.xpForNextLevel - view.xpIntoLevel;
+    await show(interaction, `<@${user}> is level ${view.level}, number ${view.rank.toLocaleString('en-US')} on the leaderboard, with ${view.xp.toLocaleString('en-US')} XP.\n${missing.toLocaleString('en-US')} XP to level ${view.level + 1}.`);
+  }
+
+  async function leaderboard(interaction: InteractionView, actor: Actor): Promise<void> {
+    const found = await levels.leaderboard(actor, { limit: leadersShown });
+    if (!found.ok) return show(interaction, refusedLevels(found.error));
+    const { items, next } = found.value;
+    if (items.length === 0) return show(interaction, 'Nobody has any XP yet.');
+    const lines = items.map((one) => `${one.rank}. <@${one.userId}> — level ${one.level}, ${one.xp.toLocaleString('en-US')} XP`);
+    if (next !== null) lines.push(`The whole list is on the dashboard: <${publicUrl}/#/servers/${actor.guildId}>`);
+    await show(interaction, lines.join('\n'));
+  }
+
   discord.on('interaction', async (interaction) => {
     const actor: Actor = { guildId: interaction.guildId, userId: interaction.userId, via: 'command' };
     const { what } = interaction;
@@ -448,6 +482,8 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
       else if (command?.name === 'clear') await preview(interaction, actor, command.options);
       else if (command?.name === 'clears' || choice === 'clears:refresh') await clears(interaction, actor);
       else if (command?.name === 'feature') await feature(interaction, actor, command.options);
+      else if (command?.name === 'rank') await rank(interaction, actor, command.options);
+      else if (command?.name === 'leaderboard') await leaderboard(interaction, actor);
       else if (command?.name === 'settings') await show(interaction, `The settings of this server are on the dashboard: <${publicUrl}/#/servers/${actor.guildId}>`);
       else if (command?.name === 'about') await show(interaction, `Version ${about.version}, free software under the AGPL-3.0 licence.\nSource: <${about.sourceUrl}>`);
       else if (choice === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');

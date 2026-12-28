@@ -76,7 +76,7 @@ export interface InteractionView {
   id: Snowflake; guildId: GuildId; channelId: ChannelId; userId: UserId;
   /** `options` holds only those that were given. A person or a channel is given as its ID. */
   what: { kind: 'command'; name: string; options: ReadonlyMap<string, string | number | boolean> } | { kind: 'choice'; id: string; /** The message it was made on. */ messageId: MessageId; /** What was picked in a list; empty for a button. */ values: string[] };
-  /** Sets the private reply; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
+  /** Sets the reply, which is private unless the command is public; for a choice, the message it was made on. Fails once Discord stops allowing edits. */
   update(message: OutgoingMessage): Answer<void>;
   /** Sends one more private message and leaves the first as it is. */
   tell(message: OutgoingMessage): Answer<void>;
@@ -87,6 +87,8 @@ export interface CommandOption { name: string; description: string; kind: 'switc
 /** Without `neededPermissions`, Discord shows the command to everyone. */
 export interface CommandDefinition {
   name: string; description: string; neededPermissions: bigint | null; options?: CommandOption[];
+  /** Its reply is one that everyone in the channel sees; the others are private. */
+  public?: true;
   /** A command with these is given as "name sub", as in "schedule add", and takes the options of the one chosen. */
   subcommands?: { name: string; description: string; options?: CommandOption[] }[];
 }
@@ -104,6 +106,8 @@ export interface DiscordEvents {
   memberLeft: { guildId: GuildId; userId: UserId; displayName: string; isBot: boolean };
   /** Agreed to the server's rules. Comes only for someone whose joining the bot saw since it started. */
   memberPassedScreening: { guildId: GuildId; member: MemberView };
+  /** Someone wrote a message, or so did a bot or a webhook; never the bot itself, and not what Discord writes on its own. */
+  messagePosted: { guildId: GuildId; channelId: ChannelId; /** Of a thread, the channel it is in. */ parentId: ChannelId | null; authorId: UserId; isBot: boolean; at: Millis };
   /** One message or many, which may be any messages: nothing but their IDs is told. */
   messageDeleted: { guildId: GuildId; channelId: ChannelId; messageIds: MessageId[] };
   /** Never the bot's own, nor another bot's putting one on. `emoji` is one character, or `<:name:id>`. */
@@ -162,6 +166,9 @@ const undeletable = new Set<MessageType>([
   MessageType.ThreadStarterMessage,
 ]);
 
+/** The kinds of message a person writes; the others are Discord's notes of joining, pinning and so on. */
+const written = new Set<MessageType>([MessageType.Default, MessageType.Reply]);
+
 /** The reasons for closing a connection after which Discord wants no new attempt. */
 function refusalFor(closeCode: number): DiscordError | null {
   if (closeCode === GatewayCloseCodes.AuthenticationFailed) return { module: 'discord', code: 'badToken' };
@@ -191,7 +198,7 @@ const repeatWindow = 10 * 60_000;
 /** Discord can deliver an event twice, for one when a dropped connection resumes. Answers true for the first time only. */
 function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) => boolean {
   /**
-   * Interactions; joins, which are told apart by the moment of joining, so that joining again is a new one;
+   * Interactions and messages; joins, which are told apart by the moment of joining, so that joining again is a new one;
    * and leaves, which carry no moment, so that they are remembered until the same person joins.
    */
   const seen = new Map<string, number>();
@@ -200,7 +207,7 @@ function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) =>
     // Numbers only grow within one session, and READY starts a new one.
     if (event.t !== GatewayDispatchEvents.Ready && event.s <= (last.get(shard) ?? 0)) return false;
     last.set(shard, event.s);
-    const id = event.t === GatewayDispatchEvents.InteractionCreate ? event.d.id
+    const id = event.t === GatewayDispatchEvents.InteractionCreate || event.t === GatewayDispatchEvents.MessageCreate ? event.d.id
       : event.t === GatewayDispatchEvents.GuildMemberAdd ? `${event.d.guild_id} ${event.d.user.id} ${event.d.joined_at}`
       : event.t === GatewayDispatchEvents.GuildMemberRemove ? `left ${event.d.guild_id} ${event.d.user.id}` : null;
     if (id === null) return true;
@@ -246,7 +253,8 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   });
   const picture = new Picture();
   const firstTime = createRepeatFilter();
-  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messageDeleted: [], reactionChanged: [], interaction: [] };
+  let answeredPublicly: ReadonlySet<string> = new Set();
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messagePosted: [], messageDeleted: [], reactionChanged: [], interaction: [] };
   /** Who joined and has not yet agreed to the rules, as "server user". */
   const screening = new Set<string>();
   let self = '';
@@ -295,7 +303,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     const acknowledged = send('post', Routes.interactionCallback(data.id, data.token), {
       auth: false, origin,
       body: what.kind === 'command'
-        ? { type: InteractionResponseType.DeferredChannelMessageWithSource, data: { flags: MessageFlags.Ephemeral } }
+        ? { type: InteractionResponseType.DeferredChannelMessageWithSource, data: answeredPublicly.has(what.name) ? {} : { flags: MessageFlags.Ephemeral } }
         : { type: InteractionResponseType.DeferredMessageUpdate },
     });
     // Whoever replies sees a failure; until then it must not count as unhandled, which would stop the program.
@@ -346,6 +354,12 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       const { guild_id: guildId, user } = event.d;
       if (!screening.delete(`${guildId} ${user.id}`)) return;
       emit('memberPassedScreening', { guildId: guildId as GuildId, member: memberView(user.id as UserId, event.d as APIGuildMember) });
+    } else if (event.t === GatewayDispatchEvents.MessageCreate && event.d.guild_id !== undefined && written.has(event.d.type) && event.d.author.id !== self) {
+      const guildId = event.d.guild_id as GuildId;
+      const channelId = event.d.channel_id as ChannelId;
+      emit('messagePosted', {
+        guildId, channelId, parentId: picture.threadParent(guildId, channelId), authorId: event.d.author.id as UserId, isBot: isFromBot(event.d), at: timeOf(event.d.id as MessageId) as Millis,
+      });
     } else if ((event.t === GatewayDispatchEvents.MessageDelete || event.t === GatewayDispatchEvents.MessageDeleteBulk) && event.d.guild_id !== undefined) {
       const ids = 'ids' in event.d ? event.d.ids : [event.d.id];
       emit('messageDeleted', { guildId: event.d.guild_id as GuildId, channelId: event.d.channel_id as ChannelId, messageIds: ids as MessageId[] });
@@ -553,6 +567,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       return nothing(await send('delete', Routes.userGuild(guild), { origin: { guild, lane: 'interactive' } }));
     },
     async registerCommands(commands) {
+      answeredPublicly = new Set(commands.filter((c) => c.public).map((c) => c.name));
       return nothing(await send('put', Routes.applicationCommands(applicationId), {
         repeatable: true,
         body: commands.map((c) => ({

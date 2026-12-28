@@ -8,6 +8,7 @@ import { createJournal } from '../journal/index.ts';
 import { createSchedules, type Schedules } from '../schedules/index.ts';
 import { createServers } from '../servers/index.ts';
 import { createSettings } from '../settings/index.ts';
+import { createLevels } from '../levels/index.ts';
 import { createModeration } from '../moderation/index.ts';
 import { createRoles } from '../roles/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
@@ -64,6 +65,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   const journal = createJournal({ access, discord, settings: featureSettings, store, log });
   // Schedules need clearing, so they are reached through a function that is called only later.
   let schedules: Schedules;
+  const levels = createLevels({ access, settings: featureSettings, store, log });
   const roles = createRoles({ access, discord, settings: featureSettings, journal, store, log });
   const clearing = createClearing({
     discord, access, settings: featureSettings, journal, store, log, pace,
@@ -89,7 +91,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, discord, log, publicUrl, sourceUrl, version });
+  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
@@ -149,8 +151,9 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
-  registerCommands({ discord, access, clearing, schedules, moderation, roles, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
   discord.on('reactionChanged', (e) => roles.onReaction(e));
+  discord.on('messagePosted', (e) => levels.onMessage(e));
   discord.on('messageDeleted', async ({ guildId, channelId, messageIds }) => roles.onMessagesDeleted(guildId, channelId, messageIds));
   discord.on('memberJoined', ({ guildId, member }) => roles.onMemberJoined(guildId, member));
   discord.on('memberLeft', (left) => roles.onMemberLeft(left));
