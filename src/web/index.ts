@@ -8,6 +8,7 @@ import type { Journal } from '../journal/index.ts';
 import type { Levels } from '../levels/index.ts';
 import { type ClearingDoor, createClearRoutes } from './clears.ts';
 import { createModerationRoutes, type ModeratingDoor } from './moderation.ts';
+import type { Servers } from '../servers/index.ts';
 import { createScheduleRoutes, type SchedulingDoor } from './schedules.ts';
 import { createSelfRoleRoutes, type SelfRoleDoor } from './self-roles.ts';
 import { type Feature, features, type Settings, type SettingsError } from '../settings/index.ts';
@@ -16,6 +17,7 @@ import { createXpRoute } from './xp.ts';
 
 export interface WebNeeds {
   identity: Identity;
+  servers: Pick<Servers, 'permissionReport'>;
   access: Access;
   settings: Pick<Settings, 'view' | 'change'>;
   journal: Pick<Journal, 'list'>;
@@ -46,7 +48,7 @@ const file = (name: string): string => readFileSync(new URL(`static/${name}`, im
 const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Answers everything on the dashboard's port but the health address. */
-export function createWeb({ identity, access, settings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+export function createWeb({ identity, servers, access, settings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
   const own = new URL(publicUrl);
   const base = `${own.pathname.replace(/\/$/, '')}/`;
   const secure = own.protocol === 'https:';
@@ -58,6 +60,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     '/dashboard.js': { type: 'text/javascript', body: file('dashboard.js') },
     '/clear.js': { type: 'text/javascript', body: file('clear.js') },
     '/schedules.js': { type: 'text/javascript', body: file('schedules.js') },
+    '/permissions.js': { type: 'text/javascript', body: file('permissions.js') },
     '/moderation.js': { type: 'text/javascript', body: file('moderation.js') },
     '/selfroles.js': { type: 'text/javascript', body: file('selfroles.js') },
     '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
@@ -210,6 +213,12 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     json(call, 200, all.value);
   }
 
+  async function showPermissions(call: Call, actor: Actor): Promise<void> {
+    const gaps = await servers.permissionReport(actor);
+    if (!gaps.ok) return refused(call, gaps.error);
+    json(call, 200, gaps.value);
+  }
+
   async function saveSettings(call: Call, actor: Actor, feature: Feature): Promise<void> {
     const given = await body(call);
     if (typeof given !== 'object' || given === null) return refuse(call, 400, 'invalid', 'That is not a settings document. Nothing was saved.');
@@ -297,7 +306,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     if (punishedIn !== undefined && method === 'POST') return moderated.punishment(call, punishedIn, punishment, decision as 'apply' | 'dismiss');
     const [, slowOf, slowChannel = ''] = /^\/api\/servers\/([^/]+)\/channels\/([^/]+)\/slow-mode$/.exec(path) ?? [];
     if (slowOf !== undefined && method === 'PUT') return moderated.slowMode(call, slowOf, slowChannel);
-    const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log|leaderboard)(?:\/([^/]+))?)?$/.exec(path) ?? [];
+    const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log|leaderboard|permissions)(?:\/([^/]+))?)?$/.exec(path) ?? [];
     if (method === 'PUT' && server !== undefined && section === 'settings') {
       const feature = features.find((one) => one === part);
       return feature === undefined ? notFound(call) : inServer(call, server, (actor) => saveSettings(call, actor, feature));
@@ -312,7 +321,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     if (path === '/api/me') return me(call);
     if (server !== undefined && part === undefined) {
       if (section === undefined) return inServer(call, server, (actor, guild) => showServer(call, actor, guild));
-      const shown = section === 'settings' ? showSettings : section === 'log' ? showLog : showLeaderboard;
+      const shown = section === 'settings' ? showSettings : section === 'log' ? showLog : section === 'permissions' ? showPermissions : showLeaderboard;
       return inServer(call, server, (actor) => shown(call, actor));
     }
     notFound(call);

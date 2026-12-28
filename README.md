@@ -90,6 +90,10 @@ Channels can be cleared there too, with what `/clear` offers and under the same 
 and press Clear. The bot shows what it is about to do and waits for a yes. **Holding Shift while pressing Clear starts at once,
 without asking.** The count rises on the page while it works, and Cancel stops it.
 
+**Missing permissions** are listed there for those with Manage Server: what the features that are on cannot do, where, and
+which roles rank above the bot. A bot invited before this list existed may need Attach Files and Send Messages added to its
+role.
+
 Repeating clears can be added, changed, paused, resumed and removed there as well, with the same rights and refusals as
 `/schedule`. Saving always asks first.
 

@@ -43,7 +43,7 @@ test('S10.1 after signing in, a person sees exactly the servers that both they a
   assert.equal(me.userId, discord.moderator);
   assert.deepEqual(me.servers.map((one: { id: string; name: string }) => [one.id, one.name]), [[discord.guildId, 'Server'], [second, 'Server']]);
   const invite = new URL(me.inviteLink);
-  assert.deepEqual([invite.pathname, invite.searchParams.get('client_id'), invite.searchParams.get('permissions')], ['/oauth2/authorize', '900', '1116961057878']);
+  assert.deepEqual([invite.pathname, invite.searchParams.get('client_id'), invite.searchParams.get('permissions')], ['/oauth2/authorize', '900', '1116961090646']);
   const traded = discord.requests.find((r) => r.path === '/oauth2/token')?.body as Record<string, string>;
   assert.equal(traded.redirect_uri, 'http://localhost:8080/auth/callback');
 });

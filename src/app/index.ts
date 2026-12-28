@@ -91,7 +91,8 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version });
+  const servers = createServers({ store, clearing, schedules, discord, access, settings: featureSettings, roles, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
+  const web = createWeb({ identity, servers, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
@@ -99,7 +100,6 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     return served;
   }
 
-  const servers = createServers({ store, clearing, schedules, discord, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
   /** Only while connected: otherwise the bot may have been invited back without knowing it. */
   function forgetServers(): void {
     if (discord.status() === 'ready') servers.tick(discord.serverTime());

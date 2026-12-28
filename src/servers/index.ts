@@ -1,9 +1,13 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import type { AccessError } from '../access/index.ts';
 import type { Clearing } from '../clearing/index.ts';
-import type { GuildId, Log, Millis } from '../core/index.ts';
+import type { Actor, GuildId, Log, Millis, Result } from '../core/index.ts';
 import { type DiscordClient, isPassing } from '../discord/index.ts';
 import type { Schedules } from '../schedules/index.ts';
 import { isNotWritable, type Store, type Tx } from '../store/index.ts';
+import { createPermissionReport, type PermissionGap, type ReportParts } from './report.ts';
+
+export type { PermissionGap } from './report.ts';
 
 /** How long the data of a server is kept after the bot was removed from it. */
 const kept = 30 * 24 * 60 * 60 * 1000;
@@ -15,17 +19,19 @@ export interface Servers {
   onRemoved(guild: GuildId, now: Millis): Promise<void>;
   /** Deletes what belongs to servers that the bot left 30 days ago. Does nothing while it is not certain which those are. */
   tick(now: Millis): void;
+  /** What the bot cannot do in the server. Empty: nothing is missing. */
+  permissionReport(actor: Actor): Promise<Result<PermissionGap[], AccessError>>;
 }
 
 /** Waiting times in milliseconds, as in the module `clearing`. */
 export interface ServersPace { saving: number; firstRetry: number; longestRetry: number }
 export interface ServersParts {
-  store: Store; clearing: Pick<Clearing, 'cancelAll'>; schedules: Pick<Schedules, 'holdAll'>; discord: Pick<DiscordClient, 'leave'>; log: Log; blocked: readonly GuildId[]; pace: ServersPace;
+  store: Store; clearing: Pick<Clearing, 'cancelAll'>; schedules: Pick<Schedules, 'holdAll'>; discord: Pick<DiscordClient, 'leave' | 'guild'>; access: ReportParts['access']; settings: ReportParts['settings']; roles: ReportParts['roles']; log: Log; blocked: readonly GuildId[]; pace: ServersPace;
   /** Ends all waiting. What was not saved by then is found at the next start. */
   signal: AbortSignal;
 }
 
-export function createServers({ store, clearing, schedules, discord, log, blocked, pace, signal }: ServersParts): Servers {
+export function createServers({ store, clearing, schedules, discord, access, settings, roles, log, blocked, pace, signal }: ServersParts): Servers {
   const isBlocked = (guild: GuildId): boolean => blocked.includes(guild);
   /** Which servers the bot is in has been saved since the program started. */
   let isKnown = false;
@@ -78,6 +84,7 @@ export function createServers({ store, clearing, schedules, discord, log, blocke
   }
 
   return {
+    permissionReport: createPermissionReport({ access, discord, settings, roles }),
     async onReady(guildIds, now) {
       const staying = guildIds.filter((id) => !isBlocked(id));
       const saving = save((tx) => {

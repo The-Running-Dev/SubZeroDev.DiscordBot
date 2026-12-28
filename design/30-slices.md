@@ -375,7 +375,7 @@ Acceptance:
 Out of scope: resetting everyone at once, importing XP from another bot
 
 ## S25 — See which permissions are missing
-Status: todo
+Status: done
 Delivers: A dashboard page tells admins what the bot cannot do in their server, and where.
 Touches: access, servers, web
 Depends on: S14, S18, S21, S23
