@@ -63,6 +63,10 @@ export interface DiscordRequests {
   /** An ordinary message everyone in the channel can read. Never tried twice, because it could then appear twice. */
   post(c: ChannelId, message: OutgoingMessage): Answer<MessageId>;
   edit(c: ChannelId, id: MessageId, message: OutgoingMessage): Answer<void>;
+  /** The bot's own reaction. `emoji` is one character, or `<:name:id>`. One it already has changes nothing. */
+  react(c: ChannelId, id: MessageId, emoji: string): Answer<void>;
+  /** Another's needs Manage Messages. */
+  removeReaction(c: ChannelId, id: MessageId, emoji: string, user: UserId): Answer<void>;
 }
 
 /** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
@@ -100,6 +104,8 @@ export interface DiscordEvents {
   memberPassedScreening: { guildId: GuildId; member: MemberView };
   /** One message or many, which may be any messages: nothing but their IDs is told. */
   messageDeleted: { guildId: GuildId; channelId: ChannelId; messageIds: MessageId[] };
+  /** Never the bot's own, nor another bot's putting one on. `emoji` is one character, or `<:name:id>`. */
+  reactionChanged: { guildId: GuildId; channelId: ChannelId; messageId: MessageId; userId: UserId; emoji: string; added: boolean };
   interaction: InteractionView;
 }
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
@@ -208,6 +214,13 @@ function createRepeatFilter(): (event: GatewayDispatchPayload, shard: number) =>
   };
 }
 
+/** How an address names an emoji. A symbol typed without the mark that makes it emoji is unknown to Discord. */
+function reactionPath(emoji: string): string {
+  const own = /^<a?:([^:]*):(\d+)>$/.exec(emoji);
+  if (own) return encodeURIComponent(`${own[1]}:${own[2]}`);
+  return encodeURIComponent(/^\p{RGI_Emoji}$/v.test(emoji) ? emoji : `${emoji}\uFE0F`);
+}
+
 const nothing = (result: Result<unknown, DiscordError>): Result<void, DiscordError> => (result.ok ? ok(undefined) : result);
 
 export function createDiscord({ token, api, log, limits }: { token: string; api?: string; log: Log; limits?: Partial<Limits> }): DiscordClient {
@@ -223,7 +236,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   const sessions = new Map<number, SessionInfo | null>();
   let stopping = false;
   const gateway = new WebSocketManager({
-    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers | GatewayIntentBits.GuildMessages, rest,
+    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers | GatewayIntentBits.GuildMessages | GatewayIntentBits.GuildMessageReactions, rest,
     // The library waits a moment before it replaces a dropped connection, and `destroy` does nothing during that wait.
     // It asks for the session right before connecting, so not answering is what keeps a stopped bot from connecting again.
     retrieveSessionInfo: (shard) => (stopping ? new Promise<never>(() => {}) : (sessions.get(shard) ?? null)),
@@ -231,7 +244,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   });
   const picture = new Picture();
   const firstTime = createRepeatFilter();
-  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messageDeleted: [], interaction: [] };
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messageDeleted: [], reactionChanged: [], interaction: [] };
   /** Who joined and has not yet agreed to the rules, as "server user". */
   const screening = new Set<string>();
   let self = '';
@@ -334,6 +347,14 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     } else if ((event.t === GatewayDispatchEvents.MessageDelete || event.t === GatewayDispatchEvents.MessageDeleteBulk) && event.d.guild_id !== undefined) {
       const ids = 'ids' in event.d ? event.d.ids : [event.d.id];
       emit('messageDeleted', { guildId: event.d.guild_id as GuildId, channelId: event.d.channel_id as ChannelId, messageIds: ids as MessageId[] });
+    } else if ((event.t === GatewayDispatchEvents.MessageReactionAdd || event.t === GatewayDispatchEvents.MessageReactionRemove) && event.d.guild_id !== undefined) {
+      const added = event.t === GatewayDispatchEvents.MessageReactionAdd;
+      if (event.d.user_id === self || ('member' in event.d && event.d.member?.user?.bot === true)) return;
+      const { id, name, animated } = event.d.emoji;
+      // A server's own emoji that was deleted comes without its name.
+      const emoji = id === null ? name : `<${animated ? 'a' : ''}:${name ?? '_'}:${id}>`;
+      if (emoji === null) return;
+      emit('reactionChanged', { guildId: event.d.guild_id as GuildId, channelId: event.d.channel_id as ChannelId, messageId: event.d.message_id as MessageId, userId: event.d.user_id as UserId, emoji, added });
     } else if (event.t === GatewayDispatchEvents.InteractionCreate) {
       const view = interaction(event.d);
       if (view) emit('interaction', view);
@@ -368,6 +389,13 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       },
       async setSlowMode(c, seconds, reason) {
         return nothing(await ask('patch', Routes.channel(c), { body: { rate_limit_per_user: seconds }, reason }));
+      },
+      async react(c, id, emoji) {
+        return nothing(await ask('put', Routes.channelMessageOwnReaction(c, id, reactionPath(emoji)), { repeatable: true }));
+      },
+      async removeReaction(c, id, emoji, user) {
+        const route = user === self || user === (applicationId as string) ? Routes.channelMessageOwnReaction(c, id, reactionPath(emoji)) : Routes.channelMessageUserReaction(c, id, reactionPath(emoji), user);
+        return nothing(await ask('delete', route));
       },
       async addRole(user, role, reason) {
         return nothing(await ask('put', Routes.guildMemberRole(guild, user, role), { reason }));

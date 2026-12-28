@@ -150,6 +150,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   }
 
   registerCommands({ discord, access, clearing, schedules, moderation, roles, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  discord.on('reactionChanged', (e) => roles.onReaction(e));
   discord.on('messageDeleted', async ({ guildId, channelId, messageIds }) => roles.onMessagesDeleted(guildId, channelId, messageIds));
   discord.on('memberJoined', ({ guildId, member }) => roles.onMemberJoined(guildId, member));
   discord.on('memberLeft', (left) => roles.onMemberLeft(left));

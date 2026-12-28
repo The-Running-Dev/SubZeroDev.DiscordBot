@@ -5,7 +5,7 @@ import type { GuildView } from '../discord/index.ts';
 import type { RolesError, SelfRoleInput, SelfRoles } from '../roles/index.ts';
 import { only } from './schedules.ts';
 
-export type SelfRoleDoor = Pick<SelfRoles, 'createSelfRole' | 'updateSelfRole' | 'removeSelfRole' | 'listSelfRoles'>;
+export type SelfRoleDoor = Pick<SelfRoles, 'createSelfRole' | 'updateSelfRole' | 'removeSelfRole' | 'listSelfRoles' | 'repostSelfRole'>;
 
 /** What the routes need from the server they are part of. */
 export interface SelfRoleRoutesNeed<Call extends { request: IncomingMessage; url: URL }> {
@@ -32,7 +32,7 @@ const fields: Record<string, string> = { channelId: 'The channel', text: 'The te
 function why(error: AccessError | RolesError): string {
   switch (error.code) {
     case 'actorMissing': return `You need ${error.capability === 'grantRoles' ? 'Manage Roles' : 'Manage Server'} to do this.`;
-    case 'botMissing': return 'I need Manage Roles to give roles.';
+    case 'botMissing': return error.capability === 'react' ? 'I need View Channel, Read Message History and Add Reactions in that channel.' : 'I need Manage Roles to give roles.';
     case 'actorOutranked': return 'A chosen role ranks equal to or above your highest role.';
     case 'botOutranked': return 'A chosen role ranks equal to or above mine. Move my role higher first.';
     case 'roleNotGrantable': return 'A chosen role is gone or is managed by an integration.';
@@ -43,7 +43,7 @@ function why(error: AccessError | RolesError): string {
     case 'featureOff': return 'Self roles are turned off in this server.';
     case 'invalid': return `${fields[error.field] ?? error.field} ${error.problem}.`;
     case 'tooMany': return `This server already has ${error.limit} such messages. Remove one first.`;
-    case 'cannotPost': return error.cause.code === 'forbidden' ? 'I may not post in that channel. I need View Channel and Send Messages there.'
+    case 'cannotPost': return error.cause.code === 'forbidden' ? 'I may not post in that channel. I need View Channel, Send Messages and, for reactions, Add Reactions there.'
       : error.cause.code === 'rejected' ? `Discord refused the message with code ${error.cause.discordCode}.`
       : error.cause.code === 'notFound' ? 'That channel is gone.' : 'Discord is not answering. Try again shortly.';
     case 'cannotGrant': return 'A role could not be given.';
@@ -73,10 +73,13 @@ export function createSelfRoleRoutes<Call extends { request: IncomingMessage; ur
   return async function route(call: Call, server: string, path: string): Promise<boolean> {
     const method = call.request.method;
     const read = method === 'GET' || method === 'HEAD';
-    const [, id] = /^(?:\/([0-9a-z]+))?$/.exec(path) ?? [undefined, path];
+    const [, id, repost] = /^(?:\/([0-9a-z]+)(\/repost)?)?$/.exec(path) ?? [undefined, path];
     const one = id as EntityId;
 
-    if (path === '' && read) {
+    if (repost !== undefined) {
+      if (method !== 'POST') return false;
+      await inServer(call, server, async (actor) => reply(call, await roles.repostSelfRole(actor, one)));
+    } else if (path === '' && read) {
       await inServer(call, server, async (actor) => reply(call, await roles.listSelfRoles(actor)));
     } else if ((path === '' && method === 'POST') || (id !== undefined && method === 'PUT')) {
       const input = only(await body(call), ...inputKeys) as SelfRoleInput | null;

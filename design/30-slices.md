@@ -321,7 +321,7 @@ Acceptance:
 Out of scope: emoji reactions
 
 ## S21 — Pick your own roles with emoji reactions
-Status: todo
+Status: done
 Delivers: The same messages can use emoji reactions, and a message that was deleted can be posted again.
 Touches: discord, roles, web, app
 Depends on: S20

@@ -412,6 +412,21 @@ Context: A message with buttons that the bot knows nothing about would do nothin
 Chosen: Save first, then post, and remove the record if posting fails.
 Rejected: **Posting first** — a restart in between leaves dead buttons in the channel.
 
+### 2026-12-28 — The invite link asks for Add Reactions
+Context: The bot puts the first reaction on a reaction role message, and the link did not ask for that permission.
+Chosen: Add it. A server invited earlier grants it by hand, and is told so when it tries to post such a message.
+Rejected: **Leaving the link as it was** — reaction roles would not work from a fresh invite.
+
+### 2026-12-28 — A reaction role message lists its choices in its text
+Context: A reaction carries no label, so members would not know which emoji gives which role.
+Chosen: One "emoji label" line per choice below the admin's text, within Discord's 2000 characters.
+Rejected: **Only the admin's text** — the labels would be asked for and never shown.
+
+### 2026-12-28 — A reaction role message is kept only with all its reactions
+Context: Adding a reaction can fail after the message is posted.
+Chosen: Delete the message and keep nothing. A reaction made while the bot is still adding its own, or while it is off, changes no role.
+Rejected: **Keeping a partly offered message** — members could pick some roles only, with nothing saying why.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

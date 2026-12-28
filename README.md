@@ -77,6 +77,8 @@ and written to the log. The dashboard offers the same four. `/feature` turns mod
 A bot that was invited before these commands existed needs Timeout Members and Kick Members added to its role, or a new invite
 from the dashboard.
 
+A bot invited before members could pick roles with reactions needs Add Reactions added to its role.
+
 ## The dashboard
 
 At the web address, people sign in with Discord and see the servers that they and the bot are both in, with the channels they

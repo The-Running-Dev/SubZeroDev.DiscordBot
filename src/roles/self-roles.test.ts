@@ -372,3 +372,156 @@ test('S20.4 the dashboard keeps a channel it cannot list while the message is ch
   assert.match(section.text, /A channel you cannot see/);
   assert.equal(section.named('selfRoleChannel').value, room.id);
 });
+
+const addReactions = 1n << 6n;
+const manageMessages = 1n << 13n;
+
+/** `running`, with what reactions need: adding its own, and taking other people's off. */
+async function reacting(t: TestContext) {
+  const bot = await running(t);
+  const { discord, held } = bot;
+  discord.rolePermissions.set(botRole, manageRoles | addReactions | manageMessages);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(botRole, 'Bot', 10) });
+  const options = [offer(red, 'Red', '🔴'), offer(blue, 'Blue', '<:blue:900000000000000001>')];
+  const posted = (changes: Record<string, unknown> = {}) => bot.made({ style: 'reactions', options, ...changes });
+  const react = (view: View, emoji: string, on = true, user = discord.member) => discord.react(user, view.messageId as Snowflake, emoji, on);
+  const holds = (...roles: Snowflake[]) => until(`the member to have ${roles.join()}`, () => held().join() === roles.join());
+  const own = (view: View) => discord.reactionsOn(view.messageId as Snowflake).map(([emoji]) => emoji);
+  const blueEmoji = '<:blue:900000000000000001>';
+  return { ...bot, options, posted, react, holds, own, blueEmoji };
+}
+
+test('S21.1 adding the reaction gives the role and removing it takes the role away', async (t) => {
+  const { discord, posted, shown, react, holds, own, blueEmoji } = await reacting(t);
+  discord.memberRoles.set(discord.member, [high]);
+  const view = await posted();
+  assert.equal(shown(view.messageId)?.content, `Pick a colour\n\n🔴 Red\n${blueEmoji} Blue`);
+  assert.deepEqual(shown(view.messageId)?.components ?? [], []);
+  assert.deepEqual(own(view), ['🔴', 'blue:900000000000000001']);
+
+  react(view, '🔴');
+  await holds(red, high);
+  react(view, blueEmoji);
+  await holds(red, blue, high);
+  react(view, '🔴', false);
+  await holds(blue, high);
+});
+
+test('S21.1 with one pick only, a new reaction removes the earlier one and its role', async (t) => {
+  const { discord, posted, react, holds, blueEmoji } = await reacting(t);
+  const view = await posted({ onePick: true });
+  react(view, '🔴');
+  await holds(red);
+  react(view, blueEmoji);
+  await holds(blue);
+  await until('the earlier reaction to be gone', () => discord.reactionsOn(view.messageId as Snowflake)[0]?.[1].join() === discord.botId);
+  assert.deepEqual(discord.reactionsOn(view.messageId as Snowflake)[1]?.[1], [discord.botId, discord.member].sort());
+  // The removal the bot made is told back to it, and takes nothing more.
+  react(view, blueEmoji, false);
+  await holds();
+});
+
+test('S21.2 a reaction that is not an option changes no role, and a 21st option is refused', async (t) => {
+  const { discord, posted, create, list, react, holds } = await reacting(t);
+  const view = await posted({ options: [offer(red, 'Red', '🔴')] });
+  discord.memberRoles.set(discord.member, [high]);
+  react(view, '🔵');
+  react(view, '<:red:900000000000000002>');
+  // Looked at after the two above, one after the other.
+  react(view, '🔴');
+  await holds(red, high);
+  assert.equal(discord.requests.filter((one) => one.path.includes(`/members/${discord.member}/roles/`)).length, 1);
+
+  const many = Array.from({ length: 21 }, (_, i) => offer(`${830 + i}` as Snowflake, `Role ${i}`, `<:e${i}:9000000000000001${String(i).padStart(2, '0')}>`));
+  const refused = await create({ style: 'reactions', options: many });
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.text, /at most 20/);
+  assert.equal((await list()).length, 1);
+});
+
+test('S21.2 each option needs an emoji of its own, and the whole message must fit', async (t) => {
+  const { create } = await reacting(t);
+  const refused = async (options: Option[], why: RegExp, text = 'Pick') => {
+    const answer = await create({ style: 'reactions', options, text });
+    assert.equal(answer.status, 400, answer.text);
+    assert.match(answer.text, why);
+  };
+  await refused([offer(red, 'Red')], /emoji/);
+  await refused([offer(red, 'Red', '❤'), offer(blue, 'Blue', '❤️')], /same emoji/);
+  await refused([offer(red, 'Red', '<:aa:900000000000000001>'), offer(blue, 'Blue', '<:bb:900000000000000001>')], /same emoji/);
+  const long = Array.from({ length: 5 }, (_, i) => offer(`${830 + i}` as Snowflake, 'r'.repeat(80), `<:abcdefghijklmnopqrstuvwxyz012345:90000000000000000${i}>`));
+  await refused(long, /together/, 't'.repeat(1500));
+});
+
+test('a message that cannot be given its reactions is not left half made', async (t) => {
+  const { discord, create, list, options } = await reacting(t);
+  discord.rolePermissions.set(botRole, manageRoles);
+  const before = discord.messages.length;
+  const answer = await create({ style: 'reactions', options });
+  assert.equal(answer.status, 502, answer.text);
+  assert.match(answer.text, /Add Reactions/);
+  assert.equal(discord.messages.length, before);
+  assert.deepEqual(await list(), []);
+});
+
+test('changing the options changes the bot\'s own reactions', async (t) => {
+  const { posted, update, shown, own, options } = await reacting(t);
+  const view = await posted();
+  const changed = await update(view.id, { style: 'reactions', options: [options[0], offer(blue, 'Blue', '🔵')] });
+  assert.equal(changed.status, 200, changed.text);
+  assert.equal(shown(view.messageId)?.content, 'Pick a colour\n\n🔴 Red\n🔵 Blue');
+  assert.deepEqual(own(view), ['🔴', '🔵']);
+});
+
+test('S21.3 a message deleted by hand is shown as missing, and posting again restores it', async (t) => {
+  const { discord, person, posted, list, shown, react, holds, own } = await reacting(t);
+  const view = await posted();
+  const again = () => person.open(`/api/servers/${discord.guildId}/self-roles/${view.id}/repost`, { method: 'POST', headers: { origin: 'http://localhost:8080' } });
+  // One that is there is left alone.
+  assert.equal((await (await again()).json()).messageId, view.messageId);
+
+  discord.messages.splice(discord.messages.findIndex((one) => one.id === view.messageId), 1);
+  discord.dispatch('MESSAGE_DELETE', { id: view.messageId, channel_id: discord.channelId, guild_id: discord.guildId });
+  await until('the message to be missing', async () => (await list())[0]?.missing);
+  const answer = await again();
+  assert.equal(answer.status, 200, answer.text);
+  const back: View = await answer.json();
+  assert.notEqual(back.messageId, view.messageId);
+  assert.deepEqual([back.missing, back.text, back.style, back.options], [false, view.text, view.style, view.options]);
+  assert.equal(shown(back.messageId)?.content.startsWith('Pick a colour'), true);
+  assert.deepEqual(own(back), ['🔴', 'blue:900000000000000001']);
+  react(back, '🔴');
+  await holds(red);
+});
+
+test('S21.3 a clear leaves it missing too, and the page offers to post it again', async (t) => {
+  const { discord, person, posted, list, clear } = await reacting(t);
+  const view = await posted();
+  await clear();
+  discord.dispatch('MESSAGE_DELETE_BULK', { ids: [view.messageId], channel_id: discord.channelId, guild_id: discord.guildId });
+  await until('the mark', async () => (await list())[0]?.missing);
+  const page = await openPage(t, person, '#/servers/100');
+  const section = page.one((one) => one.attributes.get('id') === 'selfRoles');
+  await section.button('Post again').click();
+  assert.match(section.text, /Posted again\./);
+  assert.doesNotMatch(section.text, /the message is gone/);
+  assert.equal(discord.messages.length, 1);
+});
+
+test('S21.4 recreating its channel marks it missing and moves it, and posting again puts it there', async (t) => {
+  const bot = await recreating(t);
+  const { discord, person, room, replace, list, made } = bot;
+  discord.rolePermissions.set(botRole, manageRoles | addReactions);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(botRole, 'Bot', 10) });
+  const view = await made({ channelId: room.id, style: 'reactions', options: [offer(red, 'Red', '🔴')] });
+  const next = await replace();
+  await until('the move', async () => (await list())[0]?.channelId === next);
+  assert.equal((await list())[0]?.missing, true);
+  const answer = await person.open(`/api/servers/${discord.guildId}/self-roles/${view.id}/repost`, { method: 'POST', headers: { origin: 'http://localhost:8080' } });
+  assert.equal(answer.status, 200, answer.text);
+  const back: View = await answer.json();
+  assert.deepEqual([back.channelId, back.missing], [next, false]);
+  const there = discord.others.find((one) => one.id === next)!.messages.find((one) => one.id === back.messageId)!;
+  assert.equal(there.content, 'Pick a colour\n\n🔴 Red');
+  assert.deepEqual([...there.reactions!.keys()], ['🔴']);
+});

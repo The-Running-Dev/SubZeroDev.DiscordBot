@@ -1,10 +1,11 @@
+import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { type Millis, type Snowflake, snowflakeAt } from '../core/index.ts';
 
 const day = 24 * 3_600_000;
-const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n, kick: 1n << 1n, ban: 1n << 2n, moderate: 1n << 40n };
+const bits = { channels: 1n << 4n, view: 1n << 10n, manage: 1n << 13n, history: 1n << 16n, connect: 1n << 20n, threads: 1n << 34n, kick: 1n << 1n, ban: 1n << 2n, moderate: 1n << 40n, react: 1n << 6n };
 const systemTypes = new Set([1, 2, 3, 4, 5, 21]);
 
 export interface SignedIn { userId: Snowflake; guildIds: Snowflake[] }
@@ -15,7 +16,9 @@ interface Answer { status: number; body?: unknown; headers?: Record<string, stri
 interface Event { op: 0; s: number; t: string; d: unknown }
 interface Reply { text: string; file: { name: string; text: string } | null; buttons: { id: string; label: string }[]; private: boolean }
 interface FakeAuthor { id: Snowflake; bot?: true; webhook?: true }
-interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor; components?: FakeRow[] }
+interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor; components?: FakeRow[];
+  /** Who reacted with what, by the name an address gives the emoji: one character, or `name:id`. */
+  reactions?: Map<string, Set<Snowflake>> }
 /** A row of buttons, or the one list it can hold instead, as the bot sent it. */
 export interface FakeRow { components: { type: number; custom_id: string; label?: string; emoji?: { name: string; id?: string }; max_values?: number; options?: { value: string; label: string; emoji?: { name: string; id?: string } }[] }[] }
 interface FakeOverwrite { id: Snowflake; type: 0 | 1; allow: string; deny: string }
@@ -341,6 +344,41 @@ export class FakeDiscord {
     return this.#interact(user, { type: 3, data: { custom_id: id, component_type: values ? 3 : 2, ...(values ? { values } : {}) }, message: { id: message } });
   }
 
+  /** A member puts a reaction on a message, or takes it off. `emoji` is one character, or `<:name:id>`. */
+  react(user: Snowflake, message: Snowflake, emoji: string, on = true): void {
+    const own = /^<a?:(\w+):(\d+)>$/.exec(emoji);
+    this.#reaction(user, this.#at(message), own ? `${own[1]}:${own[2]}` : emoji, on);
+  }
+
+  /** The emoji on a message, each with who reacted. */
+  reactionsOn(message: Snowflake): [string, Snowflake[]][] {
+    return [...this.#at(message).reactions ?? []].map(([emoji, users]) => [emoji, [...users].sort()]);
+  }
+
+  #at(message: Snowflake): FakeMessage {
+    const found = [this, this.office, ...this.others, ...this.threads].flatMap((place) => place.messages).find((one) => one.id === message);
+    assert(found, `there is no message ${message}`);
+    return found;
+  }
+
+  #reaction(user: Snowflake, message: FakeMessage, emoji: string, on: boolean): void {
+    message.reactions ??= new Map();
+    const users = message.reactions.get(emoji) ?? new Set();
+    // What changes nothing is told to nobody.
+    if (users.has(user) === on) return;
+    if (on) users.add(user);
+    else users.delete(user);
+    if (users.size > 0) message.reactions.set(emoji, users);
+    else message.reactions.delete(emoji);
+    const own = /^(\w+):(\d+)$/.exec(emoji);
+    const place = [this.office, ...this.others].find((one) => one.messages.includes(message));
+    this.dispatch(on ? 'MESSAGE_REACTION_ADD' : 'MESSAGE_REACTION_REMOVE', {
+      user_id: user, message_id: message.id, channel_id: place ? place.id : this.channelId, guild_id: place && 'guildId' in place ? place.guildId : this.guildId,
+      emoji: own ? { id: own[2], name: own[1] } : { id: null, name: emoji },
+      ...(on ? { member: { user: { id: user, bot: user === this.botId }, roles: this.memberRoles.get(user) ?? [] } } : {}),
+    });
+  }
+
   deletes(): Seen[] {
     return this.requests.filter((r) => r.method === 'DELETE' || r.path.endsWith('/bulk-delete'));
   }
@@ -531,6 +569,15 @@ export class FakeDiscord {
       const before = BigInt(url.searchParams.get('before') ?? 2n ** 64n);
       const page = place.messages.filter((m) => BigInt(m.id) < before).slice(-Number(url.searchParams.get('limit') ?? 50));
       return { status: 200, body: page.reverse().map(shown) };
+    }
+    if (kind === 'channels' && what === 'messages' && parts[4] === 'reactions') {
+      const found = place.messages.find((m) => m.id === last);
+      if (!found) return this.#refuse(404, 10008);
+      const user = parts[6] === '@me' ? this.botId : parts[6] as Snowflake;
+      if (method === 'PUT' && !this.#botMay(bits.react)) return this.#refuse(403, 50013);
+      if (user !== this.botId && !this.#botMay(bits.manage)) return this.#refuse(403, 50013);
+      this.#reaction(user, found, decodeURIComponent(parts[5] as string), method === 'PUT');
+      return { status: 204 };
     }
     if (kind === 'channels' && method === 'DELETE') {
       const found = place.messages.find((m) => m.id === last);
