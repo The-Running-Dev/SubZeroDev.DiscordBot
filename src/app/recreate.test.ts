@@ -187,6 +187,21 @@ test('S8.3: nothing is deleted while Discord does not say whether the new channe
   assert.equal(failures, 8);
 });
 
+test('S8.3: the new channel is looked at after the old one, so deleting it while the old one is asked about again keeps the old one', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let failed = false;
+  discord.intercept = (r) => {
+    const [made] = temporary(discord);
+    if (failed || !made || r.method !== 'GET' || r.path !== `/channels/${old.id}`) return null;
+    failed = true;
+    // After anything asked at the same moment has been answered, and before the repeat.
+    setTimeout(() => discord.removeChannel(made), 100);
+    return refused(503, 0);
+  };
+  assert.match(await end(await go()), /The new channel was deleted before it could take the place/);
+  assert.deepEqual([failed, discord.requests.some(isDeleteOf(old.id)), named(discord, 'plans'), old.messages.length], [true, false, [old], 5]);
+});
+
 test('S8.3: a cancel while the two channels are looked at a last time is not too late', async (t) => {
   const { discord, old, go, ask } = await recreating(t);
   let looked = false;

@@ -109,8 +109,10 @@ export function createRecreating({ log, pace, channelReplaced }: ClearingParts, 
       const problem = await problemBefore({ ...work, halt }, begun ? null : late);
       if (problem) return problem;
       // Asked last and only once, because the check above can wait for long, and either channel can change meanwhile.
-      const [spare, old] = await Promise.all([target.replacementId, target.channelId].map((id) => requests.snapshotChannel(id)));
-      if (!spare || !old) throw new Error('both channels are looked at');
+      // The old one first and the new one last: a read can be repeated, and nothing may wait between the answer about
+      // the new one and the deletion.
+      const old = await requests.snapshotChannel(target.channelId);
+      const spare = await requests.snapshotChannel(target.replacementId);
       if (!spare.ok && isGone(spare.error)) return failed({ code: 'replacementGone' });
       if (!old.ok && isGone(old.error)) return 'deleted';
       if (until.aborted) continue;
