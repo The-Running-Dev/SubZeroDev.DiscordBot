@@ -103,6 +103,24 @@ test('S25.4 an automatic, self-chosen or reward role that has moved above the bo
   const above = (feature: string, role: Snowflake) => gap(feature, 'grantRoles', [], [], { roleIds: [role] });
   assert.deepEqual(await report(), [above('autoRoles', high), above('selfRoles', gift), above('levels', prize)]);
   assert.match(await page(), /Automatic roles, giving roles: High ranks equal to or above my highest role\./);
+
+  // Without Manage Roles as well, both are said at once.
+  discord.rolePermissions.set(discord.moderatorRole, everything & ~bit(28));
+  place(discord.moderatorRole, 'Moderator', 10);
+  assert.deepEqual((await report()).filter((one: { feature: string }) => one.feature === 'autoRoles'), [gap('autoRoles', 'grantRoles', ['manageRoles']), above('autoRoles', high)]);
+});
+
+test('a self-role channel where the bot cannot attach files is not listed', async (t) => {
+  const { discord, person, at, headers, report, set, shut } = await setUp(t);
+  discord.extraRoles.push({ id: gift, name: 'Gift', position: 1, managed: false });
+  discord.dispatch('GUILD_ROLE_CREATE', { guild_id: discord.guildId, role: discord.role(gift, 'Gift', 1) });
+  const room = shut('roles', bit(15));
+  await set('selfRoles', true);
+  const made = await person.open(`${at}/self-roles`, {
+    method: 'POST', headers, body: { channelId: room.id, text: 'Pick', style: 'buttons', onePick: false, options: [{ roleId: gift, label: 'Gift', emoji: null }] },
+  });
+  assert.equal(made.status, 201, made.text);
+  assert.deepEqual(await report(), []);
 });
 
 test('S25.5 a feature that is off is not listed', async (t) => {

@@ -124,6 +124,9 @@ export function cannotGive(error: AccessError | DiscordError): string {
   return error.code === 'notFound' ? 'The member or the role is gone' : 'Discord did not take it';
 }
 
+/** A role the bot could not give for its rank, whatever permissions it has. One that is gone or managed is another matter. */
+export const outranksBot = (guild: GuildView, role: RoleId): boolean => !ungivable(guild, role) && guild.roles.get(role)!.position >= rankOf(guild, guild.self);
+
 const cannotCheck = (error?: DiscordError) => fail({ module: 'access', code: 'cannotCheck', ...(error?.code === 'refusalsPaused' ? { until: error.until } : {}) } as const);
 
 /** The position of the highest role the member has. */

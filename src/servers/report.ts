@@ -1,4 +1,4 @@
-import type { Access, AccessError, Capability, DiscordPermission } from '../access/index.ts';
+import { type Access, type AccessError, type Capability, type DiscordPermission, outranksBot } from '../access/index.ts';
 import { type Actor, type ChannelId, fail, ok, type Result, type RoleId } from '../core/index.ts';
 import type { ChannelView, DiscordClient, GuildView } from '../discord/index.ts';
 import type { Roles } from '../roles/index.ts';
@@ -18,7 +18,7 @@ export interface PermissionGap {
 }
 
 export interface ReportParts {
-  access: Pick<Access, 'check' | 'botLacks' | 'botCanGrant'>;
+  access: Pick<Access, 'check' | 'botLacks'>;
   discord: Pick<DiscordClient, 'guild'>;
   settings: Pick<Settings, 'read'>;
   roles: Pick<Roles, 'listSelfRoles'>;
@@ -90,10 +90,8 @@ export function createPermissionReport({ access, discord, settings, roles }: Rep
     function giving(feature: Feature, roleIds: RoleId[]): void {
       if (roleIds.length === 0) return;
       inServer(feature, 'grantRoles');
-      const above = [...new Set(roleIds)].filter((role) => {
-        const can = access.botCanGrant(guild.id, role);
-        return !can.ok && can.error.code === 'botOutranked';
-      });
+      // Asked of the ranks alone: whether the bot holds Manage Roles is said by the line above.
+      const above = [...new Set(roleIds)].filter((role) => outranksBot(guild, role));
       if (above.length > 0) gap(feature, 'grantRoles', [], [], above);
     }
 
@@ -122,7 +120,8 @@ export function createPermissionReport({ access, discord, settings, roles }: Rep
 
     if (read('selfRoles').enabled) {
       const reactions = selfRoles.filter((one) => one.style === 'reactions');
-      inChannels('selfRoles', 'post', selfRoles.map((one) => one.channelId));
+      // A self-role message never carries a file.
+      inChannels('selfRoles', 'post', selfRoles.map((one) => one.channelId), false, ['viewChannel', 'sendMessages', 'connect']);
       inChannels('selfRoles', 'react', reactions.map((one) => one.channelId));
       // To allow one pick, the bot takes the other reaction away.
       inChannels('selfRoles', 'clearInPlace', reactions.filter((one) => one.onePick).map((one) => one.channelId), false, ['manageMessages']);
