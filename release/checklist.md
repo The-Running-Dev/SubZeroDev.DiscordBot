@@ -4,6 +4,8 @@ One or more steps for every line of the definition of done in [the brief](../des
 public bot. Write `pass` or `fail` in the last column, with the date. A release is refused until every step before
 publishing says `pass`. Write no server, channel or member names or IDs here: this file is public.
 
+`release/run-checklist.ps1` prepares most steps, watches Discord and writes their results: `Get-Help ./release/run-checklist.ps1 -Full`.
+
 ## Before publishing
 
 Build the release image and run it on a server kept only for testing, with a second account as an ordinary member.

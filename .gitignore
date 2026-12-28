@@ -11,3 +11,6 @@ coverage/
 *.sqlite-*
 *.sqlite.part
 bot.lock
+
+# What release/run-checklist.ps1 keeps between runs: IDs, logs and a database copy.
+/release/.run/
