@@ -160,9 +160,9 @@ function levelsForm(id, saved, channels, note) {
   const { xpPerMessage, cooldownSeconds, excludedChannelIds } = saved.config;
   const rate = element('input', [], { type: 'number', name: 'xpPerMessage', min: '0', max: '1000', step: '1', value: `${xpPerMessage}`, required: '' });
   const wait = element('input', [], { type: 'number', name: 'cooldownSeconds', min: '0', max: '3600', step: '1', value: `${cooldownSeconds}`, required: '' });
-  const takesMessages = channels.filter((one) => one.kind === 'text' || one.kind === 'announcement' || one.kind === 'voice' || one.kind === 'forum');
+  const holding = channels.filter((one) => one.holdsMessages);
   // An excluded channel that is gone, or that this person cannot see, is still listed, so that it can be taken off.
-  const listed = [...takesMessages, ...excludedChannelIds.filter((one) => !takesMessages.some((channel) => channel.id === one)).map((one) => ({ id: one, kind: 'text', name: 'A channel you cannot see' }))];
+  const listed = [...holding, ...excludedChannelIds.filter((one) => !holding.some((channel) => channel.id === one)).map((one) => ({ id: one, kind: 'text', name: 'A channel you cannot see' }))];
   const boxes = listed.map((channel) => {
     const box = element('input', [], { type: 'checkbox', name: 'excludedChannel', value: channel.id });
     box.checked = excludedChannelIds.includes(channel.id);

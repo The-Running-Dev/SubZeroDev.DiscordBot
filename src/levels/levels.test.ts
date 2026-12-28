@@ -149,11 +149,16 @@ test('S22.4 /rank and /leaderboard are seen by everyone and list what the dashbo
 });
 
 test('S22.5 nothing is earned in an excluded channel or its threads, and new rates apply to the next message', async (t) => {
-  const { discord, change, counted, stop, start, signInAgain } = await running(t);
+  const { discord, change, counted, stop, start, signInAgain, person } = await running(t);
   const quiet = discord.addChannel('quiet');
   const thread = discord.thread({ parentId: quiet.id });
   const open = discord.thread({});
-  await change({ excludedChannelIds: [quiet.id], cooldownSeconds: 0 });
+  const stage = discord.addChannel('talk', { type: 13 });
+  const media = discord.addChannel('pictures', { type: 16 });
+  await change({ excludedChannelIds: [quiet.id, stage.id, media.id], cooldownSeconds: 0 });
+  const page = await openPage(t, person, `#/servers/${discord.guildId}`);
+  await until('the dashboard to offer every channel that holds messages', () => page.text.includes('talk') && page.text.includes('pictures'));
+  discord.say(ann, { channelId: stage.id });
   discord.say(ann, { channelId: quiet.id });
   discord.say(ann, { channelId: thread.id });
   discord.say(bea, { channelId: open.id });
@@ -190,4 +195,29 @@ test('S22.6 XP outlasts a restart; with levels off, as they are at first, nothin
   assert.match((await said(bea, 'rank')).text, /Levels are turned off/);
   await change({}, true);
   assert.deepEqual(await counted(), { [bea]: 20 });
+});
+
+test('S22.5 an excluded channel that a clear replaces stays excluded, and reward roles cannot be set yet', async (t) => {
+  const { discord, ask, change, counted, person } = await running(t);
+  const channels = 1n << 4n;
+  discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | channels);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  const old = discord.addChannel('plans');
+  await change({ excludedChannelIds: [old.id] });
+  const { token, confirm } = await ask(discord.moderator, 'clear', { method: 'recreate', channel: old.id });
+  discord.press(discord.moderator, confirm, token);
+  const made = () => discord.others.find((one) => one.name === 'plans' && one.id !== old.id);
+  await until('the channel to be replaced', () => !discord.others.some((one) => one.id === old.id) && made() !== undefined);
+  const at = `/api/servers/${discord.guildId}`;
+  const levels = async () => ((await person.open(`${at}/settings`)).json() as { levels: { config: { excludedChannelIds: string[] }; revision: number } }).levels;
+  await until('the new channel to be excluded', async () => (await levels()).config.excludedChannelIds[0] === made()?.id);
+  discord.say(ann, { channelId: made()?.id });
+  assert.deepEqual(await counted(), {});
+  const saved = await levels();
+  const refused = await person.open(`${at}/settings/levels`, {
+    method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' },
+    body: { enabled: true, config: { ...saved.config, rewards: [{ level: 1, roleId: discord.moderatorRole }] }, revision: saved.revision },
+  });
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.text, /rewards cannot be set yet/);
 });

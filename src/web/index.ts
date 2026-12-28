@@ -255,7 +255,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
       id: guildId,
       name: guild.name,
       // A channel can be seen inside a category that cannot; not even that category's ID is told then.
-      channels: shown.map(({ id, name, kind, parentId }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null })),
+      channels: shown.map(({ id, name, kind, parentId, slowModeSeconds }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null, holdsMessages: kind === 'announcement' || slowModeSeconds !== null })),
       roles: [...guild.roles.values()].filter((role) => role.id !== (guildId as string)).sort((a, b) => b.position - a.position).map(({ id, name, managed }) => ({ id, name, managed })),
       may: capabilities.filter((_, at) => may[at]?.ok),
     });

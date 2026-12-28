@@ -261,7 +261,8 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
             const before = current.config as FeatureConfig['levels'];
             // Rewards are given out from a later version on, which also judges who may set them.
             if (!isDeepStrictEqual(rewards, before.rewards)) return wrong('rewards', 'cannot be set yet');
-            const holds = (channel: ChannelId) => takesMessages(guild, channel) || discord.guild(guild)?.channels.get(channel)?.kind === 'forum';
+            // Forum, stage and media channels hold messages too, though nothing of the bot's is sent to them; all have a slow mode.
+            const holds = (channel: ChannelId) => takesMessages(guild, channel) || (discord.guild(guild)?.channels.get(channel)?.slowModeSeconds ?? null) !== null;
             if (excludedChannelIds.some((channel) => !before.excludedChannelIds.includes(channel) && !holds(channel))) {
               return wrong('excludedChannelIds', 'are not all channels of this server that hold messages');
             }
