@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fail, type GuildId, type Millis, ok, type Result } from '../core/index.ts';
 import { type ClearQueries, clearQueries } from './clears.ts';
 import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
+import { type LevelQueries, levelQueries } from './levels.ts';
 import { type LogQueries, logQueries } from './log.ts';
 import { type ModerationQueries, moderationQueries } from './moderation.ts';
 import { type ScheduleQueries, scheduleQueries } from './schedules.ts';
@@ -14,6 +15,7 @@ import { type SettingQueries, settingQueries } from './settings.ts';
 export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot, TargetRow, TargetState } from './clears.ts';
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
+export type { XpRow } from './levels.ts';
 export type { LogRow } from './log.ts';
 export type { ActionKind, ActionRow, ActionState, PendingUnban, StoredAction } from './moderation.ts';
 export type { ScheduleRow, StoredRepeat } from './schedules.ts';
@@ -45,6 +47,7 @@ export interface Tx {
   schedules: ScheduleQueries;
   moderation: ModerationQueries;
   selfRoles: SelfRoleQueries;
+  levels: LevelQueries;
 }
 
 export interface Store {
@@ -137,6 +140,7 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
     schedules: scheduleQueries(database),
     moderation: moderationQueries(database),
     selfRoles: selfRoleQueries(database),
+    levels: levelQueries(database),
   };
   const transaction = <T>(work: () => T, begin = 'BEGIN IMMEDIATE'): T => {
     database.exec(begin);

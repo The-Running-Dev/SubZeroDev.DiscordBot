@@ -437,6 +437,21 @@ Context: Taking a member's earlier reaction off needs it, and each refusal count
 Chosen: Refuse to post or save such a message without it, and do not ask Discord when it has been taken away since. The role still changes.
 Rejected: **Trying each time** — one busy message could stop the bot for the whole server.
 
+### 2026-12-28 — Reward roles cannot be set until the slice that gives them
+Context: The levels settings hold the reward roles, and nothing gives them yet.
+Chosen: Refuse a save that changes them.
+Rejected: **Keeping what is sent** — an administrator would set rewards that never arrive, unchecked against what the bot may grant.
+
+### 2026-12-28 — The leaderboard on the dashboard names members by ID
+Context: The bot keeps no member names, and asking Discord for each row costs a request for every member listed.
+Chosen: Show the ID. `/leaderboard` mentions the member, which Discord shows as a name without notifying anyone.
+Rejected: **Asking for each name** — a page of 50 members would be 50 requests against the server's limit.
+
+### 2026-12-28 — Two messages of the same millisecond earn once
+Context: Discord may deliver a message again after a restart, and the bot keeps no list of messages it has counted.
+Chosen: Only a message later than the last one that earned earns, even with no wait between messages.
+Rejected: **Keeping the counted message IDs** — a row for every message, to tell apart two that a person cannot send.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

@@ -154,6 +154,51 @@ function autoRolesForm(id, saved, roles, note) {
   return made;
 }
 
+function levelsForm(id, saved, channels, note) {
+  const on = element('input', [], { type: 'checkbox' });
+  on.checked = saved.enabled;
+  const { xpPerMessage, cooldownSeconds, excludedChannelIds } = saved.config;
+  const rate = element('input', [], { type: 'number', name: 'xpPerMessage', min: '0', max: '1000', step: '1', value: `${xpPerMessage}`, required: '' });
+  const wait = element('input', [], { type: 'number', name: 'cooldownSeconds', min: '0', max: '3600', step: '1', value: `${cooldownSeconds}`, required: '' });
+  const holding = channels.filter((one) => one.holdsMessages);
+  // An excluded channel that is gone, or that this person cannot see, is still listed, so that it can be taken off.
+  const listed = [...holding, ...excludedChannelIds.filter((one) => !holding.some((channel) => channel.id === one)).map((one) => ({ id: one, kind: 'text', name: 'A channel you cannot see' }))];
+  const boxes = listed.map((channel) => {
+    const box = element('input', [], { type: 'checkbox', name: 'excludedChannel', value: channel.id });
+    box.checked = excludedChannelIds.includes(channel.id);
+    return box;
+  });
+  const made = form(id, 'levels', saved, [
+    element('p', labelled('Levels are on', on)),
+    element('p', labelled('XP for a message', rate)),
+    element('p', labelled('Seconds before a member earns again', wait)),
+    element('fieldset', [element('legend', 'Channels where nothing is earned, with their threads'), ...listed.map((channel, at) => element('p', element('label', [boxes[at], ` ${marks[channel.kind]} ${channel.name}`])))]),
+  ], () => ({
+    enabled: on.checked,
+    config: { ...saved.config, xpPerMessage: Number(rate.value), cooldownSeconds: Number(wait.value), excludedChannelIds: boxes.filter((box) => box.checked).map((box) => box.value) },
+  }),
+  (next, message) => made.replaceWith(levelsForm(id, next, channels, message)));
+  if (note !== undefined) made.append(element('p', note, { role: 'status' }));
+  return made;
+}
+
+/** The leaderboard names members by their ID, which is all the bot keeps of them. */
+function leaderList(id, { items, next }) {
+  const entry = (one) => element('li', `Member ${one.userId}: level ${one.level}, ${one.xp.toLocaleString('en-US')} XP`);
+  const list = element('ol', items.map(entry));
+  const more = element('button', 'Show more', { type: 'button' });
+  let after = next;
+  more.hidden = after === null;
+  more.addEventListener('click', async () => {
+    const { status, body } = await ask(`api/servers/${id}/leaderboard?after=${after}`);
+    if (status !== 200) return;
+    list.append(...body.items.map(entry));
+    after = body.next;
+    more.hidden = after === null;
+  });
+  return [element('h2', 'Leaderboard'), items.length === 0 ? element('p', 'Nobody has any XP yet.') : list, more];
+}
+
 const spans = [['60000', 'minutes'], ['3600000', 'hours'], ['86400000', 'days']];
 
 function moderationForm(id, saved, note) {
@@ -224,7 +269,7 @@ function logList(id, { items, next }, channels) {
   return [element('h2', 'Log'), items.length === 0 ? element('p', 'Nothing has been logged yet.') : list, older];
 }
 
-function server({ id, name, channels, roles, may }, settings, log, schedules, selfRoles) {
+function server({ id, name, channels, roles, may }, settings, log, schedules, selfRoles, leaders) {
   return [
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
@@ -232,11 +277,13 @@ function server({ id, name, channels, roles, may }, settings, log, schedules, se
     ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), switchForm(id, 'clearing', 'Clearing is on', settings.clearing), moderationForm(id, settings.moderation),
       greetingForm(id, 'welcome', 'Welcome', '{member} mentions the new member, {server} is the server and {count} its members.', settings.welcome, channels),
       greetingForm(id, 'goodbye', 'Goodbye', '{member} is their name, {server} is the server and {count} its members.', settings.goodbye, channels),
-      autoRolesForm(id, settings.autoRoles, roles), switchForm(id, 'selfRoles', 'Self roles are on', settings.selfRoles)]),
+      autoRolesForm(id, settings.autoRoles, roles), switchForm(id, 'selfRoles', 'Self roles are on', settings.selfRoles),
+      levelsForm(id, settings.levels, channels)]),
     ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
     ...moderationSection({ element, ask, grouped, labelled, marks }, id, channels, may),
     schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),
     selfRoles === null ? null : selfRoleSection({ element, ask, labelled, marks }, id, channels, roles, selfRoles),
+    ...(leaders === null ? [] : leaderList(id, leaders)),
     ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),
     element('ul', grouped(channels).map((channel) => element('li', `${marks[channel.kind]} ${channel.name}`))),
@@ -255,9 +302,9 @@ async function show() {
     else if (id === undefined) content = servers(body);
     else {
       // Each is shown only to who may have it; a refusal leaves that part out.
-      const [settings, log, schedules, selfRoles] = await Promise.all(['settings', 'log', 'schedules', 'self-roles'].map((part) => ask(`api/servers/${id}/${part}`)));
+      const [settings, log, schedules, selfRoles, leaders] = await Promise.all(['settings', 'log', 'schedules', 'self-roles', 'leaderboard'].map((part) => ask(`api/servers/${id}/${part}`)));
       const had = (answer) => (answer.status === 200 ? answer.body : null);
-      content = server(body, had(settings), had(log), had(schedules), had(selfRoles));
+      content = server(body, had(settings), had(log), had(schedules), had(selfRoles), had(leaders));
     }
   } catch {
     content = [element('p', 'The dashboard cannot be reached. Try again in a moment.')];

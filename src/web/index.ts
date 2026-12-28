@@ -5,6 +5,7 @@ import { type Actor, type GuildId, type Log, parseSnowflake } from '../core/inde
 import type { DiscordClient, GuildView } from '../discord/index.ts';
 import { type Identity, type Session, sessionLasts } from '../identity/index.ts';
 import type { Journal } from '../journal/index.ts';
+import type { Levels } from '../levels/index.ts';
 import { type ClearingDoor, createClearRoutes } from './clears.ts';
 import { createModerationRoutes, type ModeratingDoor } from './moderation.ts';
 import { createScheduleRoutes, type SchedulingDoor } from './schedules.ts';
@@ -21,6 +22,7 @@ export interface WebNeeds {
   schedules: SchedulingDoor;
   moderation: ModeratingDoor;
   roles: SelfRoleDoor;
+  levels: Pick<Levels, 'leaderboard'>;
   discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
   log: Log;
   publicUrl: string;
@@ -43,7 +45,7 @@ const file = (name: string): string => readFileSync(new URL(`static/${name}`, im
 const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Answers everything on the dashboard's port but the health address. */
-export function createWeb({ identity, access, settings, journal, clearing, schedules, moderation, roles, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
+export function createWeb({ identity, access, settings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version }: WebNeeds): RequestListener {
   const own = new URL(publicUrl);
   const base = `${own.pathname.replace(/\/$/, '')}/`;
   const secure = own.protocol === 'https:';
@@ -223,6 +225,14 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     json(call, 200, page.value);
   }
 
+  async function showLeaderboard(call: Call, actor: Actor): Promise<void> {
+    const page = await levels.leaderboard(actor, { after: call.url.searchParams.get('after') ?? undefined });
+    if (page.ok) return json(call, 200, page.value);
+    if (page.error.module !== 'levels') return refused(call, page.error);
+    if (page.error.code === 'featureOff') return refuse(call, 409, 'featureOff', 'Levels are turned off in this server.');
+    refuse(call, 400, 'invalid', 'That is not a part of the leaderboard.');
+  }
+
   const clears = createClearRoutes<Call>({ clearing, access, json, refuse, notFound, body, inServer });
   const scheduled = createScheduleRoutes<Call>({ schedules, access, json, refuse, notFound, body, inServer });
 
@@ -245,7 +255,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
       id: guildId,
       name: guild.name,
       // A channel can be seen inside a category that cannot; not even that category's ID is told then.
-      channels: shown.map(({ id, name, kind, parentId }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null })),
+      channels: shown.map(({ id, name, kind, parentId, slowModeSeconds }) => ({ id, name, kind, parentId: parentId !== null && shownIds.has(parentId) ? parentId : null, holdsMessages: kind === 'announcement' || slowModeSeconds !== null })),
       roles: [...guild.roles.values()].filter((role) => role.id !== (guildId as string)).sort((a, b) => b.position - a.position).map(({ id, name, managed }) => ({ id, name, managed })),
       may: capabilities.filter((_, at) => may[at]?.ok),
     });
@@ -283,7 +293,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     if (punishedIn !== undefined && method === 'POST') return moderated.punishment(call, punishedIn, punishment, decision as 'apply' | 'dismiss');
     const [, slowOf, slowChannel = ''] = /^\/api\/servers\/([^/]+)\/channels\/([^/]+)\/slow-mode$/.exec(path) ?? [];
     if (slowOf !== undefined && method === 'PUT') return moderated.slowMode(call, slowOf, slowChannel);
-    const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log)(?:\/([^/]+))?)?$/.exec(path) ?? [];
+    const [, server, section, part] = /^\/api\/servers\/([^/]+)(?:\/(settings|log|leaderboard)(?:\/([^/]+))?)?$/.exec(path) ?? [];
     if (method === 'PUT' && server !== undefined && section === 'settings') {
       const feature = features.find((one) => one === part);
       return feature === undefined ? notFound(call) : inServer(call, server, (actor) => saveSettings(call, actor, feature));
@@ -298,7 +308,8 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     if (path === '/api/me') return me(call);
     if (server !== undefined && part === undefined) {
       if (section === undefined) return inServer(call, server, (actor, guild) => showServer(call, actor, guild));
-      return inServer(call, server, (actor) => (section === 'settings' ? showSettings(call, actor) : showLog(call, actor)));
+      const shown = section === 'settings' ? showSettings : section === 'log' ? showLog : showLeaderboard;
+      return inServer(call, server, (actor) => shown(call, actor));
     }
     notFound(call);
   }

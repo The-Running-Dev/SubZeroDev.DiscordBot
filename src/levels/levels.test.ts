@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import { type TestContext, test } from 'node:test';
+import type { Snowflake } from '../core/index.ts';
+import { begin, until } from '../testing/bot.ts';
+import { browser } from '../testing/browser.ts';
+import { openPage } from '../testing/page.ts';
+import { levelForXp } from './index.ts';
+
+const owner = '700' as Snowflake;
+const [ann, bea, marker] = ['600', '10000', '999'] as Snowflake[] as [Snowflake, Snowflake, Snowflake];
+
+interface Row { userId: string; xp: number; level: number; rank: number; xpIntoLevel: number; xpForNextLevel: number }
+interface Page { items: Row[]; next: string | null }
+
+/** The bot with the server's owner signed in, and levels on unless a test says otherwise. */
+async function running(t: TestContext, { on = true } = {}) {
+  const bot = await begin(t);
+  const { discord } = bot;
+  for (const who of [owner, ann, bea]) discord.memberRoles.set(who, []);
+  const person = browser(bot);
+  await person.signIn(owner);
+  const at = `/api/servers/${discord.guildId}`;
+  const headers = { origin: 'http://localhost:8080', 'content-type': 'application/json' };
+  /** The leaderboard comes with a way in of its own, which signs in again after a restart. */
+  let reader = person;
+  const board = async (query = '') => reader.open(`${at}/leaderboard${query}`);
+  const leaders = async (): Promise<Row[]> => ((await board()).json() as Page).items;
+  const xp = async () => Object.fromEntries((await leaders()).map((one) => [one.userId, one.xp]));
+  const change = async (config: Record<string, unknown>, enabled = true) => {
+    const saved = ((await reader.open(`${at}/settings`)).json() as { levels: { config: object; revision: number } }).levels;
+    const answer = await reader.open(`${at}/settings/levels`, { method: 'PUT', headers, body: { enabled, config: { ...saved.config, ...config }, revision: saved.revision } });
+    assert.equal(answer.status, 200, answer.text);
+  };
+  const said = async (user: Snowflake, command: string, options: Record<string, string> = {}) => {
+    const token = discord.command(user, command, options);
+    await until(`an answer to /${command}`, () => bot.text(token));
+    const reply = discord.replies.get(token)?.[0];
+    assert.ok(reply);
+    return reply;
+  };
+  /** Waits until everything sent so far has been counted: a last message from somebody else has been. */
+  let marks = 0;
+  const counted = async () => {
+    const who = `${marker}${++marks}` as Snowflake;
+    discord.say(who);
+    await until('the messages to be counted', async () => (await xp())[who] !== undefined);
+    const { [who]: _, ...rest } = await xp();
+    return Object.fromEntries(Object.entries(rest).filter(([id]) => !id.startsWith(marker) || id === marker));
+  };
+  const signInAgain = async () => {
+    reader = browser(bot);
+    await reader.signIn(owner);
+  };
+  if (on) await said(owner, 'feature', { feature: 'levels', state: 'on' });
+  return { ...bot, running: bot, person, board, leaders, xp, change, said, counted, signInAgain };
+}
+
+test('S22.1 a message a minute earns XP; a bot or a webhook earns none', async (t) => {
+  const { discord, said, counted } = await running(t);
+  discord.say(ann);
+  discord.say(bea);
+  discord.say('601' as Snowflake, { bot: true });
+  discord.say('602' as Snowflake, { webhook: true });
+  discord.say(discord.botId);
+  discord.advance(30_000);
+  discord.say(ann);
+  assert.deepEqual(await counted(), { [ann]: 20, [bea]: 20 });
+  discord.advance(31_000);
+  discord.say(ann);
+  assert.deepEqual(await counted(), { [ann]: 40, [bea]: 20 });
+  assert.match((await said(ann, 'rank')).text, /with 40 XP/);
+});
+
+test('S22.2 the same message delivered twice earns XP once', async (t) => {
+  const { discord, change, counted, stop, start, signInAgain } = await running(t);
+  // With no wait between messages, only what is known of the message itself can stop it counting twice.
+  await change({ cooldownSeconds: 0 });
+  const sent = discord.say(ann);
+  discord.dispatch('MESSAGE_CREATE', sent);
+  assert.deepEqual(await counted(), { [ann]: 20 });
+  await stop();
+  await start();
+  await signInAgain();
+  discord.dispatch('MESSAGE_CREATE', sent);
+  assert.deepEqual(await counted(), { [ann]: 20 });
+});
+
+test('S22.3 levels begin at 100 and 255 XP', async (t) => {
+  assert.deepEqual([0, 99, 100, 254, 255, 474, 475].map(levelForXp), [0, 0, 1, 1, 2, 2, 3]);
+  const { discord, change, counted, leaders } = await running(t);
+  await change({ cooldownSeconds: 0, xpPerMessage: 99 });
+  discord.say(ann);
+  await counted();
+  const of = async () => (await leaders()).find((one) => one.userId === ann);
+  assert.deepEqual([(await of())?.level, (await of())?.xpIntoLevel, (await of())?.xpForNextLevel], [0, 99, 100]);
+  await change({ xpPerMessage: 1 });
+  discord.advance(1);
+  discord.say(ann);
+  await counted();
+  assert.deepEqual([(await of())?.xp, (await of())?.level, (await of())?.xpIntoLevel, (await of())?.xpForNextLevel], [100, 1, 0, 155]);
+  await change({ xpPerMessage: 155 });
+  discord.advance(1);
+  discord.say(ann);
+  await counted();
+  assert.deepEqual([(await of())?.xp, (await of())?.level], [255, 2]);
+});
+
+test('S22.4 /rank and /leaderboard are seen by everyone and list what the dashboard lists, ties by member ID', async (t) => {
+  const { discord, change, said, leaders, board, counted, person } = await running(t);
+  await change({ cooldownSeconds: 0 });
+  assert.equal((await said(ann, 'leaderboard')).text, 'Nobody has any XP yet.');
+  assert.equal((await said(ann, 'rank')).text, `<@${ann}> has no XP yet.`);
+  // 10000 is after 600 as a number, though not as text.
+  discord.say(bea);
+  discord.say(ann);
+  await counted();
+  discord.advance(1);
+  // Three messages, a millisecond apart so that each is a message of its own time.
+  for (let at = 0; at < 3; at++) {
+    discord.say('500' as Snowflake);
+    discord.advance(1);
+  }
+  await counted();
+
+  const rank = await said(ann, 'rank', { member: bea });
+  assert.equal(rank.private, false);
+  assert.match(rank.text, new RegExp(`^<@${bea}> is level 0, number \\d+ on the leaderboard, with 20 XP\\.\\n80 XP to level 1\\.$`));
+  const listed = await leaders();
+  const order = listed.map((one) => one.userId).filter((id) => [ann, bea, '500'].includes(id));
+  assert.deepEqual(order, ['500', ann, bea]);
+  assert.deepEqual(listed.map((one) => one.rank), listed.map((_, at) => at + 1));
+  const shown = await said(ann, 'leaderboard');
+  assert.equal(shown.private, false);
+  assert.deepEqual([...shown.text.matchAll(/<@(\d+)>/g)].map((found) => found[1]), listed.slice(0, 10).map((one) => one.userId));
+  // Any other command stays private.
+  assert.equal((await said(ann, 'about')).private, true);
+
+  for (let at = 0; at < 60; at++) discord.say(`7${1000 + at}` as Snowflake);
+  await until('everybody to be listed', async () => (await board()).json().next !== null);
+  const first = (await board()).json() as Page;
+  assert.equal(first.items.length, 50);
+  const rest = (await board(`?after=${first.next}`)).json() as Page;
+  assert.equal(rest.items[0]?.rank, 51);
+  assert.equal((await board('?after=x')).status, 400);
+  assert.match((await said(ann, 'leaderboard')).text, /The whole list is on the dashboard/);
+
+  const page = await openPage(t, person, `#/servers/${discord.guildId}`);
+  await until('the leaderboard on the page', () => page.text.includes('Member 500: level 0, 60 XP'));
+});
+
+test('S22.5 nothing is earned in an excluded channel or its threads, and new rates apply to the next message', async (t) => {
+  const { discord, change, counted, stop, start, signInAgain, person } = await running(t);
+  const quiet = discord.addChannel('quiet');
+  const thread = discord.thread({ parentId: quiet.id });
+  const open = discord.thread({});
+  const stage = discord.addChannel('talk', { type: 13 });
+  const media = discord.addChannel('pictures', { type: 16 });
+  await change({ excludedChannelIds: [quiet.id, stage.id, media.id], cooldownSeconds: 0 });
+  const page = await openPage(t, person, `#/servers/${discord.guildId}`);
+  await until('the dashboard to offer every channel that holds messages', () => page.text.includes('talk') && page.text.includes('pictures'));
+  discord.say(ann, { channelId: stage.id });
+  discord.say(ann, { channelId: quiet.id });
+  discord.say(ann, { channelId: thread.id });
+  discord.say(bea, { channelId: open.id });
+  assert.deepEqual(await counted(), { [bea]: 20 });
+  // Threads that were there before the bot connected are known too.
+  await stop();
+  await start();
+  await signInAgain();
+  discord.say(ann, { channelId: thread.id });
+  assert.deepEqual(await counted(), { [bea]: 20 });
+  await change({ xpPerMessage: 5 });
+  discord.advance(1);
+  discord.say(bea);
+  assert.deepEqual(await counted(), { [bea]: 25 });
+});
+
+test('S22.6 XP outlasts a restart; with levels off, as they are at first, nothing is earned', async (t) => {
+  const { discord, said, board, change, counted, stop, start, signInAgain } = await running(t, { on: false });
+  discord.say(ann);
+  assert.match((await said(ann, 'rank')).text, /Levels are turned off/);
+  assert.match((await said(ann, 'leaderboard')).text, /Levels are turned off/);
+  assert.equal((await board()).status, 409);
+  await said(owner, 'feature', { feature: 'levels', state: 'on' });
+  discord.advance(61_000);
+  discord.say(bea);
+  assert.deepEqual(await counted(), { [bea]: 20 });
+  await stop();
+  await start();
+  await signInAgain();
+  assert.deepEqual(await counted(), { [bea]: 20 });
+  await change({}, false);
+  discord.advance(61_000);
+  discord.say(bea);
+  assert.match((await said(bea, 'rank')).text, /Levels are turned off/);
+  await change({}, true);
+  assert.deepEqual(await counted(), { [bea]: 20 });
+});
+
+test('S22.5 an excluded channel that a clear replaces stays excluded, and reward roles cannot be set yet', async (t) => {
+  const { discord, ask, change, counted, person } = await running(t);
+  const channels = 1n << 4n;
+  discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | channels);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  const old = discord.addChannel('plans');
+  await change({ excludedChannelIds: [old.id] });
+  const { token, confirm } = await ask(discord.moderator, 'clear', { method: 'recreate', channel: old.id });
+  discord.press(discord.moderator, confirm, token);
+  const made = () => discord.others.find((one) => one.name === 'plans' && one.id !== old.id);
+  await until('the channel to be replaced', () => !discord.others.some((one) => one.id === old.id) && made() !== undefined);
+  const at = `/api/servers/${discord.guildId}`;
+  const levels = async () => ((await person.open(`${at}/settings`)).json() as { levels: { config: { excludedChannelIds: string[] }; revision: number } }).levels;
+  await until('the new channel to be excluded', async () => (await levels()).config.excludedChannelIds[0] === made()?.id);
+  discord.say(ann, { channelId: made()?.id });
+  assert.deepEqual(await counted(), {});
+  const saved = await levels();
+  const refused = await person.open(`${at}/settings/levels`, {
+    method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' },
+    body: { enabled: true, config: { ...saved.config, rewards: [{ level: 1, roleId: discord.moderatorRole }] }, revision: saved.revision },
+  });
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.text, /rewards cannot be set yet/);
+});

@@ -4,7 +4,7 @@ import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, 
 import type { DiscordClient } from '../discord/index.ts';
 import { isNotWritable, type SettingRow, type Store, type Tx } from '../store/index.ts';
 
-export type Feature = 'general' | 'clearing' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles' | 'selfRoles';
+export type Feature = 'general' | 'clearing' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles' | 'selfRoles' | 'levels';
 export interface FeatureConfig {
   general: { logChannelId: ChannelId | null; timeZone: string };
   clearing: Record<string, never>;
@@ -14,7 +14,10 @@ export interface FeatureConfig {
   goodbye: { channelId: ChannelId | null; text: string };
   autoRoles: { roleIds: RoleId[] };
   selfRoles: Record<string, never>;
+  /** The XP of a level `rewards` gives a role at is in the levels module; voice time uses `xpPerVoiceMinute`. */
+  levels: { xpPerMessage: number; cooldownSeconds: number; xpPerVoiceMinute: number; excludedChannelIds: ChannelId[]; rewards: LevelReward[] };
 }
+export interface LevelReward { level: number; roleId: RoleId }
 export type Punishment = { kind: 'timeout'; durationMs: number } | { kind: 'kick' } | { kind: 'ban'; durationMs: number | null };
 /** What a member gets when their active warnings reach the number; null is no rule. */
 export interface WarningRule { warnings: number; punishment: Punishment }
@@ -28,6 +31,11 @@ export const longestBanMs = 1826 * day;
 export const mostWarnings = 50;
 export const longestGreeting = 1500;
 export const mostAutoRoles = 10;
+export const mostXp = 1000;
+export const longestCooldownSeconds = 3600;
+export const mostExcludedChannels = 500;
+export const mostRewards = 50;
+export const highestRewardLevel = 1000;
 export interface Setting<F extends Feature> { enabled: boolean; config: FeatureConfig[F]; revision: number }
 export type AllSettings = { [F in Feature]: Setting<F> };
 export type SettingsError = { module: 'settings' } & (
@@ -47,7 +55,7 @@ export interface Settings {
   channelReplaced(tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId): void;
 }
 
-export const features: readonly Feature[] = ['general', 'clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles', 'selfRoles'];
+export const features: readonly Feature[] = ['general', 'clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles', 'selfRoles', 'levels'];
 /** What applies until the first change. */
 const defaults: AllSettings = {
   general: { enabled: true, config: { logChannelId: null, timeZone: 'UTC' }, revision: 0 },
@@ -57,6 +65,7 @@ const defaults: AllSettings = {
   goodbye: { enabled: false, config: { channelId: null, text: '{member} has left {server}.' }, revision: 0 },
   autoRoles: { enabled: false, config: { roleIds: [] }, revision: 0 },
   selfRoles: { enabled: false, config: {}, revision: 0 },
+  levels: { enabled: false, config: { xpPerMessage: 20, cooldownSeconds: 60, xpPerVoiceMinute: 5, excludedChannelIds: [], rewards: [] }, revision: 0 },
 };
 
 type Fields = Record<string, unknown>;
@@ -104,6 +113,26 @@ function readGreeting(value: unknown): Result<FeatureConfig['welcome'], Problem>
   return ok({ channelId: channel as ChannelId | null, text });
 }
 
+function readLevels(value: unknown): Result<FeatureConfig['levels'], Problem> {
+  if (!isFields(value)) return wrong('config', 'is missing');
+  const { xpPerMessage, cooldownSeconds, xpPerVoiceMinute, excludedChannelIds, rewards } = value;
+  if (!whole(xpPerMessage, 0, mostXp)) return wrong('xpPerMessage', `must be a whole number from 0 to ${mostXp}`);
+  if (!whole(cooldownSeconds, 0, longestCooldownSeconds)) return wrong('cooldownSeconds', `must be a whole number from 0 to ${longestCooldownSeconds}`);
+  if (!whole(xpPerVoiceMinute, 0, mostXp)) return wrong('xpPerVoiceMinute', `must be a whole number from 0 to ${mostXp}`);
+  if (!Array.isArray(excludedChannelIds) || excludedChannelIds.length > mostExcludedChannels) return wrong('excludedChannelIds', `must be at most ${mostExcludedChannels} channels`);
+  const excluded = excludedChannelIds.map((channel) => (typeof channel === 'string' ? parseSnowflake(channel) : null));
+  if (excluded.includes(null)) return wrong('excludedChannelIds', 'are not all channels');
+  if (!Array.isArray(rewards) || rewards.length > mostRewards) return wrong('rewards', `must be at most ${mostRewards} rewards`);
+  const read: LevelReward[] = [];
+  for (const reward of rewards) {
+    const { level, roleId } = isFields(reward) ? reward : {} as Fields;
+    const role = typeof roleId === 'string' ? parseSnowflake(roleId) : null;
+    if (!whole(level, 1, highestRewardLevel) || role === null) return wrong('rewards', `must each be a level from 1 to ${highestRewardLevel} and a role`);
+    read.push({ level, roleId: role as RoleId });
+  }
+  return ok({ xpPerMessage, cooldownSeconds, xpPerVoiceMinute, excludedChannelIds: [...new Set(excluded)] as ChannelId[], rewards: read });
+}
+
 /** Each takes what a person or the database gave and answers the settings document, or what is wrong with it. */
 const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Problem> } = {
   general(value) {
@@ -130,6 +159,7 @@ const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Pr
     return unique.length > mostAutoRoles ? wrong('roleIds', `can be at most ${mostAutoRoles} roles`) : ok({ roleIds: unique });
   },
   selfRoles: (value) => (isFields(value) ? ok({}) : wrong('config', 'is missing')),
+  levels: readLevels,
 };
 
 export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {
@@ -226,6 +256,17 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
               return wrong('channelId', 'is not a channel of this server that takes messages');
             }
           }
+          if (feature === 'levels') {
+            const { excludedChannelIds, rewards } = config.value as FeatureConfig['levels'];
+            const before = current.config as FeatureConfig['levels'];
+            // Rewards are given out from a later version on, which also judges who may set them.
+            if (!isDeepStrictEqual(rewards, before.rewards)) return wrong('rewards', 'cannot be set yet');
+            // Forum, stage and media channels hold messages too, though nothing of the bot's is sent to them; all have a slow mode.
+            const holds = (channel: ChannelId) => takesMessages(guild, channel) || (discord.guild(guild)?.channels.get(channel)?.slowModeSeconds ?? null) !== null;
+            if (excludedChannelIds.some((channel) => !before.excludedChannelIds.includes(channel) && !holds(channel))) {
+              return wrong('excludedChannelIds', 'are not all channels of this server that hold messages');
+            }
+          }
           tx.guilds.ensure(guild, now);
           const saved: Setting<typeof feature> = { enabled: next.enabled, config: config.value, revision: current.revision + 1 };
           tx.settings.put(guild, feature, { enabled: saved.enabled, config: JSON.stringify(saved.config), revision: saved.revision });
@@ -250,6 +291,13 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
         if (config[field] !== from) continue;
         tx.settings.put(guild, feature, { enabled: current.enabled, config: JSON.stringify({ ...config, [field]: to }), revision: current.revision + 1 });
       }
+      const row = tx.settings.get(guild, 'levels');
+      if (row === null) return;
+      const levels = parse(guild, 'levels', row);
+      const { excludedChannelIds } = levels.config;
+      if (!excludedChannelIds.includes(from)) return;
+      const config = { ...levels.config, excludedChannelIds: excludedChannelIds.map((channel) => (channel === from ? to : channel)) };
+      tx.settings.put(guild, 'levels', { enabled: levels.enabled, config: JSON.stringify(config), revision: levels.revision + 1 });
     },
   };
 }
