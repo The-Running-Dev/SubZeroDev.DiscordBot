@@ -39,3 +39,11 @@ test('S28.5: the invite link asks for what the features need, and for nothing el
   }
   assert.equal(invitePermissions, asked);
 });
+
+test('S29.5: the Compose file of a release differs from the one of the source only in where the image comes from', () => {
+  const read = (file: string): string[] => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').split(/\r?\n/);
+  const own = read('compose.yaml').filter((line) => !/^ {4}(build|image):/.test(line));
+  const released = read('compose.release.yaml');
+  assert.deepEqual(released.filter((line) => !/^ {4}image:/.test(line)), own);
+  assert.ok(released.some((line) => /^ {4}image: \$\{BOT_IMAGE:-ghcr\.io\/the-running-dev\/subzerodev-discordbot:latest\}$/.test(line)));
+});
