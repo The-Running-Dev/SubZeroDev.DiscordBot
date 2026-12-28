@@ -92,6 +92,27 @@ test('S27.1: waits for a rate limit and refused requests are counted', async (t)
   assert.equal((await read(figures())).bot_rate_limit_waits_total, 1);
 });
 
+test('S27.1: while Discord keeps failing, the time without progress grows with every retry', async (t) => {
+  const { discord, figures, ask, confirmed } = await begin(t, quick, undefined, { metricsPort: 0 });
+  discord.post(3, { daysOld: 1 });
+  let asked = 0;
+  discord.intercept = (r) => {
+    if (!r.path.endsWith('/bulk-delete')) return null;
+    asked += 1;
+    return { status: 500, body: { message: 'broken' } };
+  };
+  await confirmed();
+  await until('the first failure', () => asked >= 1);
+  discord.advance(20 * minute);
+  await ask(discord.moderator, 'clears');
+  const seen = asked;
+  // Retries since the bot learned the time, each of them saved.
+  await until('more retries', () => asked >= seen + 3, 20_000);
+  const stalled = await read(figures());
+  assert.equal(stalled.bot_clearing_channels_running, 1);
+  assert.ok((stalled.bot_clearing_longest_without_progress_seconds ?? 0) >= 1199, String(stalled.bot_clearing_longest_without_progress_seconds));
+});
+
 test('S27.2: a forced reconnect adds one, and a schedule 10 minutes overdue counts as late', async (t) => {
   const { discord, folder, figures, ask, text } = await begin(t, quick, undefined, { metricsPort: 0 });
   discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | (1n << 5n));

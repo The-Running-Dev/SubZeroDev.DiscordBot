@@ -435,7 +435,11 @@ export function createEngine(parts: ClearingParts): Engine {
         target.countIsMinimum ||= result.mayHaveHappened;
         failures += 1;
         log('warn', 'clear.waiting', { clearId: clear.id, channelId: target.channelId, failures });
-        if (await saved()) await waitAfter(failures, pace, halt);
+        // What the failed step found out is kept, but keeping it is not getting further.
+        const lastProgress = atWork.get(target);
+        const kept = await saved();
+        if (lastProgress !== undefined) atWork.set(target, lastProgress);
+        if (kept) await waitAfter(failures, pace, halt);
         continue;
       }
       failures = 0;
