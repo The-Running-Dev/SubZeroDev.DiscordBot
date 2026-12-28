@@ -2,7 +2,7 @@
 // Names that come from Discord go into the page as text only.
 
 const takesMessages = ['text', 'announcement', 'voice'];
-const styleNames = { buttons: 'Buttons', menu: 'Menu' };
+const styleNames = { buttons: 'Buttons', menu: 'Menu', reactions: 'Reactions' };
 
 export function selfRoleSection({ element, ask, labelled, marks }, server, channels, roles, first) {
   const address = `api/servers/${server}/self-roles`;
@@ -107,6 +107,7 @@ export function selfRoleSection({ element, ask, labelled, marks }, server, chann
         say('');
       }),
       ' ',
+      ...(view.missing ? [button('Post again', () => change(`/${view.id}/repost`, send('POST'), 'Posted again.')), ' '] : []),
       button('Remove', async () => {
         if (await change(`/${view.id}`, send('DELETE'), 'Removed.') && changing?.id === view.id) fill(null);
       }),
@@ -140,7 +141,7 @@ export function selfRoleSection({ element, ask, labelled, marks }, server, chann
     element('p', labelled('Message', text)),
     element('p', labelled('Choose with', style)),
     element('p', labelled('One pick only', onePick)),
-    element('fieldset', [element('legend', 'Roles offered, at most 25'), choices]),
+    element('fieldset', [element('legend', 'Roles offered, at most 25, or 20 with reactions, where each needs an emoji'), choices]),
     element('p', [press, ' ', stop]),
     said,
   ], { id: 'selfRoles' });

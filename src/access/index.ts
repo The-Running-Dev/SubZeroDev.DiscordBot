@@ -2,8 +2,8 @@ import { type Actor, type ChannelId, fail, type GuildId, type Millis, ok, type R
 import type { ChannelView, DiscordClient, DiscordError, GuildView, Lane, MemberView } from '../discord/index.ts';
 
 /** `viewServer` is being a member; for a channel, being able to see it. */
-export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'ban' | 'slowMode' | 'grantRoles';
-export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers' | 'banMembers' | 'manageRoles';
+export type Capability = 'clearInPlace' | 'deleteThreads' | 'recreateChannel' | 'manageSettings' | 'viewHistory' | 'viewServer' | 'warn' | 'timeout' | 'kick' | 'ban' | 'slowMode' | 'grantRoles' | 'react';
+export type DiscordPermission = 'viewChannel' | 'readMessageHistory' | 'manageMessages' | 'manageThreads' | 'manageChannels' | 'connect' | 'manageServer' | 'timeoutMembers' | 'kickMembers' | 'banMembers' | 'manageRoles' | 'addReactions';
 export type AccessError = { module: 'access' } & (
   | { code: 'actorMissing'; capability: Capability; channelId?: ChannelId }
   | { code: 'botMissing'; capability: Capability; channelId?: ChannelId }
@@ -41,8 +41,8 @@ export interface Access {
   visibleGuilds(user: UserId, candidates: GuildId[]): Promise<GuildId[]>;
 }
 
-/** Everything the bot asks to be allowed when it is invited: what clearing needs, sending messages, Timeout, Kick and Ban Members, and Manage Roles. */
-export const invitePermissions = 1116961057814n;
+/** Everything the bot asks to be allowed when it is invited: what clearing needs, sending messages, Timeout, Kick and Ban Members, Manage Roles, and Add Reactions. */
+export const invitePermissions = 1116961057878n;
 
 const administrator = 1n << 3n;
 /** For a whole server, the same permission is called Manage Roles. */
@@ -50,7 +50,7 @@ const managePermissions = 1n << 28n;
 const bits: Record<DiscordPermission, bigint> = {
   manageChannels: 1n << 4n, manageServer: 1n << 5n, viewChannel: 1n << 10n, manageMessages: 1n << 13n, readMessageHistory: 1n << 16n, connect: 1n << 20n, manageThreads: 1n << 34n,
   timeoutMembers: 1n << 40n, kickMembers: 1n << 1n, banMembers: 1n << 2n,
-  manageRoles: managePermissions,
+  manageRoles: managePermissions, addReactions: 1n << 6n,
 };
 const everything = ~0n;
 /** Timeout, Kick and Ban Members. Any one of them is enough to read what the bot has done. */
@@ -70,13 +70,14 @@ const needs: Record<Capability, readonly DiscordPermission[]> = {
   ban: ['banMembers'],
   slowMode: ['viewChannel', 'manageChannels'],
   grantRoles: ['manageRoles'],
+  react: ['viewChannel', 'readMessageHistory', 'addReactions'],
 };
 /** Discord closes a voice channel to those who may not connect: its chat, and managing it. Clearing a forum means deleting threads. */
 export const needed = (cap: Capability, kind?: ChannelView['kind']): DiscordPermission[] =>
   [
     ...needs[cap],
     ...(kind !== undefined && cap === 'viewServer' ? (['viewChannel'] as const) : []),
-    ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel' || cap === 'slowMode') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : []),
+    ...(kind === 'voice' && (cap === 'clearInPlace' || cap === 'recreateChannel' || cap === 'slowMode' || cap === 'react') ? (['connect'] as const) : kind === 'forum' && cap === 'clearInPlace' ? (['manageThreads'] as const) : []),
   ];
 
 /** The permissions a command needs before Discord shows it to someone. */

@@ -412,6 +412,31 @@ Context: A message with buttons that the bot knows nothing about would do nothin
 Chosen: Save first, then post, and remove the record if posting fails.
 Rejected: **Posting first** — a restart in between leaves dead buttons in the channel.
 
+### 2026-12-28 — The invite link asks for Add Reactions
+Context: The bot puts the first reaction on a reaction role message, and the link did not ask for that permission.
+Chosen: Add it. A server invited earlier grants it by hand, and is told so when it tries to post such a message.
+Rejected: **Leaving the link as it was** — reaction roles would not work from a fresh invite.
+
+### 2026-12-28 — A reaction role message lists its choices in its text
+Context: A reaction carries no label, so members would not know which emoji gives which role.
+Chosen: One "emoji label" line per choice below the admin's text, within Discord's 2000 characters.
+Rejected: **Only the admin's text** — the labels would be asked for and never shown.
+
+### 2026-12-28 — A reaction role message is kept only with all its reactions
+Context: Adding a reaction can fail after the message is posted.
+Chosen: Delete the message and keep nothing. A reaction made while the bot is still adding its own, or while it is off, changes no role.
+Rejected: **Keeping a partly offered message** — members could pick some roles only, with nothing saying why.
+
+### 2026-12-28 — Choices no longer offered lose their reactions before new ones are added
+Context: A message holds 20 different emoji, so on a full one the new reaction was refused until the old one was gone.
+Chosen: Take the dropped emoji off first, everyone's where the bot has Manage Messages, else its own. Put its own back if the save fails.
+Rejected: **Adding first** — a full message could never have an emoji changed.
+
+### 2026-12-28 — One pick with reactions needs Manage Messages
+Context: Taking a member's earlier reaction off needs it, and each refusal counts towards a pause of everything the bot does in the server.
+Chosen: Refuse to post or save such a message without it, and do not ask Discord when it has been taken away since. The role still changes.
+Rejected: **Trying each time** — one busy message could stop the bot for the whole server.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.
