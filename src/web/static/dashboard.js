@@ -2,6 +2,7 @@ import { clearSection } from './clear.js';
 import { idIn, moderationSection } from './moderation.js';
 import { scheduleSection } from './schedules.js';
 import { selfRoleSection } from './selfroles.js';
+import { permissionSection } from './permissions.js';
 
 const main = document.querySelector('main');
 
@@ -344,11 +345,12 @@ function logList(id, { items, next }, channels) {
   return [element('h2', 'Log'), items.length === 0 ? element('p', 'Nothing has been logged yet.') : list, older];
 }
 
-function server({ id, name, channels, roles, may }, settings, log, schedules, selfRoles, leaders) {
+function server({ id, name, channels, roles, may }, settings, log, schedules, selfRoles, leaders, gaps) {
   return [
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
+    ...(gaps === null ? [] : permissionSection({ element, marks }, channels, roles, gaps)),
     ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), switchForm(id, 'clearing', 'Clearing is on', settings.clearing), moderationForm(id, settings.moderation),
       greetingForm(id, 'welcome', 'Welcome', '{member} mentions the new member, {server} is the server and {count} its members.', settings.welcome, channels),
       greetingForm(id, 'goodbye', 'Goodbye', '{member} is their name, {server} is the server and {count} its members.', settings.goodbye, channels),
@@ -378,9 +380,9 @@ async function show() {
     else if (id === undefined) content = servers(body);
     else {
       // Each is shown only to who may have it; a refusal leaves that part out.
-      const [settings, log, schedules, selfRoles, leaders] = await Promise.all(['settings', 'log', 'schedules', 'self-roles', 'leaderboard'].map((part) => ask(`api/servers/${id}/${part}`)));
+      const [settings, log, schedules, selfRoles, leaders, gaps] = await Promise.all(['settings', 'log', 'schedules', 'self-roles', 'leaderboard', 'permissions'].map((part) => ask(`api/servers/${id}/${part}`)));
       const had = (answer) => (answer.status === 200 ? answer.body : null);
-      content = server(body, had(settings), had(log), had(schedules), had(selfRoles), had(leaders));
+      content = server(body, had(settings), had(log), had(schedules), had(selfRoles), had(leaders), had(gaps));
     }
   } catch {
     content = [element('p', 'The dashboard cannot be reached. Try again in a moment.')];
