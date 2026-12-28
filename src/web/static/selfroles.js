@@ -15,7 +15,9 @@ export function selfRoleSection({ element, ask, labelled, marks }, server, chann
   const say = (text) => said.replaceChildren(text);
   const list = element('div', []);
 
-  const channel = element('select', channels.filter((one) => takesMessages.includes(one.kind)).map((one) => element('option', named(one.id), { value: one.id })), { name: 'selfRoleChannel' });
+  const offeredChannels = channels.filter((one) => takesMessages.includes(one.kind));
+  const channelOptions = offeredChannels.map((one) => element('option', named(one.id), { value: one.id }));
+  const channel = element('select', channelOptions, { name: 'selfRoleChannel' });
   const text = element('textarea', '', { name: 'selfRoleText', maxlength: '1500', rows: '3', cols: '60' });
   const style = element('select', Object.entries(styleNames).map(([value, name]) => element('option', name, { value })), { name: 'selfRoleStyle' });
   const onePick = element('input', [], { type: 'checkbox', name: 'selfRoleOnePick' });
@@ -40,13 +42,21 @@ export function selfRoleSection({ element, ask, labelled, marks }, server, chann
 
   function fill(view) {
     changing = view;
-    channel.value = view?.channelId ?? (channels.find((one) => takesMessages.includes(one.kind))?.id ?? '');
+    // A channel this person cannot see, or that is gone, stays chosen until they pick another.
+    const unseen = view && !offeredChannels.some((one) => one.id === view.channelId);
+    channel.replaceChildren(...channelOptions, ...(unseen ? [element('option', 'A channel you cannot see', { value: view.channelId })] : []));
+    channel.value = view?.channelId ?? (offeredChannels[0]?.id ?? '');
     text.value = view?.text ?? '';
     style.value = view?.style ?? 'buttons';
     style.disabled = view !== null;
     onePick.checked = view?.onePick ?? false;
-    // A role that is offered but gone is still listed, so that it can be taken off.
-    for (const option of view?.options ?? []) if (!rows.has(option.roleId)) line({ id: option.roleId, name: 'A role that is gone', managed: false });
+    // A role that is offered but gone is listed while its message is changed, so that it can be taken off.
+    for (const [id, row] of rows) if (row.gone) rows.delete(id);
+    for (const option of view?.options ?? []) {
+      if (rows.has(option.roleId)) continue;
+      line({ id: option.roleId, name: 'A role that is gone', managed: false });
+      rows.get(option.roleId).gone = true;
+    }
     for (const [id, row] of rows) {
       const option = view?.options.find((one) => one.roleId === id);
       row.offered.checked = option !== undefined;

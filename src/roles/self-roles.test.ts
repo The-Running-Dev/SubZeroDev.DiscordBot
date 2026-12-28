@@ -249,3 +249,112 @@ test('S20.6 a 26th option and a 51st message are refused', async (t) => {
   assert.equal((await list()).length, 50);
   assert.equal(discord.messages.length, 50);
 });
+
+/** Also lets the bot manage channels. `replace` recreates a channel and answers the new one. */
+async function recreating(t: TestContext) {
+  const bot = await running(t);
+  const { discord, ask, text } = bot;
+  discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | (1n << 4n));
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  const room = discord.addChannel('plans');
+  const replace = async () => {
+    const { token, confirm } = await ask(owner, 'clear', { method: 'recreate', channel: room.id });
+    assert.notEqual(confirm, '', text(token));
+    discord.press(owner, confirm, token);
+    await until('the report', () => /^Replaced/.test(text(token) ?? ''), 10_000);
+    return discord.others.find((one) => one.name === 'plans')!.id;
+  };
+  return { ...bot, room, replace };
+}
+
+/** Holds back the next request of this kind until `release` is called, then gives it `answer` if there is one. */
+function hold(discord: Running['discord'], method: string, path: RegExp, answer: { status: number; body: unknown } | null = null) {
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let held = false;
+  discord.intercept = async (request) => {
+    if (!held && request.method === method && path.test(request.path)) {
+      held = true;
+      await gate;
+      return answer;
+    }
+    return null;
+  };
+  return { waiting: () => until('the held request', () => held), release: () => release() };
+}
+
+test('S20.5 a recreate leaves the record on the new channel, marked as gone', async (t) => {
+  const { room, replace, made, list } = await recreating(t);
+  await made({ channelId: room.id });
+  const next = await replace();
+  assert.notEqual(next, room.id);
+  assert.deepEqual((await list()).map((one) => [one.channelId, one.missing]), [[next, true]]);
+});
+
+test('S20.4 a recreate that happens while a change is being saved is not undone', async (t) => {
+  const { discord, room, replace, made, update, list } = await recreating(t);
+  const view = await made({ channelId: room.id });
+  const held = hold(discord, 'PATCH', /\/messages\/\d+$/);
+  const changing = update(view.id, { channelId: room.id, text: 'Changed' });
+  await held.waiting();
+  const next = await replace();
+  held.release();
+  assert.equal((await changing).status, 200);
+  assert.deepEqual((await list()).map((one) => [one.channelId, one.missing, one.text]), [[next, true, 'Changed']]);
+});
+
+test('S20.4 a recreate that happens while a message is being posted is not undone', async (t) => {
+  const { discord, room, replace, create, list } = await recreating(t);
+  // Discord took the message before the channel went, and its answer is still on the way.
+  const held = hold(discord, 'POST', new RegExp(`^/channels/${room.id}/messages$`), { status: 200, body: { id: '900000000000000001' } });
+  const making = create({ channelId: room.id });
+  await held.waiting();
+  const next = await replace();
+  held.release();
+  assert.equal((await making).status, 201);
+  assert.deepEqual((await list()).map((one) => [one.channelId, one.missing]), [[next, true]]);
+});
+
+test('S20.4 a deletion noticed while a change is being saved stands', async (t) => {
+  const { discord, made, update, list } = await running(t);
+  const view = await made();
+  const held = hold(discord, 'PATCH', /\/messages\/\d+$/);
+  const changing = update(view.id, { text: 'Changed' });
+  await held.waiting();
+  discord.dispatch('MESSAGE_DELETE', { id: view.messageId, channel_id: discord.channelId, guild_id: discord.guildId });
+  await until('the mark', async () => (await list())[0]?.missing);
+  held.release();
+  assert.equal((await changing).status, 200);
+  assert.equal((await list())[0]?.missing, true);
+});
+
+test('S20.2 when the other role cannot be given, the one that was taken comes back', async (t) => {
+  const { discord, made, choose, held } = await running(t);
+  discord.memberRoles.set(discord.member, [red]);
+  const view = await made({ onePick: true });
+  discord.intercept = (request) => (request.method === 'PUT' && request.path.endsWith(`/roles/${blue}`) ? { status: 403, body: { code: 50013, message: 'refused' } } : null);
+  assert.match(await choose(view, `selfrole:${blue}`), /could not give or take <@&802>/);
+  assert.deepEqual(held(), [red]);
+});
+
+test('S20 an emoji is one emoji', async (t) => {
+  const { create } = await running(t);
+  for (const emoji of ['🔴', '❤', '1️⃣', '🇧🇬', '👨‍👩‍👧', '<:party:12345678901234567>']) {
+    assert.equal((await create({ options: [offer(red, 'Red', emoji)] })).status, 201, emoji);
+  }
+  for (const emoji of ['🔴🔵', '1🔴', '©', '®', '™', '🇧', '\u20E3', 'x']) {
+    assert.equal((await create({ options: [offer(red, 'Red', emoji)] })).status, 400, emoji);
+  }
+});
+
+test('S20.4 the dashboard keeps a channel it cannot list while the message is changed', async (t) => {
+  const { discord, person, made } = await running(t);
+  const room = discord.addChannel('plans');
+  await made({ channelId: room.id });
+  discord.removeChannel(room);
+  const page = await openPage(t, person, '#/servers/100');
+  const section = page.one((one) => one.attributes.get('id') === 'selfRoles');
+  await section.button('Change').click();
+  assert.match(section.text, /A channel you cannot see/);
+  assert.equal(section.named('selfRoleChannel').value, room.id);
+});

@@ -39,9 +39,15 @@ export interface SelfRoles {
 const error = <C extends RolesError['code']>(code: C) => ({ module: 'roles', code } as const);
 const invalid = (field: string, problem: string) => fail({ ...error('invalid'), field, problem });
 
-/** A character such as 🎮, or a server's own as `<:name:id>`. */
+const oneEmoji = /^\p{RGI_Emoji}$/v;
+
+/**
+ * One character such as 🎮, or a server's own as `<:name:id>`. Symbols such as ❤ are often typed without
+ * the mark that makes them emoji; those below U+2600, such as the copyright sign, are text without it.
+ */
 const isEmoji = (value: string): boolean => /^<a?:\w{2,32}:\d{17,20}>$/.test(value)
-  || (value.length <= 32 && !/[\sA-Za-z<>:]/.test(value) && /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u.test(value));
+  || oneEmoji.test(value)
+  || (value.codePointAt(0)! >= 0x2600 && oneEmoji.test(`${value}\uFE0F`));
 
 /** What is sent by a browser may be anything, whatever its type says. */
 function readInput(input: SelfRoleInput): Result<SelfRoleInput, Extract<RolesError, { code: 'invalid' }>> {
@@ -130,7 +136,14 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
     const posted = await requests(row.guildId).post(row.channelId, messageFor(row));
     if (!posted.ok) return fail({ ...error('cannotPost'), cause: posted.error });
     const next = { ...row, messageId: posted.value, missing: false };
-    const saved = save((tx) => tx.selfRoles.update(next));
+    const saved = save((tx) => {
+      // The channel may have been recreated while the message was being posted. A new message's record
+      // was then moved on; a moved message's record does not name where it is going yet.
+      const now = before.channelId === row.channelId ? tx.selfRoles.get(row.guildId, row.id) : null;
+      if (now) next.channelId = now.channelId;
+      next.missing = next.channelId !== row.channelId || !takesMessages(row.guildId, row.channelId);
+      tx.selfRoles.update(next);
+    });
     const spare = saved.ok ? (before.missing ? null : before.messageId) : posted.value;
     const where = saved.ok ? before.channelId : row.channelId;
     // What is left behind if this fails offers nothing: a press on it finds no message of the bot's.
@@ -174,11 +187,22 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
           return fail({ ...error('cannotGrant'), roleId: role });
         }
         // Taken away first: with one pick, a failure must not leave two.
+        const taken: RoleId[] = [];
         for (const [roles, change] of [[removed, 'removeRole'], [added, 'addRole']] as const) {
           for (const role of roles) {
             const changed = await requests(guild)[change](user, role, 'Chosen by the member');
-            if (changed.ok) continue;
+            if (changed.ok) {
+              if (change === 'removeRole') taken.push(role);
+              continue;
+            }
             failed(guild, user, role, changed.error);
+            // What was taken to make room is given back.
+            if (change === 'addRole') {
+              for (const back of taken) {
+                const given = await requests(guild).addRole(user, back, 'Given back after a failed change');
+                if (!given.ok) failed(guild, user, back, given.error);
+              }
+            }
             return fail({ ...error('cannotGrant'), roleId: role });
           }
         }
@@ -225,6 +249,8 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
         const row = find(guild, id);
         if (!row) return fail(error('notFound'));
         if (read.value.style !== row.style) return invalid('style', 'cannot be changed once the message is posted');
+        // Asked before Discord is, so that what is posted and what is saved do not come apart.
+        if (!store.writable()) return fail(error('notWritable'));
         const next: SelfRoleRow = { ...row, ...read.value };
         if (next.channelId !== row.channelId) {
           return takesMessages(guild, next.channelId) ? postAnew(next, row) : noChannel();
@@ -234,7 +260,15 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
           if (!edited.ok && edited.error.code !== 'notFound') return fail({ ...error('cannotPost'), cause: edited.error });
           next.missing = !edited.ok;
         }
-        const saved = save((tx) => tx.selfRoles.update(next));
+        const saved = save((tx) => {
+          // A recreate or a deletion that happened while Discord was asked stands.
+          const now = tx.selfRoles.get(guild, id);
+          if (now) {
+            next.channelId = now.channelId;
+            next.missing ||= now.missing;
+          }
+          tx.selfRoles.update(next);
+        });
         return saved.ok ? ok(view(next)) : saved;
       });
     },
@@ -248,6 +282,7 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
       return inTurn(`message ${id}`, async () => {
         const row = find(guild, id);
         if (!row) return fail(error('notFound'));
+        if (!store.writable()) return fail(error('notWritable'));
         if (row.messageId !== null && !row.missing) {
           const deleted = await requests(guild).deleteMessage(row.channelId, row.messageId, audit);
           // One that is gone, or that the bot may no longer reach, must not keep the setup from being removed.
