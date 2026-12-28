@@ -67,6 +67,8 @@ export interface DiscordRequests {
   react(c: ChannelId, id: MessageId, emoji: string): Answer<void>;
   /** Another's needs Manage Messages. */
   removeReaction(c: ChannelId, id: MessageId, emoji: string, user: UserId): Answer<void>;
+  /** Everyone's reactions with one emoji. Needs Manage Messages. */
+  removeEmoji(c: ChannelId, id: MessageId, emoji: string): Answer<void>;
 }
 
 /** A command or a button press. Discord is told within its 3 seconds that the bot is working on it. */
@@ -396,6 +398,9 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       async removeReaction(c, id, emoji, user) {
         const route = user === self || user === (applicationId as string) ? Routes.channelMessageOwnReaction(c, id, reactionPath(emoji)) : Routes.channelMessageUserReaction(c, id, reactionPath(emoji), user);
         return nothing(await ask('delete', route));
+      },
+      async removeEmoji(c, id, emoji) {
+        return nothing(await ask('delete', Routes.channelMessageReaction(c, id, reactionPath(emoji))));
       },
       async addRole(user, role, reason) {
         return nothing(await ask('put', Routes.guildMemberRole(guild, user, role), { reason }));

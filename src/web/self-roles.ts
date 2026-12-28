@@ -44,6 +44,8 @@ function why(error: AccessError | RolesError): string {
     case 'invalid': return `${fields[error.field] ?? error.field} ${error.problem}.`;
     case 'tooMany': return `This server already has ${error.limit} such messages. Remove one first.`;
     case 'cannotPost': return error.cause.code === 'forbidden' ? 'I may not post in that channel. I need View Channel, Send Messages and, for reactions, Add Reactions there.'
+      // What Discord answers when a message has 20 different reactions already.
+      : error.cause.code === 'rejected' && error.cause.discordCode === 30010 ? 'That message has 20 different reactions on it. Give me Manage Messages in its channel, so that I can take off those no longer offered.'
       : error.cause.code === 'rejected' ? `Discord refused the message with code ${error.cause.discordCode}.`
       : error.cause.code === 'notFound' ? 'That channel is gone.' : 'Discord is not answering. Try again shortly.';
     case 'cannotGrant': return 'A role could not be given.';

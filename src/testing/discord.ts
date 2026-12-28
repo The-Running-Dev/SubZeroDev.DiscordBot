@@ -573,10 +573,19 @@ export class FakeDiscord {
     if (kind === 'channels' && what === 'messages' && parts[4] === 'reactions') {
       const found = place.messages.find((m) => m.id === last);
       if (!found) return this.#refuse(404, 10008);
+      const emoji = decodeURIComponent(parts[5] as string);
+      // Everyone's reactions with one emoji.
+      if (parts[6] === undefined) {
+        if (!this.#botMay(bits.manage)) return this.#refuse(403, 50013);
+        for (const one of [...found.reactions?.get(emoji) ?? []]) this.#reaction(one, found, emoji, false);
+        return { status: 204 };
+      }
       const user = parts[6] === '@me' ? this.botId : parts[6] as Snowflake;
+      // Discord keeps 20 different emoji on one message.
+      if (method === 'PUT' && !found.reactions?.has(emoji) && (found.reactions?.size ?? 0) >= 20) return this.#refuse(400, 30010);
       if (method === 'PUT' && !this.#botMay(bits.react)) return this.#refuse(403, 50013);
       if (user !== this.botId && !this.#botMay(bits.manage)) return this.#refuse(403, 50013);
-      this.#reaction(user, found, decodeURIComponent(parts[5] as string), method === 'PUT');
+      this.#reaction(user, found, emoji, method === 'PUT');
       return { status: 204 };
     }
     if (kind === 'channels' && method === 'DELETE') {

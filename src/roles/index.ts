@@ -47,7 +47,7 @@ function cannotGive(error: AccessError | DiscordError): string {
 }
 
 export function createRoles({ access, discord, settings, journal, store, log }: {
-  access: Pick<Access, 'botCanGrant' | 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime' | 'fetchMember' | 'applicationId'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log;
+  access: Pick<Access, 'botCanGrant' | 'botLacks' | 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime' | 'fetchMember' | 'applicationId'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log;
 }): Roles {
   /** When a problem of each feature was last put in each server's log. */
   const noted = new Map<string, number>();

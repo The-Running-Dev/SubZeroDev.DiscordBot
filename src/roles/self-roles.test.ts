@@ -69,7 +69,7 @@ async function running(t: TestContext) {
     return until('an answer to the choice', () => bot.text(token));
   };
   const held = (user = discord.member) => [...(discord.memberRoles.get(user) ?? [])].sort();
-  return { ...bot, ...admin, running: bot, shown, buttons, choose, held };
+  return { ...bot, ...admin, running: bot, addRole, shown, buttons, choose, held };
 }
 
 test('S20.1 a button gives its role and takes it away again; a menu leaves exactly what was chosen', async (t) => {
@@ -524,4 +524,37 @@ test('S21.4 recreating its channel marks it missing and moves it, and posting ag
   const there = discord.others.find((one) => one.id === next)!.messages.find((one) => one.id === back.messageId)!;
   assert.equal(there.content, 'Pick a colour\n\n🔴 Red');
   assert.deepEqual([...there.reactions!.keys()], ['🔴']);
+});
+
+test('S21.2 an emoji can be changed on a message that holds 20, members’ reactions and all', async (t) => {
+  const { posted, react, holds, own, update, addRole } = await reacting(t);
+  const options = Array.from({ length: 20 }, (_, i) => offer(`${830 + i}` as Snowflake, `Colour ${i}`, `<:e${i}x:${900000000000000100n + BigInt(i)}>`));
+  for (const [i, option] of options.entries()) addRole(option.roleId, `Colour ${i}`, 1);
+  const view = await posted({ options, onePick: false });
+  react(view, options[0]!.emoji!);
+  await holds(options[0]!.roleId);
+  const changed = [offer(options[0]!.roleId, 'Colour 0', '🟢'), ...options.slice(1)];
+  const answer = await update(view.id, { style: 'reactions', onePick: false, options: changed });
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(own(view).length, 20);
+  assert(own(view).includes('🟢'));
+});
+
+test('S21.1 one pick is refused without Manage Messages, and once it is taken away nothing is asked that would be refused', async (t) => {
+  const { discord, create, posted, react, holds, own, blueEmoji, options } = await reacting(t);
+  const view = await posted({ onePick: true });
+  react(view, '🔴');
+  await holds(red);
+  discord.rolePermissions.set(botRole, manageRoles | addReactions);
+  discord.memberRoles.set(discord.botId, [botRole]);
+  discord.updateMember(discord.botId);
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(botRole, 'Bot', 10) });
+  const before = discord.requests.length;
+  react(view, blueEmoji);
+  await holds(blue);
+  assert.deepEqual(discord.requests.slice(before).filter((r) => r.path.includes('/reactions/')), []);
+  assert.equal(own(view).length, 2);
+  const refused = await create({ style: 'reactions', options, text: 'Pick', onePick: true });
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.text, /Manage Messages/);
 });

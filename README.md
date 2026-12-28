@@ -77,7 +77,8 @@ and written to the log. The dashboard offers the same four. `/feature` turns mod
 A bot that was invited before these commands existed needs Timeout Members and Kick Members added to its role, or a new invite
 from the dashboard.
 
-A bot invited before members could pick roles with reactions needs Add Reactions added to its role.
+A bot invited before members could pick roles with reactions needs Add Reactions added to its role. Where members
+may pick only one role with reactions, the bot also needs Manage Messages in that channel, to take their earlier reaction off.
 
 ## The dashboard
 

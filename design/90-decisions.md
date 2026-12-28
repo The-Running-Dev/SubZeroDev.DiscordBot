@@ -427,6 +427,16 @@ Context: Adding a reaction can fail after the message is posted.
 Chosen: Delete the message and keep nothing. A reaction made while the bot is still adding its own, or while it is off, changes no role.
 Rejected: **Keeping a partly offered message** — members could pick some roles only, with nothing saying why.
 
+### 2026-12-28 — Choices no longer offered lose their reactions before new ones are added
+Context: A message holds 20 different emoji, so on a full one the new reaction was refused until the old one was gone.
+Chosen: Take the dropped emoji off first, everyone's where the bot has Manage Messages, else its own. Put its own back if the save fails.
+Rejected: **Adding first** — a full message could never have an emoji changed.
+
+### 2026-12-28 — One pick with reactions needs Manage Messages
+Context: Taking a member's earlier reaction off needs it, and each refusal counts towards a pause of everything the bot does in the server.
+Chosen: Refuse to post or save such a message without it, and do not ask Discord when it has been taken away since. The role still changes.
+Rejected: **Trying each time** — one busy message could stop the bot for the whole server.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

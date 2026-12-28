@@ -105,7 +105,7 @@ const view = ({ guildId: _, ...row }: SelfRoleRow): SelfRoleView => ({ ...row, m
 const audit = 'Self role message';
 
 export function createSelfRoles({ access, discord, settings, store, log, failed }: {
-  access: Pick<Access, 'botCanGrant' | 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime' | 'fetchMember' | 'applicationId'>;
+  access: Pick<Access, 'botCanGrant' | 'botLacks' | 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime' | 'fetchMember' | 'applicationId'>;
   settings: Pick<Settings, 'read'>; store: Store; log: Log;
   /** A role that could not be given or taken, for the server's log. */
   failed(guild: GuildId, member: UserId, role: RoleId, cause: AccessError | DiscordError): void;
@@ -141,6 +141,12 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
   }
   const noChannel = () => invalid('channelId', 'is not a channel of this server that takes messages');
 
+  /** Whether the bot may take other people's reactions off there, from memory. */
+  const mayTidy = (guild: GuildId, channel: ChannelId): boolean => !access.botLacks(guild, 'clearInPlace', channel).includes('manageMessages');
+  /** One pick with reactions means taking the member's earlier one off, so it is not offered where that is not allowed. */
+  const cannotTidy = ({ style, onePick, channelId }: SelfRoleInput, guild: GuildId): boolean => style === 'reactions' && onePick && !mayTidy(guild, channelId);
+  const untidy = () => invalid('onePick', 'with reactions needs me to have Manage Messages in that channel');
+
   /** The input read, once the person may change the settings and hand out every role it names. */
   async function allowed(actor: Actor, input: SelfRoleInput): Promise<Result<SelfRoleInput, AccessError | RolesError>> {
     const manage = await access.check(actor, 'manageSettings');
@@ -166,6 +172,14 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
     const self = discord.applicationId() as string as UserId;
     for (const emoji of emojis) {
       const done = await requests(guild).removeReaction(channel, message, emoji, self);
+      if (!done.ok) log('warn', 'roles.reactionLeft', { guild, code: done.error.code });
+    }
+  }
+  /** Takes off what is no longer offered: everyone's where the bot may, else only its own. */
+  async function withdraw(guild: GuildId, channel: ChannelId, message: MessageId, emojis: string[]): Promise<void> {
+    if (!mayTidy(guild, channel)) return unreact(guild, channel, message, emojis);
+    for (const emoji of emojis) {
+      const done = await requests(guild).removeEmoji(channel, message, emoji);
       if (!done.ok) log('warn', 'roles.reactionLeft', { guild, code: done.error.code });
     }
   }
@@ -247,6 +261,8 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
         const changed = await change(guild, user, removed, added);
         // Only once the roles have changed: taking a reaction off is told back as the member doing it.
         if (!changed.ok) return;
+        // A refusal counts towards a pause of the whole server, so where the bot may not, it does not ask.
+        if (others.length > 0 && !mayTidy(guild, channelId)) return log('warn', 'roles.reactionLeft', { guild, code: 'forbidden' });
         for (const other of others) {
           const cleared = await requests(guild).removeReaction(channelId, messageId, other.emoji!, user);
           if (!cleared.ok) log('warn', 'roles.reactionLeft', { guild, code: cleared.error.code });
@@ -298,6 +314,7 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
       if (!read.ok) return read;
       const guild = actor.guildId;
       if (!takesMessages(guild, read.value.channelId)) return noChannel();
+      if (cannotTidy(read.value, guild)) return untidy();
       const now = discord.serverTime();
       const row: SelfRoleRow = { ...read.value, id: newEntityId(now), guildId: guild, messageId: null, missing: false };
       // Saved before it is posted, which also holds its place among the 50.
@@ -326,28 +343,31 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
         if (read.value.style !== row.style) return invalid('style', 'cannot be changed once the message is posted');
         // Asked before Discord is, so that what is posted and what is saved do not come apart.
         if (!store.writable()) return fail(error('notWritable'));
+        if (takesMessages(guild, read.value.channelId) && cannotTidy(read.value, guild)) return untidy();
         const next: SelfRoleRow = { ...row, ...read.value };
         if (next.channelId !== row.channelId) {
           return takesMessages(guild, next.channelId) ? postAnew(next, row) : noChannel();
         }
-        let dropped: string[] = [];
         if (row.messageId !== null && !row.missing) {
           const had = new Set(emojisOf(row).map(emojiKey));
           const has = new Set(emojisOf(next).map(emojiKey));
-          dropped = emojisOf(row).filter((e) => !has.has(emojiKey(e)));
+          const dropped = emojisOf(row).filter((e) => !has.has(emojiKey(e)));
           const fresh = emojisOf(next).filter((e) => !had.has(emojiKey(e)));
-          // Added before the text names them, so that a failure changes nothing that can be seen.
+          // Taken off first: a message holds 20 different emoji, and those no longer offered would keep their places.
+          await withdraw(guild, row.channelId, row.messageId, dropped);
+          // Added before the text names them, so that a failure changes nothing that can be read.
           const reacted = await react(guild, row.channelId, row.messageId, fresh);
-          if (reacted.cause && reacted.cause.code !== 'notFound') {
-            await unreact(guild, row.channelId, row.messageId, reacted.added);
-            return fail({ ...error('cannotPost'), cause: reacted.cause });
+          let cause = reacted.cause?.code === 'notFound' ? null : reacted.cause;
+          if (!cause) {
+            const edited = await requests(guild).edit(row.channelId, row.messageId, messageFor(next));
+            next.missing = !edited.ok;
+            if (!edited.ok && edited.error.code !== 'notFound') cause = edited.error;
           }
-          const edited = await requests(guild).edit(row.channelId, row.messageId, messageFor(next));
-          if (!edited.ok && edited.error.code !== 'notFound') {
+          if (cause) {
             await unreact(guild, row.channelId, row.messageId, reacted.added);
-            return fail({ ...error('cannotPost'), cause: edited.error });
+            await react(guild, row.channelId, row.messageId, dropped);
+            return fail({ ...error('cannotPost'), cause });
           }
-          next.missing = !edited.ok;
         }
         const saved = save((tx) => {
           // A recreate or a deletion that happened while Discord was asked stands.
@@ -358,7 +378,6 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
           }
           tx.selfRoles.update(next);
         });
-        if (saved.ok && !next.missing && dropped.length > 0) await unreact(guild, row.channelId, row.messageId!, dropped);
         return saved.ok ? ok(view(next)) : saved;
       });
     },
@@ -376,7 +395,8 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
         if (!store.writable()) return fail(error('notWritable'));
         if (!view(row).missing) return ok(view(row));
         // What it is missing from is not looked for: the message is gone, or its channel is.
-        return takesMessages(guild, row.channelId) ? postAnew(row, { ...row, missing: true }) : noChannel();
+        if (!takesMessages(guild, row.channelId)) return noChannel();
+        return cannotTidy(row, guild) ? untidy() : postAnew(row, { ...row, missing: true });
       });
     },
 
