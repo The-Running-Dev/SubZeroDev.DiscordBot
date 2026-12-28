@@ -452,6 +452,16 @@ Context: Discord may deliver a message again after a restart, and the bot keeps 
 Chosen: Only a message later than the last one that earned earns, even with no wait between messages.
 Rejected: **Keeping the counted message IDs** — a row for every message, to tell apart two that a person cannot send.
 
+### 2026-12-28 — A reward added after a level was passed is not given at once
+Context: Rewards are given when a level is reached, and an administrator may add one for a level that members have passed.
+Chosen: Give it to such a member when they join again. Whoever reaches the level from then on gets it at once.
+Rejected: **Giving it to everyone past the level** — one save could ask Discord for thousands of role changes.
+
+### 2026-12-28 — Voice presence is told only for people
+Context: Voice time counts only where two people who are not bots are together.
+Chosen: The `discord` module leaves bots out of `voicePresence`.
+Rejected: **A flag on each event** — nothing else needs to know where a bot is.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

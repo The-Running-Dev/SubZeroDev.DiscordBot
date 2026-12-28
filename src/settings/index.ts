@@ -236,6 +236,16 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
         const may = chosen.length === 0 ? ok(undefined) : await access.checkGrantable(actor, chosen);
         if (!may.ok) return may;
       }
+      if (feature === 'levels') {
+        const before = read(guild, 'levels');
+        if (before.revision !== revision) return fail({ module: 'settings', code: 'outdated', current: before } as const);
+        // As for automatic roles: switching on judges every reward's role, and otherwise only the rewards that are new.
+        const { rewards } = config.value as FeatureConfig['levels'];
+        const known = new Set(before.config.rewards.map(({ level, roleId }) => `${level} ${roleId}`));
+        const chosen = next.enabled && !before.enabled ? rewards : rewards.filter(({ level, roleId }) => !known.has(`${level} ${roleId}`));
+        const may = chosen.length === 0 ? ok(undefined) : await access.checkGrantable(actor, [...new Set(chosen.map((reward) => reward.roleId))]);
+        if (!may.ok) return may;
+      }
       try {
         return store.transaction((tx) => {
           const now = discord.serverTime();
@@ -257,10 +267,8 @@ export function createSettings({ access, discord, store, log }: { access: Pick<A
             }
           }
           if (feature === 'levels') {
-            const { excludedChannelIds, rewards } = config.value as FeatureConfig['levels'];
+            const { excludedChannelIds } = config.value as FeatureConfig['levels'];
             const before = current.config as FeatureConfig['levels'];
-            // Rewards are given out from a later version on, which also judges who may set them.
-            if (!isDeepStrictEqual(rewards, before.rewards)) return wrong('rewards', 'cannot be set yet');
             // Forum, stage and media channels hold messages too, though nothing of the bot's is sent to them; all have a slow mode.
             const holds = (channel: ChannelId) => takesMessages(guild, channel) || (discord.guild(guild)?.channels.get(channel)?.slowModeSeconds ?? null) !== null;
             if (excludedChannelIds.some((channel) => !before.excludedChannelIds.includes(channel) && !holds(channel))) {

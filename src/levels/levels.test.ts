@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { type TestContext, test } from 'node:test';
-import type { Snowflake } from '../core/index.ts';
+import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
+import { openStore } from '../store/index.ts';
 import { begin, until } from '../testing/bot.ts';
 import { browser } from '../testing/browser.ts';
+import { dataFolder } from '../testing/data-folder.ts';
 import { openPage } from '../testing/page.ts';
-import { levelForXp } from './index.ts';
+import { createLevels, levelForXp } from './index.ts';
 
 const owner = '700' as Snowflake;
 const [ann, bea, marker] = ['600', '10000', '999'] as Snowflake[] as [Snowflake, Snowflake, Snowflake];
@@ -157,7 +159,9 @@ test('S22.5 nothing is earned in an excluded channel or its threads, and new rat
   const media = discord.addChannel('pictures', { type: 16 });
   await change({ excludedChannelIds: [quiet.id, stage.id, media.id], cooldownSeconds: 0 });
   const page = await openPage(t, person, `#/servers/${discord.guildId}`);
-  await until('the dashboard to offer every channel that holds messages', () => page.text.includes('talk') && page.text.includes('pictures'));
+  // Looked for among the channels to exclude, because the page names channels in other places too.
+  const offered = () => page.all((one) => one.tag === 'fieldset').map((one) => one.text).find((text) => text.startsWith('Channels where nothing is earned')) ?? '';
+  await until('the dashboard to offer every channel that holds messages', () => offered().includes('talk') && offered().includes('pictures'));
   discord.say(ann, { channelId: stage.id });
   discord.say(ann, { channelId: quiet.id });
   discord.say(ann, { channelId: thread.id });
@@ -197,7 +201,7 @@ test('S22.6 XP outlasts a restart; with levels off, as they are at first, nothin
   assert.deepEqual(await counted(), { [bea]: 20 });
 });
 
-test('S22.5 an excluded channel that a clear replaces stays excluded, and reward roles cannot be set yet', async (t) => {
+test('S22.5 an excluded channel that a clear replaces stays excluded', async (t) => {
   const { discord, ask, change, counted, person } = await running(t);
   const channels = 1n << 4n;
   discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | channels);
@@ -213,11 +217,201 @@ test('S22.5 an excluded channel that a clear replaces stays excluded, and reward
   await until('the new channel to be excluded', async () => (await levels()).config.excludedChannelIds[0] === made()?.id);
   discord.say(ann, { channelId: made()?.id });
   assert.deepEqual(await counted(), {});
-  const saved = await levels();
-  const refused = await person.open(`${at}/settings/levels`, {
-    method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' },
-    body: { enabled: true, config: { ...saved.config, rewards: [{ level: 1, roleId: discord.moderatorRole }] }, revision: saved.revision },
+});
+
+const guildId = '100' as GuildId;
+const [first, second, third] = ['1', '2', '3'] as Snowflake[] as [UserId, UserId, UserId];
+const [lounge, idle, hidden] = ['11', '12', '13'] as Snowflake[] as [ChannelId, ChannelId, ChannelId];
+const [bronze, silver] = ['21', '22'] as Snowflake[] as [RoleId, RoleId];
+const defaults = { xpPerMessage: 20, cooldownSeconds: 60, xpPerVoiceMinute: 5, excludedChannelIds: [hidden], rewards: [] as { level: number; roleId: RoleId }[] };
+
+/** The levels module alone, so that each minute of Discord's clock can be named. */
+function alone(t: TestContext, config: Partial<typeof defaults> = {}) {
+  const folder = dataFolder(t);
+  const opened = openStore(folder.path);
+  assert.ok(opened.ok);
+  const store = opened.value;
+  folder.closeFirst(() => store.close());
+  const given: [UserId, RoleId][] = [];
+  const notes: unknown[] = [];
+  const refuse = new Set<RoleId>();
+  let now = 100 * 60_000;
+  const levels = createLevels({
+    access: { botCanGrant: (_: GuildId, role: RoleId) => refuse.has(role) ? { ok: false, error: { module: 'access', code: 'botOutranked' } } : { ok: true } } as never,
+    discord: {
+      guild: () => ({ afkChannelId: idle, roles: new Map([[bronze, { name: 'Bronze' }]]) }),
+      requests: () => ({
+        addRole: async (user: UserId, role: RoleId) => {
+          given.push([user, role]);
+          return { ok: true };
+        },
+      }),
+      serverTime: () => now,
+    } as never,
+    settings: { read: () => ({ enabled: true, config: { ...defaults, ...config }, revision: 1 }) } as never,
+    journal: { add: (_: unknown, __: GuildId, entry: unknown) => notes.push(entry) } as never,
+    store,
+    log: () => {},
   });
-  assert.equal(refused.status, 400, refused.text);
-  assert.match(refused.text, /rewards cannot be set yet/);
+  // The first look only notes the minute.
+  void levels.tick(now as Millis);
+  const xp = (user: UserId) => store.read((tx) => tx.levels.xp(guildId, user));
+  /** Moves the clock on by whole minutes, looking several times in each as the app does. */
+  const pass = async (minutes: number) => {
+    for (let at = 0; at < minutes * 4; at++) {
+      now += 15_000;
+      await levels.tick(now as Millis);
+    }
+  };
+  const sits = (user: UserId, channelId: ChannelId | null) => levels.onVoicePresence({ guildId, userId: user, channelId });
+  return { levels, xp, pass, sits, given, notes, refuse, later: (ms: number) => (now += ms) };
+}
+
+test('S23.1 two together in voice for ten minutes earn 50 XP each; one alone earns none', async (t) => {
+  const { xp, pass, sits } = alone(t);
+  sits(first, lounge);
+  await pass(10);
+  assert.equal(xp(first), 0);
+  sits(second, lounge);
+  await pass(10);
+  assert.deepEqual([xp(first), xp(second)], [50, 50]);
+  sits(second, null);
+  await pass(10);
+  assert.deepEqual([xp(first), xp(second)], [50, 50]);
+});
+
+test('S23.1 time that no tick saw is not made up', async (t) => {
+  const { levels, xp, sits, later } = alone(t);
+  sits(first, lounge);
+  sits(second, lounge);
+  await levels.tick(later(10 * 60_000) as Millis);
+  assert.equal(xp(first), 0);
+  const next = later(60_000);
+  await levels.tick(next as Millis);
+  // Neither the same minute again nor a clock set a little back counts twice.
+  await levels.tick(next as Millis);
+  await levels.tick((next - 60_000) as Millis);
+  await levels.tick(next as Millis);
+  assert.equal(xp(first), 5);
+});
+
+test('S23.2 the idle channel and excluded channels earn nothing, and a rate of 0 turns voice off', async (t) => {
+  const { xp, pass, sits } = alone(t);
+  for (const channel of [idle, hidden]) {
+    sits(first, channel);
+    sits(second, channel);
+    await pass(3);
+  }
+  assert.deepEqual([xp(first), xp(second)], [0, 0]);
+  const off = alone(t, { xpPerVoiceMinute: 0 });
+  off.sits(first, lounge);
+  off.sits(second, lounge);
+  await off.pass(5);
+  assert.equal(off.xp(first), 0);
+});
+
+test('S23.3 each reward is given as its level is reached, two at once where two are passed, and none is taken away', async (t) => {
+  const rewards = [{ level: 1, roleId: bronze }, { level: 2, roleId: silver }, { level: 2, roleId: bronze }];
+  const one = alone(t, { rewards, xpPerVoiceMinute: 100 });
+  one.sits(first, lounge);
+  one.sits(second, lounge);
+  await one.pass(1);
+  assert.deepEqual(one.given, [[first, bronze], [second, bronze]]);
+  // 200 XP reaches no further level.
+  await one.pass(1);
+  assert.equal(one.given.length, 2);
+  await one.pass(1);
+  assert.deepEqual(one.given.slice(2).map((pair) => pair.join(' ')).sort(), [`${first} ${bronze}`, `${first} ${silver}`, `${second} ${bronze}`, `${second} ${silver}`]);
+  // Staying there gives nothing again.
+  await one.pass(1);
+  assert.equal(one.given.length, 6);
+  const both = alone(t, { rewards, xpPerMessage: 1000 });
+  await both.levels.onMessage({ guildId, authorId: third, channelId: lounge, parentId: null, at: 0 as Millis, system: false, bot: false, webhook: false } as never);
+  assert.deepEqual(both.given, [[third, bronze], [third, silver]]);
+});
+
+test('S23.4 a returning member is given the rewards of the levels reached, and a failure is noted once an hour', async (t) => {
+  const { levels, xp, pass, sits, given, notes, refuse, later } = alone(t, { rewards: [{ level: 1, roleId: bronze }, { level: 50, roleId: silver }], xpPerVoiceMinute: 100 });
+  sits(first, lounge);
+  sits(second, lounge);
+  await pass(2);
+  assert.equal(xp(first), 200);
+  given.length = 0;
+  await levels.onMemberJoined(guildId, first);
+  await levels.onMemberJoined(guildId, third);
+  assert.deepEqual(given, [[first, bronze]]);
+  refuse.add(bronze);
+  await levels.onMemberJoined(guildId, first);
+  await levels.onMemberJoined(guildId, second);
+  assert.equal(notes.length, 1);
+  later(3_600_000);
+  await levels.onMemberJoined(guildId, first);
+  assert.equal(notes.length, 2);
+  assert.deepEqual(given, [[first, bronze]]);
+});
+
+test('S23.4 S23.5 reward roles are set on the dashboard, given for voice time and given again to who comes back', async (t) => {
+  const bot = await running(t);
+  const { discord, person, change, said, xp } = bot;
+  const [botRole, low, top] = ['810', '801', '820'] as Snowflake[] as [Snowflake, Snowflake, Snowflake];
+  discord.rolePermissions.set(botRole, 1n << 28n);
+  for (const [id, name, position] of [[low, 'Regular', 5], [botRole, 'Bot', 10], [top, 'Top', 20]] as const) {
+    discord.extraRoles.push({ id, name, position, managed: false });
+    discord.dispatch('GUILD_ROLE_CREATE', { guild_id: discord.guildId, role: discord.role(id, name, position) });
+  }
+  discord.memberRoles.set(discord.botId, [discord.moderatorRole, botRole]);
+  discord.updateMember(discord.botId);
+  const at = `/api/servers/${discord.guildId}`;
+  const put = async (rewards: unknown[]) => {
+    const saved = ((await person.open(`${at}/settings`)).json() as { levels: { config: object; revision: number } }).levels;
+    return person.open(`${at}/settings/levels`, { method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' }, body: { enabled: true, config: { ...saved.config, rewards }, revision: saved.revision } });
+  };
+  const above = await put([{ level: 1, roleId: top }]);
+  assert.equal(above.status, 409, above.text);
+  assert.match(above.text, /botOutranked/);
+  // Somebody who may manage the server, but whose own role ranks below the one chosen.
+  discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | (1n << 5n) | (1n << 28n));
+  discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  const lower = browser(bot);
+  await lower.signIn(discord.moderator);
+  const saved = ((await lower.open(`${at}/settings`)).json() as { levels: { config: object; revision: number } }).levels;
+  const outranked = await lower.open(`${at}/settings/levels`, { method: 'PUT', headers: { origin: 'http://localhost:8080', 'content-type': 'application/json' }, body: { enabled: true, config: { ...saved.config, rewards: [{ level: 1, roleId: low }] }, revision: saved.revision } });
+  assert.equal(outranked.status, 403, outranked.text);
+  assert.match(outranked.text, /your highest role/);
+  const many = await put(Array.from({ length: 51 }, (_, level) => ({ level: level + 1, roleId: low })));
+  assert.equal(many.status, 400, many.text);
+  await change({ rewards: [{ level: 1, roleId: low }], xpPerVoiceMinute: 100 });
+  const page = await openPage(t, person, `#/servers/${discord.guildId}`);
+  const chosen = () => page.all((one) => one.attributes.get('name') === 'rewardRole').map((one) => one.value);
+  await until('the reward on the dashboard', () => chosen().includes(low));
+  await page.button('Add a reward').click();
+  assert.deepEqual(chosen(), [low, '']);
+  await page.all((one) => one.tag === 'button' && one.text === 'Remove')[1]!.click();
+  assert.deepEqual(chosen(), [low]);
+  discord.inVoice(ann, discord.channelId);
+  discord.inVoice(bea, discord.channelId);
+  // Someone who is not a person is no company, and earns nothing.
+  discord.inVoice('601' as Snowflake, discord.channelId, { bot: true });
+  /** Lets minutes of Discord's clock go by; a command tells the bot what time it is. */
+  const minutes = async (count: number) => {
+    for (let minute = 0; minute < count; minute++) {
+      discord.advance(60_000);
+      await said(owner, 'rank');
+      await new Promise((done) => setTimeout(done, 60));
+    }
+  };
+  await minutes(2);
+  await until('the reward of both', () => [ann, bea].every((who) => discord.memberRoles.get(who)?.includes(low)));
+  assert.equal((await xp())['601'], undefined);
+  discord.leave(ann);
+  discord.memberRoles.set(ann, []);
+  discord.join(ann);
+  await until('the reward again', () => discord.memberRoles.get(ann)?.includes(low));
+  // Who is in a voice channel already is known after a restart too.
+  const before = (await xp())[bea]!;
+  await bot.stop();
+  await bot.start();
+  await bot.signInAgain();
+  await minutes(3);
+  await until('voice time to be counted after a restart', async () => (await xp())[bea]! > before);
 });

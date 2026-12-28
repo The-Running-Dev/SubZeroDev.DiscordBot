@@ -14,7 +14,7 @@ import { channelView, memberView, Picture, rolesView, userName } from './picture
 import type { Purpose } from './refusals.ts';
 import { createRest, type Limits, type Send } from './rest.ts';
 import { bodyOf, snapshotOf } from './snapshot.ts';
-import type { ChannelSnapshot, DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView } from './views.ts';
+import type { ChannelSnapshot, DiscordError, FreshChannel, GuildView, MemberView, MessageView, OutgoingMessage, ThreadView, VoicePresence } from './views.ts';
 
 export type ThreadSet = 'active' | 'archivedPublic' | 'archivedPrivate';
 /** Only the letters and digits of a name. */
@@ -112,6 +112,8 @@ export interface DiscordEvents {
   messageDeleted: { guildId: GuildId; channelId: ChannelId; messageIds: MessageId[] };
   /** Never the bot's own, nor another bot's putting one on. `emoji` is one character, or `<:name:id>`. */
   reactionChanged: { guildId: GuildId; channelId: ChannelId; messageId: MessageId; userId: UserId; emoji: string; added: boolean };
+  /** Someone who is not a bot joined, left or changed voice channel. After connecting, each who is in one is told again. */
+  voicePresence: VoicePresence;
   interaction: InteractionView;
 }
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
@@ -245,7 +247,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   const sessions = new Map<number, SessionInfo | null>();
   let stopping = false;
   const gateway = new WebSocketManager({
-    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers | GatewayIntentBits.GuildMessages | GatewayIntentBits.GuildMessageReactions, rest,
+    token, intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers | GatewayIntentBits.GuildMessages | GatewayIntentBits.GuildMessageReactions | GatewayIntentBits.GuildVoiceStates, rest,
     // The library waits a moment before it replaces a dropped connection, and `destroy` does nothing during that wait.
     // It asks for the session right before connecting, so not answering is what keeps a stopped bot from connecting again.
     retrieveSessionInfo: (shard) => (stopping ? new Promise<never>(() => {}) : (sessions.get(shard) ?? null)),
@@ -254,7 +256,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
   const picture = new Picture();
   const firstTime = createRepeatFilter();
   let answeredPublicly: ReadonlySet<string> = new Set();
-  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messagePosted: [], messageDeleted: [], reactionChanged: [], interaction: [] };
+  const handlers: Handlers = { refused: [], ready: [], guildJoined: [], guildRemoved: [], memberJoined: [], memberLeft: [], memberPassedScreening: [], messagePosted: [], messageDeleted: [], reactionChanged: [], voicePresence: [], interaction: [] };
   /** Who joined and has not yet agreed to the rules, as "server user". */
   const screening = new Set<string>();
   let self = '';
@@ -328,7 +330,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
 
   function dispatch(event: GatewayDispatchPayload, shard: number): void {
     if (!firstTime(event, shard)) return;
-    picture.apply(event);
+    for (const moved of picture.apply(event)) emit('voicePresence', moved);
     if (event.t === GatewayDispatchEvents.Ready) {
       applicationId = event.d.application.id as Snowflake;
       self = event.d.user.id;

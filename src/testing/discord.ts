@@ -325,6 +325,16 @@ export class FakeDiscord {
     this.dispatch('GUILD_MEMBER_ADD', { guild_id: this.guildId, user: { id: user, username: 'handle', global_name: name, bot }, roles: [], joined_at: joinedAt, pending });
   }
 
+  /** Who is in a voice channel. The bot is told of each move, and of all of them when it connects. */
+  readonly voice = new Map<Snowflake, { channelId: Snowflake; bot: boolean }>();
+
+  /** Somebody joins a voice channel, moves to another, or with `null` leaves. The same place again is a change such as muting. */
+  inVoice(user: Snowflake, channelId: Snowflake | null, { bot = false } = {}): void {
+    if (channelId === null) this.voice.delete(user);
+    else this.voice.set(user, { channelId, bot });
+    this.dispatch('VOICE_STATE_UPDATE', { guild_id: this.guildId, user_id: user, channel_id: channelId, member: { user: { id: user, username: 'handle', bot }, roles: this.memberRoles.get(user) ?? [] } });
+  }
+
   /** Discord tells the bot no more when someone is kicked or banned than when they leave. */
   leave(user: Snowflake, { name = 'Newcomer', bot = false } = {}): void {
     this.memberRoles.delete(user);
@@ -427,11 +437,17 @@ export class FakeDiscord {
     return this.api.replace('http', 'ws').replace('/api', '');
   }
 
+  /** Only the first server here has anyone in voice channels. */
+  #inVoice(id: Snowflake): [Snowflake, { channelId: Snowflake; bot: boolean }][] {
+    return id === this.guildId ? [...this.voice] : [];
+  }
+
   #guild(id: Snowflake): object {
     return {
       id, name: 'Server', owner_id: '700', member_count: this.memberCount, ...this.server,
       roles: this.#roles(id),
-      channels: this.#channelsOf(id), threads: this.threads.filter((one) => this.#serverOf(one.parentId) === id && !one.archived).map((one) => this.#threadStub(one)), members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }],
+      channels: this.#channelsOf(id), threads: this.threads.filter((one) => this.#serverOf(one.parentId) === id && !one.archived).map((one) => this.#threadStub(one)), members: [{ user: { id: this.botId }, roles: this.memberRoles.get(this.botId) }, ...this.#inVoice(id).map(([user, { bot }]) => ({ user: { id: user, username: 'handle', bot }, roles: this.memberRoles.get(user) ?? [] }))],
+      voice_states: this.#inVoice(id).map(([user, { channelId }]) => ({ user_id: user, channel_id: channelId })),
     };
   }
 

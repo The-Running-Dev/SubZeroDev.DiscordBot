@@ -347,7 +347,7 @@ Acceptance:
 Out of scope: voice time, rewards, rank images
 
 ## S23 — XP for voice time, and roles as rewards
-Status: todo
+Status: done
 Delivers: Time in voice channels earns XP, and members get chosen roles at chosen levels.
 Touches: discord, settings, levels, web, app
 Depends on: S22
