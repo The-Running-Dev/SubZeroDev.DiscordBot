@@ -5,7 +5,7 @@ import { type ChannelId, type EntityId, type GuildId, type MessageId, type Milli
 export interface StoredFilter {
   /** The newest that match the rest. */
   lastN?: number;
-  authorId?: UserId; authorKind?: 'bots' | 'people'; before?: Millis; after?: Millis; keepPinned: boolean;
+  authorId?: UserId | 'erased'; authorKind?: 'bots' | 'people'; before?: Millis; after?: Millis; keepPinned: boolean;
 }
 export type StoredFailure =
   | { code: 'forbidden'; capability: (typeof capabilities)[number] }
@@ -89,13 +89,17 @@ export interface ClearQueries {
   /** An end is final: a channel that has ended is never changed again, and neither is the status of a clear that has. */
   saveTarget(target: TargetRow): void;
   setStatus(id: EntityId, status: ClearStatus, finishedAt: Millis | null): void;
+  /** A person's ID goes from the clears that have ended. An unfinished one notes it, and loses it when it ends. */
+  eraseMember(user: UserId, guild: GuildId | null): void;
+  /** Only in the transaction that ends the clear: takes out the IDs that were noted, and answers them. */
+  finishErasures(id: EntityId): UserId[];
   setProgress(id: EntityId, channel: ChannelId, message: MessageId | null): void;
   requestCancel(id: EntityId, at: Millis): void;
 }
 
 const filterParts: Record<keyof StoredFilter, (value: unknown) => boolean> = {
   lastN: (value) => Number.isSafeInteger(value) && (value as number) >= 1,
-  authorId: (value) => typeof value === 'string' && parseSnowflake(value) !== null,
+  authorId: (value) => value === 'erased' || (typeof value === 'string' && parseSnowflake(value) !== null),
   authorKind: (value) => value === 'bots' || value === 'people',
   before: Number.isSafeInteger, after: Number.isSafeInteger,
   keepPinned: (value) => typeof value === 'boolean',
@@ -186,7 +190,35 @@ export function clearQueries(db: DatabaseSync): ClearQueries {
       t.clearId, t.position);
   };
 
+  const theirs = "(requested_by = ?1 OR json_extract(filter, '$.authorId') = ?1) AND (?2 IS NULL OR guild_id = ?2)";
+  const noteErasure = db.prepare(`UPDATE clear SET erase_on_finish = json_insert(coalesce(erase_on_finish, '[]'), '$[#]', ?1)
+    WHERE finished_at IS NULL AND ${theirs} AND NOT EXISTS (SELECT 1 FROM json_each(coalesce(erase_on_finish, '[]')) WHERE value = ?1)`);
+  const blankRequester = db.prepare('UPDATE clear SET requested_by = NULL WHERE requested_by = ?1 AND (?2 IS NULL OR guild_id = ?2) AND finished_at IS NOT NULL');
+  // The filter keeps naming an author, one that matches nobody: without it, it would read as broader than what was asked.
+  const blankAuthor = db.prepare(`UPDATE clear SET filter = json_set(filter, '$.authorId', 'erased')
+    WHERE json_extract(filter, '$.authorId') = ?1 AND (?2 IS NULL OR guild_id = ?2) AND finished_at IS NOT NULL`);
+  const noted = db.prepare('SELECT erase_on_finish FROM clear WHERE id = ?');
+  const blankOne = [
+    'UPDATE clear SET requested_by = NULL WHERE id = ?1 AND requested_by = ?2',
+    "UPDATE clear SET filter = json_set(filter, '$.authorId', 'erased') WHERE id = ?1 AND json_extract(filter, '$.authorId') = ?2",
+  ].map((sql) => db.prepare(sql));
+  const allNoted = db.prepare('UPDATE clear SET erase_on_finish = NULL WHERE id = ?');
   return {
+    eraseMember(user, guild) {
+      noteErasure.run(user, guild);
+      blankRequester.run(user, guild);
+      blankAuthor.run(user, guild);
+    },
+    finishErasures(id) {
+      const text = noted.get(id)?.erase_on_finish;
+      if (typeof text !== 'string') return [];
+      const list: unknown = JSON.parse(text);
+      if (!Array.isArray(list)) throw new Error('clear.erase_on_finish does not match its schema');
+      const users = list.map((value) => readId(value) as string as UserId);
+      for (const user of users) for (const statement of blankOne) statement.run(id, user);
+      allNoted.run(id);
+      return users;
+    },
     saveTarget,
     prune(endedBefore) {
       prune.run(endedBefore);

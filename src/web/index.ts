@@ -17,7 +17,7 @@ import { createXpRoute } from './xp.ts';
 
 export interface WebNeeds {
   identity: Identity;
-  servers: Pick<Servers, 'permissionReport'>;
+  servers: Pick<Servers, 'permissionReport' | 'myData' | 'eraseMyData'>;
   access: Access;
   settings: Pick<Settings, 'view' | 'change'>;
   journal: Pick<Journal, 'list'>;
@@ -63,6 +63,7 @@ export function createWeb({ identity, servers, access, settings, journal, cleari
     '/permissions.js': { type: 'text/javascript', body: file('permissions.js') },
     '/moderation.js': { type: 'text/javascript', body: file('moderation.js') },
     '/selfroles.js': { type: 'text/javascript', body: file('selfroles.js') },
+    '/my-data.js': { type: 'text/javascript', body: file('my-data.js') },
     '/dashboard.css': { type: 'text/css', body: file('dashboard.css') },
   };
 
@@ -150,6 +151,25 @@ export function createWeb({ identity, servers, access, settings, journal, cleari
     const visible = await access.visibleGuilds(session.userId, session.guildIds);
     const servers = visible.map((id) => ({ id, name: discord.guild(id)?.name ?? '' })).sort((a, b) => a.name.localeCompare(b.name));
     json(call, 200, { userId: session.userId, servers, inviteLink: inviteLink() });
+  }
+
+  // What a person's own data needs is a session and nothing else: they may have left every server the bot is in.
+  function myData(call: Call): void {
+    const session = signedIn(call);
+    if (!session) return;
+    const held = servers.myData(session.userId).map((one) => ({ ...one, name: discord.guild(one.guildId)?.name ?? null }));
+    json(call, 200, { servers: held });
+  }
+
+  /** `id` is the one server, or null for all of them, which signs the person out too. */
+  async function eraseMyData(call: Call, id: string | null): Promise<void> {
+    const session = signedIn(call);
+    if (!session) return;
+    const guild = id === null ? null : parseSnowflake(id) as GuildId | null;
+    if (id !== null && guild === null) return notFound(call);
+    const erased = await servers.eraseMyData(session.userId, guild);
+    if (!erased.ok) return refuse(call, 503, 'notWritable', 'Nothing can be saved right now, so nothing was deleted. Try again in a moment.');
+    send(call, 204, 'text/plain', '', guild === null ? { 'set-cookie': cookie(sessionCookie, '', 0) } : {});
   }
 
   /** Runs `work` for a signed-in person on a server they were in at sign-in; anything else is answered here. */
@@ -311,6 +331,8 @@ export function createWeb({ identity, servers, access, settings, journal, cleari
       const feature = features.find((one) => one === part);
       return feature === undefined ? notFound(call) : inServer(call, server, (actor) => saveSettings(call, actor, feature));
     }
+    const [, dataIn] = /^\/api\/me\/data\/([^/]+)$/.exec(path) ?? [];
+    if (method === 'DELETE' && (path === '/api/me/data' || dataIn !== undefined)) return eraseMyData(call, dataIn ?? null);
     if (!read) return notFound(call);
     if (path === '/') return page(call, 200);
     const asset = Object.hasOwn(assets, path) ? assets[path] : undefined;
@@ -319,6 +341,7 @@ export function createWeb({ identity, servers, access, settings, journal, cleari
     if (path === '/auth/callback') return callback(call);
     if (path === '/api/about') return json(call, 200, { version, sourceUrl, inviteLink: inviteLink() });
     if (path === '/api/me') return me(call);
+    if (path === '/api/me/data') return myData(call);
     if (server !== undefined && part === undefined) {
       if (section === undefined) return inServer(call, server, (actor, guild) => showServer(call, actor, guild));
       const shown = section === 'settings' ? showSettings : section === 'log' ? showLog : section === 'permissions' ? showPermissions : showLeaderboard;

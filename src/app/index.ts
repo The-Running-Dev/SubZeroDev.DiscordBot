@@ -91,7 +91,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const servers = createServers({ store, clearing, schedules, discord, access, settings: featureSettings, roles, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
+  const servers = createServers({ store, clearing, schedules, journal, moderation, levels, identity, discord, access, settings: featureSettings, roles, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
   const web = createWeb({ identity, servers, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
@@ -161,7 +161,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     counting.add(made);
   }
 
-  registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, servers, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
   discord.on('reactionChanged', (e) => roles.onReaction(e));
   discord.on('messagePosted', (e) => levels.onMessage(e));
   discord.on('voicePresence', async (e) => levels.onVoicePresence(e));

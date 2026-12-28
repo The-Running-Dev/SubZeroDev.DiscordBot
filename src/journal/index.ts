@@ -1,5 +1,5 @@
 import type { Access, AccessError } from '../access/index.ts';
-import { type Actor, type ChannelId, type EntityId, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result } from '../core/index.ts';
+import { type Actor, type ChannelId, type EntityId, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type UserId } from '../core/index.ts';
 import { type DiscordClient, fitMessage } from '../discord/index.ts';
 import type { Settings } from '../settings/index.ts';
 import { isNotWritable, type LogRow, type Store, type Tx } from '../store/index.ts';
@@ -18,6 +18,8 @@ export interface Journal {
   postPending(now: Millis): Promise<void>;
   /** Removes entries over 90 days old. */
   prune(now: Millis): void;
+  /** Takes a person's ID out of the entries, of one server or of all. */
+  eraseMember(tx: Tx, user: UserId, guild: GuildId | null): void;
 }
 
 const day = 86_400_000;
@@ -106,6 +108,9 @@ export function createJournal({ access, discord, settings, store, log }: {
   }
 
   return {
+    eraseMember(tx, user, guild) {
+      tx.log.eraseMember(user, guild);
+    },
     add(tx, guild, { kind, summary, details: fields }) {
       const now = discord.serverTime();
       const id = newEntityId(now);

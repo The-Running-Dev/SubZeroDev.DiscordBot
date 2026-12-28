@@ -34,6 +34,8 @@ export interface ModerationQueries {
   voidWarning(guild: GuildId, id: EntityId, at: Millis, by: UserId): boolean;
   /** How many of the member's warnings count. */
   activeWarnings(guild: GuildId, member: UserId): number;
+  /** Deletes a person's records and takes their ID off the ones they acted on. Pending unbans stay. */
+  eraseMember(user: UserId, guild: GuildId | null): void;
   /** Removes a record that says nothing a later one will not. */
   forget(id: EntityId): void;
   /** Whether a ban record of the member carries this reference: the last characters of its ID. */
@@ -76,7 +78,15 @@ export function moderationQueries(db: DatabaseSync): ModerationQueries {
     guildId: row.guild_id as GuildId, memberId: row.member_id as UserId, actionId: row.action_id as EntityId | null, banRef: row.ban_ref as string,
     dueAt: row.due_at as Millis, attempts: row.attempts as number, nextAttemptAt: row.next_attempt_at as Millis,
   });
+  const erase = [
+    'DELETE FROM moderation_action WHERE member_id = ?1',
+    'UPDATE moderation_action SET actor_id = NULL WHERE actor_id = ?1',
+    'UPDATE moderation_action SET voided_by = NULL WHERE voided_by = ?1',
+  ].map((sql) => db.prepare(`${sql} AND (?2 IS NULL OR guild_id = ?2)`));
   return {
+    eraseMember(user, guild) {
+      for (const statement of erase) statement.run(user, guild);
+    },
     due: (guild, member) => {
       const row = waiting.get(guild, member);
       return row && action(row);

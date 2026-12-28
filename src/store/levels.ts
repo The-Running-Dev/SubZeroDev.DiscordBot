@@ -15,6 +15,7 @@ export interface LevelQueries {
   /** Adds the change to what the member has, stopping at zero, and answers the new total. */
   correct(guild: GuildId, user: UserId, change: number): number;
   xp(guild: GuildId, user: UserId): number;
+  eraseMember(user: UserId, guild: GuildId | null): void;
   /** Null for someone who has no XP here. */
   standing(guild: GuildId, user: UserId): XpRow | null;
   /** Those with XP, most first and then by member ID, after the given rank. */
@@ -43,7 +44,11 @@ export function levelQueries(db: DatabaseSync): LevelQueries {
   const ranked = `SELECT user_id, xp, row_number() OVER (ORDER BY ${order}) AS rank FROM member_xp WHERE guild_id = ? AND xp > 0`;
   const one = db.prepare(`SELECT * FROM (${ranked}) WHERE user_id = ?`);
   const page = db.prepare(`SELECT * FROM (${ranked}) WHERE rank > ? ORDER BY rank LIMIT ?`);
+  const forget = db.prepare('DELETE FROM member_xp WHERE user_id = ?1 AND (?2 IS NULL OR guild_id = ?2)');
   return {
+    eraseMember(user, guild) {
+      forget.run(user, guild);
+    },
     creditMessage(guild, user, amount, at, cooldownMs) {
       const row = credit.get(guild, user, amount, at, cooldownMs);
       return row ? (row.xp as number) : null;

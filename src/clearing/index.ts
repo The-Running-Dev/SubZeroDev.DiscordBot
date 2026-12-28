@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { Access, AccessError } from '../access/index.ts';
-import {
+import { inFlight,
   type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type Snowflake, snowflakeAt, type UserId,
 } from '../core/index.ts';
 import { channelsOf, type DiscordClient } from '../discord/index.ts';
@@ -106,6 +106,10 @@ export interface Clearing {
    * If the change cannot be saved, the caller has to try again.
    */
   cancelAll(tx: Tx, guild: GuildId, why: 'botRemoved' | 'featureOff'): void;
+  /** Takes a person's ID off the server's clears, or off every server's. Unfinished ones lose it when they end. */
+  eraseMember(tx: Tx, user: UserId, guild: GuildId | null): void;
+  /** What is under way that would save something about this person; null for nothing. */
+  settling(user: UserId): Promise<unknown> | null;
   /** Removes clears that ended over 90 days ago. */
   prune(now: Millis): void;
   /** Does the deleting: takes up unfinished clears again, and returns after `signal` aborts. */
@@ -298,6 +302,61 @@ export function createClearing(parts: ClearingParts): Clearing {
     ];
   }
 
+  const underway = inFlight();
+
+  async function confirmed(actor: Actor, previewId: EntityId, confirmation: Confirmation, progress?: ProgressPlace): Promise<Result<ClearView, AccessError | ClearingError>> {
+    // Nothing may wait before these lines: they fix the moment of confirming and use the preview up.
+    const now = discord.serverTime();
+    const made = previews.get(previewId);
+    if (made && (made.guildId !== actor.guildId || made.userId !== actor.userId)) return fail({ module: 'clearing', code: 'notFound' });
+    previews.delete(previewId);
+    if (!made || made.preview.expiresAt <= now) return fail({ module: 'clearing', code: 'previewExpired' });
+
+    // Threads that the preview promised to leave alone stay, even if the person may delete them by now.
+    const checked = await Promise.all(made.preview.channels.map((c) => clearable(actor, c.id, made.preview.method, !c.threadsKept)));
+    const refusals = checked.flatMap((c) => (c.ok ? [] : [c]));
+    const refusal = refusals.find((r) => isAboutAll(r.error)) ?? (checked.length === 1 ? refusals[0] : undefined);
+    if (refusal) return refusal;
+    if (refusals.length === checked.length) return fail({ module: 'clearing', code: 'nothingToClear' });
+    // A message posted in a thread would be newer than the clear, and so keep a thread that is meant to go.
+    const progressChannelId = progress && discord.guild(actor.guildId)?.channels.has(progress.channelId) ? progress.channelId : null;
+    const clear: ClearRow = {
+      id: newEntityId(now), guildId: actor.guildId, requestedBy: actor.userId, source: actor.via, method: made.preview.method,
+      filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
+      finishedAt: null, progressChannelId, progressMessageId: null, scheduleId: null,
+    };
+    // Nothing may wait between this and the saving, or a clear could slip past a switch-off that has just cancelled the others.
+    if (switchedOff(actor.guildId)) return off;
+    const inserted = saving((tx): Result<TargetRow[], ClearingError> => {
+      if (fullServer(tx, clear.guildId)) return tooMany(mostUnfinished);
+      const rows: TargetRow[] = [];
+      let busy: Result<never, ClearingError> | null = null;
+      for (const channel of checked) {
+        if (!channel.ok) continue;
+        const { id, name, kind, threadsKept } = channel.value;
+        // Another clear can have taken it while the other channels were being checked.
+        const clearId = tx.clears.holding(id);
+        if (clearId !== null) {
+          busy = fail({ module: 'clearing', code: 'channelBusy', channelId: id, clearId });
+          continue;
+        }
+        const includeThreads = kind !== 'voice' && !threadsKept;
+        rows.push(targetOf(clear, rows.length, id, name, kind, includeThreads));
+      }
+      if (rows.length === 0 && busy) return busy;
+      // It is missing if the database could not be written when the bot joined.
+      tx.guilds.ensure(clear.guildId, now);
+      tx.clears.insert(clear, rows);
+      return ok(rows);
+    });
+    if (!inserted.ok) return inserted;
+    if (!inserted.value.ok) return inserted.value;
+    const rows = inserted.value.value;
+    log('info', 'clear.started', { clearId: clear.id, guildId: clear.guildId, channels: rows.length, dropped: checked.length - rows.length, confirmation });
+    engine.add(clear.id, progress);
+    return ok(viewOf(clear, rows));
+  }
+
   return {
     async preview(actor, request, withCount) {
       if (switchedOff(actor.guildId)) return off;
@@ -333,58 +392,16 @@ export function createClearing(parts: ClearingParts): Clearing {
       return ok(preview);
     },
 
-    async start(actor, previewId, confirmation, progress) {
-      // Nothing may wait before these lines: they fix the moment of confirming and use the preview up.
-      const now = discord.serverTime();
-      const made = previews.get(previewId);
-      if (made && (made.guildId !== actor.guildId || made.userId !== actor.userId)) return fail({ module: 'clearing', code: 'notFound' });
-      previews.delete(previewId);
-      if (!made || made.preview.expiresAt <= now) return fail({ module: 'clearing', code: 'previewExpired' });
-
-      // Threads that the preview promised to leave alone stay, even if the person may delete them by now.
-      const checked = await Promise.all(made.preview.channels.map((c) => clearable(actor, c.id, made.preview.method, !c.threadsKept)));
-      const refusals = checked.flatMap((c) => (c.ok ? [] : [c]));
-      const refusal = refusals.find((r) => isAboutAll(r.error)) ?? (checked.length === 1 ? refusals[0] : undefined);
-      if (refusal) return refusal;
-      if (refusals.length === checked.length) return fail({ module: 'clearing', code: 'nothingToClear' });
-      // A message posted in a thread would be newer than the clear, and so keep a thread that is meant to go.
-      const progressChannelId = progress && discord.guild(actor.guildId)?.channels.has(progress.channelId) ? progress.channelId : null;
-      const clear: ClearRow = {
-        id: newEntityId(now), guildId: actor.guildId, requestedBy: actor.userId, source: actor.via, method: made.preview.method,
-        filter: made.preview.filter, cutoffId: snowflakeAt(now), confirmation, status: 'queued', createdAt: now, cancelRequestedAt: null,
-        finishedAt: null, progressChannelId, progressMessageId: null, scheduleId: null,
-      };
-      // Nothing may wait between this and the saving, or a clear could slip past a switch-off that has just cancelled the others.
-      if (switchedOff(actor.guildId)) return off;
-      const inserted = saving((tx): Result<TargetRow[], ClearingError> => {
-        if (fullServer(tx, clear.guildId)) return tooMany(mostUnfinished);
-        const rows: TargetRow[] = [];
-        let busy: Result<never, ClearingError> | null = null;
-        for (const channel of checked) {
-          if (!channel.ok) continue;
-          const { id, name, kind, threadsKept } = channel.value;
-          // Another clear can have taken it while the other channels were being checked.
-          const clearId = tx.clears.holding(id);
-          if (clearId !== null) {
-            busy = fail({ module: 'clearing', code: 'channelBusy', channelId: id, clearId });
-            continue;
-          }
-          const includeThreads = kind !== 'voice' && !threadsKept;
-          rows.push(targetOf(clear, rows.length, id, name, kind, includeThreads));
-        }
-        if (rows.length === 0 && busy) return busy;
-        // It is missing if the database could not be written when the bot joined.
-        tx.guilds.ensure(clear.guildId, now);
-        tx.clears.insert(clear, rows);
-        return ok(rows);
-      });
-      if (!inserted.ok) return inserted;
-      if (!inserted.value.ok) return inserted.value;
-      const rows = inserted.value.value;
-      log('info', 'clear.started', { clearId: clear.id, guildId: clear.guildId, channels: rows.length, dropped: checked.length - rows.length, confirmation });
-      engine.add(clear.id, progress);
-      return ok(viewOf(clear, rows));
+    start(actor, previewId, confirmation, progress) {
+      // A deletion of their data waits for this: a clear that is saved after it would keep the ID.
+      const author = previews.get(previewId)?.preview.filter.authorId;
+      return underway.during([actor.userId, author === 'erased' ? undefined : author], () => confirmed(actor, previewId, confirmation, progress));
     },
+
+    eraseMember(tx, user, guild) {
+      tx.clears.eraseMember(user, guild);
+    },
+    settling: (user) => underway.settling(user),
 
     startScheduled(tx, guild, schedule, channels, filter) {
       if (switchedOff(guild) || fullServer(tx, guild)) return null;
@@ -483,7 +500,9 @@ export function createClearing(parts: ClearingParts): Clearing {
         const targets = found.targets.map((target): TargetRow => (isLeft(target) ? { ...target, state: 'cancelled', failure: { code: why }, snapshot: null } : target));
         for (const target of targets) tx.clears.saveTarget(target);
         tx.clears.setStatus(id, 'cancelled', now);
-        journal.add(tx, guild, clearEntry({ ...found.clear, status: 'cancelled' }, targets));
+        const erased = tx.clears.finishErasures(id);
+        const requestedBy = found.clear.requestedBy !== null && erased.includes(found.clear.requestedBy) ? null : found.clear.requestedBy;
+        journal.add(tx, guild, clearEntry({ ...found.clear, requestedBy, status: 'cancelled' }, targets));
         // Nobody can bring that message up to date any more.
         if (found.clear.progressChannelId !== null) tx.clears.setProgress(id, found.clear.progressChannelId, null);
         log('info', 'clear.cancelledForServer', { clearId: id, guildId: guild, why });

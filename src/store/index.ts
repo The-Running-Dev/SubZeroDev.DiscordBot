@@ -4,6 +4,7 @@ import { fail, type GuildId, type Millis, ok, type Result } from '../core/index.
 import { type ClearQueries, clearQueries } from './clears.ts';
 import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies, sqliteCode } from './copies.ts';
 import { type LevelQueries, levelQueries } from './levels.ts';
+import { type MemberDataQueries, memberDataQueries } from './member-data.ts';
 import { type LogQueries, logQueries } from './log.ts';
 import { type ModerationQueries, moderationQueries } from './moderation.ts';
 import { type ScheduleQueries, scheduleQueries } from './schedules.ts';
@@ -16,6 +17,7 @@ export type { ClearRow, ClearStatus, StoredFailure, StoredFilter, StoredSnapshot
 
 export { type BackupError, backUp, newestCopy } from './copies.ts';
 export type { XpRow } from './levels.ts';
+export type { HeldData } from './member-data.ts';
 export type { LogRow } from './log.ts';
 export type { ActionKind, ActionRow, ActionState, PendingUnban, StoredAction } from './moderation.ts';
 export type { ScheduleRow, StoredRepeat } from './schedules.ts';
@@ -48,6 +50,7 @@ export interface Tx {
   moderation: ModerationQueries;
   selfRoles: SelfRoleQueries;
   levels: LevelQueries;
+  members: MemberDataQueries;
 }
 
 export interface Store {
@@ -141,6 +144,7 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
     moderation: moderationQueries(database),
     selfRoles: selfRoleQueries(database),
     levels: levelQueries(database),
+    members: memberDataQueries(database),
   };
   const transaction = <T>(work: () => T, begin = 'BEGIN IMMEDIATE'): T => {
     database.exec(begin);

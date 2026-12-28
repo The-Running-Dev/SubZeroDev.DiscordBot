@@ -452,7 +452,10 @@ export function createEngine(parts: ClearingParts): Engine {
       for (const each of isLast ? targets : [target]) tx.clears.saveTarget(each);
       if (!isLast) return;
       tx.clears.setStatus(clear.id, clear.status, clear.finishedAt);
-      if (!(clear.source === 'schedule' && ranForNothing(targets))) journal.add(tx, clear.guildId, clearEntry(clear, targets));
+      // Read here: the person may have deleted their data since the clear was read.
+      const erased = tx.clears.finishErasures(clear.id);
+      const requestedBy = clear.requestedBy !== null && erased.includes(clear.requestedBy) ? null : clear.requestedBy;
+      if (!(clear.source === 'schedule' && ranForNothing(targets))) journal.add(tx, clear.guildId, clearEntry({ ...clear, requestedBy }, targets));
     }, signal);
     if (!saved) return false;
     log('info', 'clear.ended', {
