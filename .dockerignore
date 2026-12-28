@@ -4,5 +4,6 @@
 !package-lock.json
 !LICENSE
 !src
+!tools/list-parts.ts
 src/testing
 **/*.test.ts

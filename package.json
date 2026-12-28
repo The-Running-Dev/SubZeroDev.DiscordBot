@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings",
     "check:boundaries": "node tools/check-boundaries.ts",
+    "build:release": "node tools/build-release.ts",
     "check:image": "docker build --tag subzerodev-discordbot . && docker run --rm --env DISCORD_TOKEN=x --env DISCORD_CLIENT_SECRET=x --env PUBLIC_URL=http://localhost:8080 subzerodev-discordbot check",
     "test": "node --test \"src/**/*.test.ts\" \"tools/**/*.test.ts\""
   },
