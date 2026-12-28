@@ -417,7 +417,7 @@ Acceptance:
 Out of scope: alerts, stored history, a page in the dashboard
 
 ## S28 — A package anyone can install
-Status: todo
+Status: done
 Delivers: Each release is one image for ordinary and ARM servers, with instructions and a list of its parts and their licences.
 Touches: app, the container image, the Compose file, the release build, the documentation
 Depends on: S3, S25, S26, S27

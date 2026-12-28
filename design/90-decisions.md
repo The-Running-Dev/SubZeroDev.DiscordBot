@@ -472,6 +472,11 @@ Context: A person may ask to delete their data for every server, and the request
 Chosen: Only the logs of servers that held something about them say that a member deleted their data.
 Rejected: **Every server the bot has** — most never held anything about the person, and the entry would be noise there.
 
+### 2026-12-28 — Which licences the image build judges
+Context: The image holds the bot, Node.js, the bot's npm packages and the base image's Debian packages, some under licences such as GPL-2.0-only that could not be part of an AGPL-3.0 program.
+Chosen: The build judges the fit of what the bot's program is built from (Node.js and the npm packages). Debian's packages are listed with their licences and must each have a licence file; they are separate programs that lie beside the bot's.
+Rejected: **Judging every package** — no Debian base image would pass. **A base image without a system** — a large change to how the bot is built and checked, for no change to what the bot's licence covers.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.
