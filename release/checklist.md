@@ -12,12 +12,12 @@ Start with an empty data volume: a clear left unfinished in old data goes on, an
 ```sh
 npm ci
 npm run build:release
-export COMPOSE_FILE=compose.release.yaml BOT_IMAGE=subzerodev-discordbot:0.0.0-amd64
+export COMPOSE_FILE=compose.release.yaml BOT_IMAGE=subzerodev-discordbot:1.0.0-amd64
 docker compose up -d
 ```
 
-Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM machine. In PowerShell, set the two with
-`$env:COMPOSE_FILE = 'compose.release.yaml'` and `$env:BOT_IMAGE = 'subzerodev-discordbot:0.0.0-amd64'` instead of the
+Use `arm64` in place of `amd64` on an ARM machine, and for a later release its version in place of `1.0.0`. In PowerShell, set the two with
+`$env:COMPOSE_FILE = 'compose.release.yaml'` and `$env:BOT_IMAGE = 'subzerodev-discordbot:1.0.0-amd64'` instead of the
 `export` line. Do every step below in that same shell: elsewhere `docker compose` runs the image built from source.
 
 ## Clearing
@@ -368,12 +368,12 @@ Search the history, the image and the log of this run. `--env` also looks for yo
 
 | Step | Do | Expect | Result |
 | --- | --- | --- | --- |
-| 39.1 | `docker compose logs bot > bot-2.log`, then `node tools/find-secrets.ts --env .env --text "that sentence" --history --image subzerodev-discordbot:0.0.0-amd64 bot-1.log bot-2.log`, with the sentence of 30.1, and `node tools/find-secrets.ts --env .env --image subzerodev-discordbot:0.0.0-arm64` | Both end without `FOUND` |  |
+| 39.1 | `docker compose logs bot > bot-2.log`, then `node tools/find-secrets.ts --env .env --text "that sentence" --history --image subzerodev-discordbot:1.0.0-amd64 bot-1.log bot-2.log`, with the sentence of 30.1, and `node tools/find-secrets.ts --env .env --image subzerodev-discordbot:1.0.0-arm64` | Both end without `FOUND` |  |
 
 ## After publishing
 
-Set `version` in `package.json` (`npm version 1.0.0 --no-git-tag-version`), merge it, and push the tag `v1.0.0`. That
-publishes. GitHub makes a new image package private: change its visibility to public in the package's settings.
+Write each result into this file, merge it, and push the tag `v1.0.0` on that commit. That publishes. (A later release
+needs its `version` set in `package.json` first: `npm version <version> --no-git-tag-version`.) GitHub makes a new image package private: change its visibility to public in the package's settings.
 
 ### 40
 
