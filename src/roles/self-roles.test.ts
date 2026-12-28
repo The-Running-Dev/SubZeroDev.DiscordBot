@@ -337,6 +337,20 @@ test('S20.2 when the other role cannot be given, the one that was taken comes ba
   assert.deepEqual(held(), [red]);
 });
 
+test('S20.2 when the other role may have been given after all, nothing is given back', async (t) => {
+  const { discord, made, choose, held } = await running(t);
+  discord.memberRoles.set(discord.member, [red]);
+  const view = await made({ onePick: true });
+  // Discord gives the role and then fails to say so.
+  discord.intercept = (request) => {
+    if (request.method !== 'PUT' || !request.path.endsWith(`/roles/${blue}`)) return null;
+    discord.memberRoles.set(discord.member, [...held(), blue]);
+    return { status: 502, body: {} };
+  };
+  await choose(view, `selfrole:${blue}`);
+  assert.deepEqual(held(), [blue]);
+});
+
 test('S20 an emoji is one emoji', async (t) => {
   const { create } = await running(t);
   for (const emoji of ['🔴', '❤', '1️⃣', '🇧🇬', '👨‍👩‍👧', '<:party:12345678901234567>']) {

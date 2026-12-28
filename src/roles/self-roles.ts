@@ -196,8 +196,10 @@ export function createSelfRoles({ access, discord, settings, store, log, failed 
               continue;
             }
             failed(guild, user, role, changed.error);
-            // What was taken to make room is given back.
-            if (change === 'addRole') {
+            // What was taken to make room is given back, but not when the role may have been given after all:
+            // that would leave two.
+            const perhaps = changed.error.code === 'unavailable' && changed.error.mayHaveHappened;
+            if (change === 'addRole' && !perhaps) {
               for (const back of taken) {
                 const given = await requests(guild).addRole(user, back, 'Given back after a failed change');
                 if (!given.ok) failed(guild, user, back, given.error);
