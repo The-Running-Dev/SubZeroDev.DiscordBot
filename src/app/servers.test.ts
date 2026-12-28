@@ -88,7 +88,8 @@ test('S9.1: a small clear in one server ends before any channel of a huge one in
 });
 
 test('S9.2: five clears together send at most 30 requests in any second, and /about is answered within 3 seconds', { timeout: 60_000 }, async (t) => {
-  const { discord, confirmed, ask } = await begin(t, quick, {});
+  // Progress edits share the 50 requests of a second with the clears. Repeated without a pause, they leave the clears fewer than 30.
+  const { discord, confirmed, ask } = await begin(t, { ...quick, privateProgress: 1000 }, {});
   const servers = Array.from({ length: 5 }, (_, i) => (i === 0 ? discord.guildId : discord.invite(`910000000000001${i}` as Snowflake)));
   for (const guildId of servers) {
     const { parent, channels } = category(discord, 3, 400, { guildId, daysOld: 20 });
