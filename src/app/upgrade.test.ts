@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { openStore } from '../store/index.ts';
 import { upgrades } from '../store/schema.ts';
 import { begin } from '../testing/bot.ts';
 
@@ -21,6 +23,23 @@ function contents(path: string, columns?: Map<string, string[]>): { version: num
     db.close();
   }
 }
+
+test('S28.6: the upgrade by itself changes no value that S11 wrote', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'bot-test-upgrade-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const file = join(folder, 'bot.sqlite');
+  const made = new DatabaseSync(file);
+  made.exec(fromS11);
+  made.close();
+  const before = contents(file);
+
+  const opened = openStore(folder);
+  assert.ok(opened.ok);
+  opened.value.close();
+  const after = contents(file, before.columns);
+  assert.equal(after.version, upgrades.length);
+  assert.deepEqual(after.rows, before.rows);
+});
 
 test('S28.6: a database from the S11 build opens with its settings and clears, and the copy from before is as it was', async (t) => {
   const { discord, folder, stop, start, ask } = await begin(t);
@@ -49,7 +68,4 @@ test('S28.6: a database from the S11 build opens with its settings and clears, a
   const after = contents(file, before.columns);
   assert.equal(after.version, upgrades.length);
   assert.deepEqual(after.rows.get('feature_setting'), before.rows.get('feature_setting'));
-  for (const table of ['guild', 'clear', 'clear_target', 'dashboard_session', 'log_entry']) {
-    assert.ok((after.rows.get(table)?.length ?? 0) >= (before.rows.get(table)?.length ?? 0), table);
-  }
 });

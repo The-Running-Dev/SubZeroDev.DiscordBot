@@ -7,10 +7,21 @@ import { definitions } from '../commands/index.ts';
 const readme = readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
 
 test('S28.7: the instructions name every command and every subcommand', () => {
+  const lines = readme.split('\n');
   for (const command of definitions) {
-    assert.ok(readme.includes(`\`/${command.name}`), `/${command.name}`);
-    for (const sub of command.subcommands ?? []) assert.match(readme, new RegExp(`\`(/${command.name} )?${sub.name}\``), `/${command.name} ${sub.name}`);
+    // The whole name: `/clears` does not count for `/clear`.
+    const about = lines.filter((line) => new RegExp(`\`/${command.name}(?![a-z-])`).test(line));
+    assert.ok(about.length > 0, `/${command.name}`);
+    for (const sub of command.subcommands ?? []) {
+      assert.ok(about.some((line) => line.includes(`\`/${command.name} ${sub.name}\``) || line.includes(`\`${sub.name}\``)), `/${command.name} ${sub.name}`);
+    }
   }
+});
+
+test('S28.7: the instructions cover what an operator needs', () => {
+  const topics = ['## Running it', '## Permissions', '## Commands', '## Upgrading', '**Going back:**', '## Backing up', '**What a restore brings back:**',
+    '### Reaching it from elsewhere', '**Run one copy only.**'];
+  for (const topic of topics) assert.ok(readme.includes(topic), topic);
 });
 
 /** Discord's numbers for the permissions, from its documentation. */

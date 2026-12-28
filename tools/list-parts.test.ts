@@ -41,6 +41,11 @@ test('S28.2: a system package needs a licence file, and keeps what the file name
   assert.equal(systemPart('a', '1', 'Some words about who may copy this.').licence, 'see /usr/share/doc/a/copyright');
 });
 
+test('S28.2: the image build runs the check', () => {
+  const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
+  assert.match(dockerfile, /^RUN [^\n]*source=tools\/list-parts\.ts[^\n]*"\/tmp\/list-parts\.ts", "\/app", "\/app\/parts\.txt"\]$/m);
+});
+
 const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8')) as {
   packages: Record<string, { version?: string; license?: string; resolved?: string; dev?: boolean }>;
 };
