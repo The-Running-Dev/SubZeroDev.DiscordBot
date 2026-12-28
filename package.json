@@ -1,6 +1,6 @@
 {
   "name": "subzerodev-discordbot",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Free, open-source Discord bot that can empty a channel, old messages included.",
   "license": "AGPL-3.0-only",

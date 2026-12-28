@@ -11,7 +11,11 @@ type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
  * Once `halt` aborts, a request neither waits for its turn nor is sent again. With `once` it is never sent again, not even when
  * Discord asked to wait. Without an `origin` it is the bot's own, such as the one that opens the connection.
  */
-interface Sending { repeatable?: boolean; once?: boolean; halt?: AbortSignal | undefined; origin?: Origin }
+interface Sending {
+  repeatable?: boolean; once?: boolean; halt?: AbortSignal | undefined; origin?: Origin;
+  /** Asked once the request has its turn, so that nothing waits between the answer and the request. False holds it back. */
+  stillWanted?: (() => Promise<boolean>) | undefined;
+}
 export type Send = <T>(method: Method, route: RouteLike, options?: RequestData & Sending) => Promise<Result<T, DiscordError>>;
 /** Only tests wait less. `second` is a little more than one, because requests do not all take equally long to reach Discord. */
 export interface Limits { second: number; refusals: number }
@@ -140,7 +144,7 @@ export function createRest({ token, api, log, limits, onBadToken = () => {}, onT
     }
   }
 
-  const send: Send = async <T>(method: Method, route: RouteLike, { once = false, repeatable = !once && (method === 'get' || method === 'delete'), halt, origin = own, ...options }: RequestData & Sending = {}) => {
+  const send: Send = async <T>(method: Method, route: RouteLike, { once = false, repeatable = !once && (method === 'get' || method === 'delete'), halt, origin = own, stillWanted, ...options }: RequestData & Sending = {}) => {
     let mayHaveHappened = false;
     /** Null when this request may go out. */
     function whyPaused(): DiscordError | null {
@@ -157,6 +161,10 @@ export function createRest({ token, api, log, limits, onBadToken = () => {}, onT
       const turn = await whileWanted(halt, (signal) => takeTurn(origin.guild, origin.lane, signal));
       if (typeof turn === 'string') return fail(turn === 'tooBusy' ? { module: 'discord', code: 'tooBusy' } : { module: 'discord', code: 'unavailable', mayHaveHappened });
       try {
+        if (stillWanted && !(await stillWanted())) {
+          turn.done();
+          return fail({ module: 'discord', code: 'unavailable', mayHaveHappened });
+        }
         return ok((await request(turn, origin, method, route, options)) as T);
       } catch (problem) {
         // The next round says why.

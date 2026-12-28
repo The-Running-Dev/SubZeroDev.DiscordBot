@@ -108,32 +108,44 @@ export function createRecreating({ log, pace, channelReplaced }: ClearingParts, 
       if (begun && await exists(work, target.channelId, until) === false) return 'deleted';
       const problem = await problemBefore({ ...work, halt }, begun ? null : late);
       if (problem) return problem;
-      // Asked last and only once, because the check above can wait for long, and either channel can change meanwhile.
-      const [spare, old] = await Promise.all([target.replacementId, target.channelId].map((id) => requests.snapshotChannel(id)));
-      if (!spare || !old) throw new Error('both channels are looked at');
-      if (!spare.ok && isGone(spare.error)) return failed({ code: 'replacementGone' });
-      if (!old.ok && isGone(old.error)) return 'deleted';
-      if (until.aborted) continue;
-      const seen = (spare.ok || !isPassing(spare.error)) && (old.ok || !isPassing(old.error));
-      // After a deletion without an answer the new channel stays, because the old one can still go.
-      if (!begun && old.ok && target.snapshot) {
-        if (!isAlike(old.value, target.snapshot)) return 'changed';
-        target.snapshot = { ...target.snapshot, name: old.value.name };
-      }
-      const possible = access.checkBot(clear.guildId, 'recreateChannel', target.channelId);
-      if (!possible.ok && possible.error.code === 'botMissing') return failed({ code: 'forbidden', capability: 'recreateChannel' });
-      if (seen && possible.ok) {
+      const spareId = target.replacementId;
+      const held: { ending: Ending | 'deleted' | 'changed' | null; unsaved: boolean } = { ending: null, unsaved: false };
+      // The last look, made when the deletion is next in line: the check above can wait for long, and so can the deletion's
+      // turn. The old channel first and the new one last, so that nothing waits between the answer about the new one and
+      // the deletion.
+      const done = await requests.deleteChannel(target.channelId, reason, async (read) => {
+        const old = await read(target.channelId);
+        const spare = await read(spareId);
+        if (!spare.ok && isGone(spare.error)) held.ending = failed({ code: 'replacementGone' });
+        else if (!old.ok && isGone(old.error)) held.ending = 'deleted';
+        if (held.ending || until.aborted) return false;
+        const seen = (spare.ok || !isPassing(spare.error)) && (old.ok || !isPassing(old.error));
+        // After a deletion without an answer the new channel stays, because the old one can still go.
+        if (!begun && old.ok && target.snapshot) {
+          if (!isAlike(old.value, target.snapshot)) held.ending = 'changed';
+          else target.snapshot = { ...target.snapshot, name: old.value.name };
+          if (held.ending) return false;
+        }
+        const possible = access.checkBot(clear.guildId, 'recreateChannel', target.channelId);
+        if (!possible.ok && possible.error.code === 'botMissing') held.ending = failed({ code: 'forbidden', capability: 'recreateChannel' });
+        if (held.ending || !seen || !possible.ok) return false;
         target.phase = 'deleteOld';
         // Not saved later than it was decided: the checks are made again after a wait.
         if (!begun && !saveNow((tx) => tx.clears.saveTarget(target))) {
           target.phase = 'create';
-          await wait(pace.saving, undefined, { signal: until }).catch(() => undefined);
-          continue;
+          held.unsaved = true;
+          return false;
         }
-        const done = await requests.deleteChannel(target.channelId, reason);
-        if (done.ok || isGone(done.error)) return 'deleted';
-        if (!isPassing(done.error)) return failed(refusalOf(done.error));
+        return true;
+      });
+      if (held.ending) return held.ending;
+      if (held.unsaved) {
+        await wait(pace.saving, undefined, { signal: until }).catch(() => undefined);
+        continue;
       }
+      if (done.ok || isGone(done.error)) return 'deleted';
+      if (!isPassing(done.error)) return failed(refusalOf(done.error));
+      if (!begun && until.aborted) continue;
       failures += 1;
       log('warn', 'clear.waiting', { clearId: clear.id, channelId: target.channelId, failures });
       await waitAfter(failures, pace, hasBegun(target) ? signal : until);

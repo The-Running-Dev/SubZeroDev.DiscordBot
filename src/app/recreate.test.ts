@@ -187,6 +187,56 @@ test('S8.3: nothing is deleted while Discord does not say whether the new channe
   assert.equal(failures, 8);
 });
 
+test('S8.3: deleting the new channel while the deletion of the old one waits for its turn keeps the old one', async (t) => {
+  const bot = await begin(t, quick, { second: 1050 });
+  const { discord, ask } = bot;
+  allowChannels(discord);
+  const old = room(discord);
+  const other = discord.addChannel('busy');
+  discord.post(400, { to: other, daysOld: 30 });
+  const busy = await ask(discord.moderator, 'clear', { channel: other.id });
+  discord.press(discord.moderator, busy.confirm, busy.token);
+  const deletions = () => discord.requests.filter((r) => r.method === 'DELETE').length;
+  await until('the other clear to fill the second', () => deletions() >= 20, 10_000);
+  const { token, confirm } = await ask(discord.moderator, 'clear', { method: 'recreate', channel: old.id });
+  discord.press(discord.moderator, confirm, token);
+  let looked = false;
+  let deletedInTime: boolean | null = null;
+  discord.intercept = async (r) => {
+    const [made] = temporary(discord);
+    if (looked || !made || r.method !== 'GET' || r.path !== `/channels/${made.id}`) return null;
+    looked = true;
+    // Answered only once the other clear has no turn left, and the new channel goes right after the answer.
+    for (let sent = -1; sent !== deletions();) {
+      sent = deletions();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    setTimeout(() => {
+      deletedInTime = discord.requests.some(isDeleteOf(old.id));
+      discord.removeChannel(made);
+    }, 100);
+    return null;
+  };
+  await until('the report', () => ended.test(bot.text(token) ?? '') && bot.text(token), 30_000);
+  await until('the new channel to go', () => deletedInTime !== null);
+  assert.ok(deletedInTime || discord.others.includes(old), 'the old channel is not deleted after the new one has gone');
+});
+
+test('S8.3: the new channel is looked at after the old one, so deleting it while the old one is asked about again keeps the old one', async (t) => {
+  const { discord, old, go, end } = await recreating(t);
+  let failed = false;
+  discord.intercept = (r) => {
+    const [made] = temporary(discord);
+    if (failed || !made || r.method !== 'GET' || r.path !== `/channels/${old.id}`) return null;
+    failed = true;
+    // After anything asked at the same moment has been answered, and before the repeat.
+    setTimeout(() => discord.removeChannel(made), 100);
+    return refused(503, 0);
+  };
+  assert.match(await end(await go()), /The new channel was deleted before it could take the place/);
+  assert.deepEqual([failed, discord.requests.some(isDeleteOf(old.id)), named(discord, 'plans'), old.messages.length], [true, false, [old], 5]);
+});
+
 test('S8.3: a cancel while the two channels are looked at a last time is not too late', async (t) => {
   const { discord, old, go, ask } = await recreating(t);
   let looked = false;

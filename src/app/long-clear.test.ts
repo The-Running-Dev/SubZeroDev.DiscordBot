@@ -105,7 +105,8 @@ test('S2.3: progress moves from the private reply to one ordinary message, which
   const shown = await until('the ordinary message', () => discord.messages.find((m) => m.content.startsWith('Clearing: ')));
   const first = shown.content;
   await until('newer counts', () => shown.content !== first);
-  await until('the end', () => discord.messages.length === 0);
+  // 100 deletions and the progress edits share 30 requests a second, which is several seconds on a slow computer.
+  await until('the end', () => discord.messages.length === 0, 20_000);
   const posts = discord.requests.filter(isPosted);
   assert.equal(posts.length, 1);
   for (const { body } of [...posts, ...discord.requests.filter((r) => r.method === 'PATCH' && r.path.startsWith('/channels/'))]) {

@@ -35,8 +35,11 @@ export interface DiscordRequests {
   setThreadArchived(id: ChannelId, archived: boolean, reason: string): Answer<void>;
   /** Without Read Message History the answer is always false. */
   hasPins(c: ChannelId): Answer<boolean>;
-  /** Also for a thread. Never sent again by itself, because what is in it may have changed meanwhile. */
-  deleteChannel(id: ChannelId, reason: string): Answer<void>;
+  /**
+   * Also for a thread. Never sent again by itself, because what is in it may have changed meanwhile. `stillWanted` is asked
+   * when the deletion is next in line, and its reads do not wait behind clears; when it answers false nothing is deleted.
+   */
+  deleteChannel(id: ChannelId, reason: string, stillWanted?: (read: (id: ChannelId) => Answer<ChannelSnapshot>) => Promise<boolean>): Answer<void>;
   /** Everything a new channel needs to be like this one. Fails with `notFound` when the channel is gone. */
   snapshotChannel(id: ChannelId): Answer<ChannelSnapshot>;
   /** Never tried twice, because there could then be two. */
@@ -406,6 +409,11 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     if (status !== 'refused') log('error', 'discord.connectionError', { problem: problem.message });
   });
 
+  async function look(ask: Send, id: ChannelId) {
+    const found = await ask<APIChannel>('get', Routes.channel(id));
+    return found.ok ? ok(snapshotOf(found.value)) : found;
+  }
+
   function requests(guild: GuildId, lane: Lane, purpose: Purpose): DiscordRequests {
     const ask: Send = (method, route, options) => send(method, route, { ...options, origin: { guild, lane, purpose } });
     return {
@@ -489,12 +497,13 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
         const found = await ask<RESTGetAPIChannelMessagesPinsResult>('get', Routes.channelMessagesPins(c), { query: new URLSearchParams({ limit: '1' }) });
         return found.ok ? ok(found.value.items.length > 0) : found;
       },
-      async deleteChannel(id, reason) {
-        return nothing(await ask('delete', Routes.channel(id), { reason, once: true }));
+      async deleteChannel(id, reason, stillWanted) {
+        // The deletion holds its turn meanwhile, so the reads go in the lane that clears cannot fill.
+        const urgent: Send = (method, route, options) => send(method, route, { ...options, origin: { guild, lane: 'interactive', purpose } });
+        return nothing(await ask('delete', Routes.channel(id), { reason, once: true, stillWanted: stillWanted && (() => stillWanted((other) => look(urgent, other))) }));
       },
       async snapshotChannel(id) {
-        const found = await ask<APIChannel>('get', Routes.channel(id));
-        return found.ok ? ok(snapshotOf(found.value)) : found;
+        return look(ask, id);
       },
       async createChannel(like, name, reason, halt) {
         const made = await ask<APIChannel>('post', Routes.guildChannels(guild), { body: bodyOf(like, name), reason, halt });
