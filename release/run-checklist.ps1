@@ -83,7 +83,7 @@ if (Test-Path $stateFile) { $state = Get-Content $stateFile -Raw | ConvertFrom-J
 function Save-State { $state | ConvertTo-Json -Depth 5 | Set-Content $stateFile }
 # What ran through was for one version of the bot.
 $version = if (Test-Path package.json) { (Get-Content package.json -Raw | ConvertFrom-Json).version }
-if ($state.version -ne $version) { $state.done = @{}; $state.bulkDone = $null; $state.sentence = $null; $state.version = $version }
+if ($state.version -ne $version) { $state.done = @{}; $state.bulkDone = $null; $state.sentence = $null; $state.goodbyeSeen = $null; $state.version = $version }
 if (-not $GuildId) { $GuildId = $state.guild }
 if (-not $SecondUserId) { $SecondUserId = $state.second }
 if (-not $OldChannelId) { $OldChannelId = $state.old }
@@ -115,7 +115,8 @@ function Get-Setting([string]$Name) {
     if ($line) { ($line -split '=', 2)[1].Trim().Trim('"', "'") }
 }
 
-# Waits out Discord's rate limits. Any other answer is returned, or with -Must has to be a success.
+# Waits out Discord's rate limits, and a passing fault of its own where asking twice changes nothing. Any other
+# answer is returned, or with -Must has to be a success.
 function Invoke-Discord([string]$Method, [string]$Path, $Body, [switch]$Must, [switch]$Once) {
     $send = @{
         Method = $Method; Uri = "$ApiBase$Path"; SkipHttpErrorCheck = $true; TimeoutSec = 60
@@ -131,6 +132,7 @@ function Invoke-Discord([string]$Method, [string]$Path, $Body, [switch]$Must, [s
             continue
         }
         $status = [int]$answer.StatusCode
+        if ($status -ge 500 -and $Method -eq 'GET' -and ++$tries -lt 12) { Start-Sleep -Seconds ([Math]::Min(30, 2 * $tries)); continue }
         $json = if ($answer.Content) { $answer.Content | ConvertFrom-Json -NoEnumerate }
         $wait = 0.0
         if ($answer.Headers['X-RateLimit-Remaining'] -and "$($answer.Headers['X-RateLimit-Remaining'])" -eq '0') {
@@ -240,14 +242,20 @@ function Get-LogIds([string]$Since, [string[]]$Parts) {
 }
 function Test-Log([string]$Since, [string[]]$Parts) { @(Get-LogIds $Since $Parts).Count -gt 0 }
 
-function Get-Member { $found = Invoke-Discord GET "/guilds/$GuildId/members/$SecondUserId"; if ($found.Status -eq 200) { $found.Body } }
+# Only an answer that says which it is: anything else must not read as "not there".
+function Get-Found([string]$Path) {
+    $found = Invoke-Discord GET $Path
+    if ($found.Status -notin 200, 404) { throw "Discord answered $($found.Status) to GET $Path" }
+    $found
+}
+function Get-Member { $found = Get-Found "/guilds/$GuildId/members/$SecondUserId"; if ($found.Status -eq 200) { $found.Body } }
 function Test-Role([string]$Role) { $member = Get-Member; $member -and $member.roles -contains $Role }
 function Test-TimedOut { $member = Get-Member; $member -and $member.communication_disabled_until -and [DateTimeOffset]$member.communication_disabled_until -gt [DateTimeOffset]::UtcNow }
 # So that a warning rule left on does not keep the second account from the steps that follow.
 function Remove-Timeout {
     if (Test-TimedOut) { Invoke-Discord PATCH "/guilds/$GuildId/members/$SecondUserId" @{ communication_disabled_until = $null } -Must | Out-Null }
 }
-function Test-Banned { (Invoke-Discord GET "/guilds/$GuildId/bans/$SecondUserId").Status -eq 200 }
+function Test-Banned { (Get-Found "/guilds/$GuildId/bans/$SecondUserId").Status -eq 200 }
 function Get-Link([string]$Channel) { "https://discord.com/channels/$GuildId/$Channel" }
 function Show-Invite {
     $channel = Get-Kept 'invite' { (New-Channel 'checklist-invite').id }
@@ -607,9 +615,9 @@ $steps = [ordered]@{
             Get-LogChannel | Out-Null
             $since = Get-Snowflake
             Say 'Run on the second account: /warn, then /timeout (10m), then /kick'
-            Wait-For 'the timeout' { Test-TimedOut }
+            Wait-For 'the timeout' { (Test-TimedOut) -or -not (Get-Member) }
             Wait-For 'the kick' { -not (Get-Member) }
-            Wait-For 'the warning in the log' { Test-Log $since 'warned', "<@$SecondUserId>" } 2
+            Wait-For 'the warning and the timeout in the log' { (Test-Log $since 'warned', "<@$SecondUserId>") -and (Test-Log $since 'A member was timed out', "<@$SecondUserId>") } 2
             Show-Invite
             Wait-For 'the second account to be back' { Get-Member }
         }
@@ -686,16 +694,19 @@ $steps = [ordered]@{
     }
     '19.1' = @{ Needs = 'user'; Run = {
             $channel = Get-Kept 'goodbye' { (New-Channel 'checklist-goodbye').id }
+            $state.goodbyeSeen = $null
             Say 'On the dashboard turn goodbye on, channel #checklist-goodbye. Then let the second account leave.'
             $since = Get-Snowflake
             Wait-For 'the second account to leave' { -not (Get-Member) }
             Wait-For 'the goodbye' { @(Get-Messages $channel | Where-Object { [long]$_.id -gt [long]$since }).Count } 2
+            $state.goodbyeSeen = $true
             Show-Invite
             Wait-For 'the second account to be back' { Get-Member }
         }
     }
     '19.2' = @{ Needs = 'user'; Run = {
             $channel = Get-Kept 'goodbye' { (New-Channel 'checklist-goodbye').id }
+            if (-not $state.goodbyeSeen) { throw [TimeoutException]'NOT READY: run step 19.1 first' }
             Say 'On the dashboard turn goodbye off. Then let the second account leave and join again.'
             $since = Get-Snowflake
             Wait-For 'it to leave' { -not (Get-Member) }
@@ -741,7 +752,7 @@ $steps = [ordered]@{
     '22.1' = @{ Look = 'After a few minutes of chat, /rank and /leaderboard show the member and more XP.' }
     '23.1' = @{ Needs = 'user'; Run = {
             $role = Get-Kept 'levelRole' { New-Role 'checklist-level' }
-            Say 'On the dashboard set checklist-level as the role for level 1, then chat with the second account until it reaches it.'
+            Say 'On the dashboard set checklist-level as the role for level 1, then chat with the second account until it reaches it. If it is at level 1 or higher already, first take its XP away with /xp.'
             Wait-For 'the role' { Test-Role $role } 60
         }
     }
@@ -794,6 +805,7 @@ $steps = [ordered]@{
             Wait-For 'the warning in the log' { Test-Log $since 'warned', "<@$SecondUserId>" }
             $copy = Join-Path $work 'backup.sqlite'
             Remove-Item $copy -ErrorAction Ignore
+            Invoke-Compose run --rm --entrypoint rm bot -f /data/backup.sqlite
             Invoke-Compose run --rm bot backup /data/backup.sqlite
             Invoke-Compose cp bot:/data/backup.sqlite $copy
             Invoke-Compose run --rm --entrypoint rm bot /data/backup.sqlite
@@ -841,7 +853,7 @@ $steps = [ordered]@{
             } finally {
                 Invoke-Program docker network connect $network $container
             }
-            Assert ($during.bot_schedules_late -ge 1) 'no schedule was late during the cut'
+            if ($during.bot_schedules_late -lt 1) { throw [TimeoutException]"NOT SHOWN: no schedule was late during the cut. Was it entered in time, and is -TimeZoneId $TimeZoneId the server's? Run -Only 35.2 again" }
             $big = (New-Channel 'checklist-35-2-large').id
             $sent = New-Sent $big $Large
             Say "In $(Get-Link $big) run /clear and press Confirm"
