@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import { begin, until } from '../testing/bot.ts';
+import { begin, goodSettings, until } from '../testing/bot.ts';
+import { metricsText } from './health.ts';
+import { startBot } from './index.ts';
 
 const quick = { saving: 20, firstRetry: 10, longestRetry: 50, privateProgress: 0, publicProgress: 0 };
 const minute = 60_000;
@@ -111,6 +115,61 @@ test('S27.1: while Discord keeps failing, the time without progress grows with e
   const stalled = await read(figures());
   assert.equal(stalled.bot_clearing_channels_running, 1);
   assert.ok((stalled.bot_clearing_longest_without_progress_seconds ?? 0) >= 1199, String(stalled.bot_clearing_longest_without_progress_seconds));
+});
+
+test('S27.1: reading back for the newest N counts as progress, and single deletions are counted', async (t) => {
+  const { discord, figures, ask, text } = await begin(t, quick, undefined, { metricsPort: 0 });
+  discord.post(250, { daysOld: 30 });
+  const { token, confirm } = await ask(discord.moderator, 'clear', { last: 150 });
+  let reads = 0;
+  let free = 0;
+  discord.intercept = async (r) => {
+    if (r.method !== 'GET' || !r.path.startsWith(`/channels/${discord.channelId}/messages`)) return null;
+    const mine = ++reads;
+    for (const end = performance.now() + 20_000; free < mine && performance.now() < end; ) await wait(5);
+    return null;
+  };
+  discord.press(discord.moderator, confirm, token);
+  await until('the first page', () => reads === 1);
+  discord.advance(20 * minute);
+  await ask(discord.moderator, 'clears');
+  free = 1;
+  await until('the second page', () => reads === 2);
+  const reading = await read(figures());
+  assert.ok((reading.bot_clearing_longest_without_progress_seconds ?? 0) < 60, String(reading.bot_clearing_longest_without_progress_seconds));
+  free = Number.POSITIVE_INFINITY;
+  await until('the report', () => /^Deleted /.test(text(token) ?? ''), 30_000);
+  assert.equal((await read(figures())).bot_messages_deleted_total, 150);
+});
+
+test('S27.1: each figure is printed under its own name', () => {
+  const printed = metricsText({
+    discord: { reconnects: 1, freshStarts: 2, rateLimitWaits: 3, refusals: 4, waiting: { interactive: 5, events: 6, background: 7 } },
+    clearing: { running: 8, waiting: 9, messagesDeleted: 10, longestWithoutProgressMs: 11_000 },
+    schedules: { active: 12, held: 13, late: 14, latestByMs: 15_000 },
+    databaseWritable: false,
+    servers: 17,
+  });
+  const figures = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 17];
+  assert.deepEqual(printed.split('\n').filter((line) => line.startsWith('bot_')), names.map((name, i) => `${name} ${figures[i]}`));
+});
+
+test('S27.1: a METRICS_PORT that is taken stops the start, and leaves no port open', async (t) => {
+  const { discord, folder, stop } = await begin(t, quick);
+  await stop();
+  const listen = async (port: number) => {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(port, resolve));
+    return { port: (server.address() as AddressInfo).port, close: () => new Promise((resolve) => server.close(resolve)) };
+  };
+  const taken = await listen(0);
+  t.after(taken.close);
+  const free = await listen(0);
+  await free.close();
+  const started = await startBot({ ...goodSettings(discord, folder.path), port: free.port, metricsPort: taken.port }, () => {}, { api: discord.api });
+  if (started.ok) await started.value.stop();
+  assert.deepEqual(started.ok ? null : started.error, { module: 'app', code: 'metricsPortNotFree' });
+  await assert.rejects(fetch(`http://127.0.0.1:${free.port}/healthz`));
 });
 
 test('S27.2: a forced reconnect adds one, and a schedule 10 minutes overdue counts as late', async (t) => {

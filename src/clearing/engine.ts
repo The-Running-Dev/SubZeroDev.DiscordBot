@@ -102,6 +102,9 @@ export function createEngine(parts: ClearingParts): Engine {
   const atWork = new Map<TargetRow, Millis>();
   let waitingForPlace = 0;
   let messagesDeleted = 0;
+  const gotFurther = (target: TargetRow): void => {
+    if (atWork.has(target)) atWork.set(target, discord.serverTime());
+  };
 
   /** While the database cannot be written, waits and tries again. Answers null when `signal` aborts first. */
   async function save<T>(work: (tx: Tx) => T, signal: AbortSignal): Promise<{ value: T } | null> {
@@ -443,7 +446,11 @@ export function createEngine(parts: ClearingParts): Engine {
         continue;
       }
       failures = 0;
-      if (result.kind === 'next') continue;
+      if (result.kind === 'next') {
+        // Some steps only read, and save nothing.
+        gotFurther(target);
+        continue;
+      }
       // Only for the end that follows: after a restart the page is read and counted again.
       target.undeletable += refused.size;
       return result.kind === 'failed' ? result.failure : 'stopped';
@@ -631,7 +638,7 @@ export function createEngine(parts: ClearingParts): Engine {
       async saved(until = halt) {
         const done = await save((tx) => tx.clears.saveTarget(target), until);
         if (done) reporter.update();
-        if (done && atWork.has(target)) atWork.set(target, discord.serverTime());
+        if (done) gotFurther(target);
         return done !== null;
       },
     }, targets, late.signal, signal)));
