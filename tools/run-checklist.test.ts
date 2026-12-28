@@ -78,6 +78,37 @@ test('the checklist script sees what a command did and writes the result', { ski
   assert.ok(existsSync(join(root, 'tested')), 'npm test did not run');
 });
 
+test('the checklist script waits for a channel added to a scheduled category to be cleared', { skip, timeout: 120_000 }, async (t) => {
+  const { discord, run, results } = await set(t);
+  const named = (name: string) => discord.others.find((one) => one.name === name);
+  let early = false;
+  let waiting: NodeJS.Timeout | undefined;
+  t.after(() => clearTimeout(waiting));
+  const { code, output } = await run(['-GuildId', discord.guildId, '-Only', '4.3'], (line) => {
+    if (line.includes('/schedule add channel: (the category checklist-4-3)')) {
+      const first = named('checklist-4-3-first');
+      if (first) first.messages = [];
+    }
+    if (line.includes('waiting for the log to name it') && named('checklist-4-3-added')?.messages.length) early = true;
+    if (!line.includes('which clears the added channel')) return;
+    // Left a while, so that a script that does not look at the channel is caught moving on.
+    waiting = setTimeout(async () => {
+      const added = named('checklist-4-3-added');
+      const log = named('checklist-log');
+      if (!added || !log) return;
+      added.messages = [];
+      await fetch(`${discord.api}/v10/channels/${log.id}/messages`, {
+        method: 'POST', headers: { authorization: `Bot ${discord.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ content: `A channel was added to its category\nChannel: <#${added.id}>` }),
+      });
+    }, 1_500);
+  });
+  assert.equal(code, 0, output);
+  assert.ok(!early, output);
+  assert.match(output, /4\.3 if you saw it, -Seen 4\.3/);
+  assert.equal(results().get('4.3'), '', output);
+});
+
 test('the checklist script writes fail when the wrong messages went, and keeps what only eyes can judge', { skip, timeout: 120_000 }, async (t) => {
   const { discord, root, channel, run, results } = await set(t);
   const first = await run(['-GuildId', discord.guildId, '-Only', '3.1,9.2,1.1'], (line) => {
@@ -101,6 +132,20 @@ test('the checklist script writes fail when the wrong messages went, and keeps w
   assert.equal(discord.others.length, channels);
   assert.deepEqual(['9.2', '29.1', '2.2'].map((id) => results().get(id)), ['pass', 'pass', ''], second.output);
   assert.match(second.output, /2\.2 has not run through yet/);
+
+  // A step that ran through once, and now finds a fault, can no longer be recorded as seen.
+  const saved = join(root, 'release/.run/state.json');
+  const state = JSON.parse(readFileSync(saved, 'utf8'));
+  state.done['2.2'] = true;
+  writeFileSync(saved, JSON.stringify(state));
+  const failed = await run(['-Only', '2.2'], (line) => {
+    const [, id, command] = commandIn.exec(line) ?? [];
+    // The channel goes, and none takes its place.
+    if (id && command?.startsWith('/clear method: recreate')) discord.others = discord.others.filter((one) => one.id !== id);
+  });
+  assert.equal(results().get('2.2'), 'fail', failed.output);
+  const after = await run(['-Seen', '2.2']);
+  assert.equal(results().get('2.2'), 'fail', after.output);
 
   // Cleaning up takes away only what the script made, and only when told twice.
   const own = discord.addChannel('keep-me');

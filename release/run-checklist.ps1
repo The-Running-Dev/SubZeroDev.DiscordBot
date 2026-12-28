@@ -81,6 +81,9 @@ $Fail = @($Fail -split ',' | Where-Object { $_ })
 $state = @{ done = @{}; channels = @(); roles = @() }
 if (Test-Path $stateFile) { $state = Get-Content $stateFile -Raw | ConvertFrom-Json -AsHashtable }
 function Save-State { $state | ConvertTo-Json -Depth 5 | Set-Content $stateFile }
+# What ran through was for one version of the bot.
+$version = if (Test-Path package.json) { (Get-Content package.json -Raw | ConvertFrom-Json).version }
+if ($state.version -ne $version) { $state.done = @{}; $state.bulkDone = $null; $state.sentence = $null; $state.version = $version }
 if (-not $GuildId) { $GuildId = $state.guild }
 if (-not $SecondUserId) { $SecondUserId = $state.second }
 if (-not $OldChannelId) { $OldChannelId = $state.old }
@@ -226,19 +229,24 @@ function Get-LogChannel {
     $id
 }
 
-function Test-Log([string]$Since, [string[]]$Parts) {
+# The log entries since then that hold every part, newest first.
+function Get-LogIds([string]$Since, [string[]]$Parts) {
     $log = Get-LogChannel
     foreach ($entry in Get-Messages $log) {
         if ([long]$entry.id -lt [long]$Since) { continue }
         $missing = @($Parts | Where-Object { -not $entry.content.Contains($_) })
-        if (-not $missing) { return $true }
+        if (-not $missing) { $entry.id }
     }
-    $false
 }
+function Test-Log([string]$Since, [string[]]$Parts) { @(Get-LogIds $Since $Parts).Count -gt 0 }
 
 function Get-Member { $found = Invoke-Discord GET "/guilds/$GuildId/members/$SecondUserId"; if ($found.Status -eq 200) { $found.Body } }
 function Test-Role([string]$Role) { $member = Get-Member; $member -and $member.roles -contains $Role }
 function Test-TimedOut { $member = Get-Member; $member -and $member.communication_disabled_until -and [DateTimeOffset]$member.communication_disabled_until -gt [DateTimeOffset]::UtcNow }
+# So that a warning rule left on does not keep the second account from the steps that follow.
+function Remove-Timeout {
+    if (Test-TimedOut) { Invoke-Discord PATCH "/guilds/$GuildId/members/$SecondUserId" @{ communication_disabled_until = $null } -Must | Out-Null }
+}
 function Test-Banned { (Invoke-Discord GET "/guilds/$GuildId/bans/$SecondUserId").Status -eq 200 }
 function Get-Link([string]$Channel) { "https://discord.com/channels/$GuildId/$Channel" }
 function Show-Invite {
@@ -326,7 +334,7 @@ $steps = [ordered]@{
     '1.1'  = @{ Needs = 'old'; Look = 'The report says the channel is clean.'; Run = {
             if ($BulkChannelId -eq $OldChannelId -and (Get-OldCount $OldChannelId) -ge 100) {
                 Clear-Old $OldChannelId $Bulk 100 ', then watch /clears'
-                $state.bulkDone = $true
+                $state.bulkDone = $BulkChannelId
             } else { Clear-Old $OldChannelId 5 1 }
         }
     }
@@ -440,7 +448,7 @@ $steps = [ordered]@{
             Say "Run: /schedule add channel: (the category checklist-4-3) every-hours: 1, then Confirm"
             Wait-For 'the first run, within the hour' { Test-Gone $first $sent[-1] } 75
             $added = (New-Channel 'checklist-4-3-added' -Parent $category).id
-            $later = New-Sent $added 1
+            $later = @(New-Sent $added 1)
             Wait-For 'the next run, which clears the added channel' { Test-Gone $added $later[-1] } 75
             Wait-For 'the log to name it' { Test-Log $since 'added to its category', "<#$added>" } 2
             Say 'Remove that schedule with /schedule remove.'
@@ -515,7 +523,7 @@ $steps = [ordered]@{
         }
     }
     '7.1'  = @{ Needs = 'old'; Look = '/clears showed progress rising and recreating was pointed out as faster.'; Run = {
-            if (-not $state.bulkDone) { Clear-Old $BulkChannelId $Bulk 100 ', then watch /clears' }
+            if ($state.bulkDone -ne $BulkChannelId -or $Only -contains '7.1') { Clear-Old $BulkChannelId $Bulk 100 ', then watch /clears' }
         }
     }
     '8.1'  = @{ Run = {
@@ -556,21 +564,22 @@ $steps = [ordered]@{
     '10.1' = @{ Look = 'The bot asked no question when it came back.'; Run = {
             $channel = (New-Channel 'checklist-10-1').id
             $sent = New-Sent $channel 2
-            Say "Run: /schedule add channel: #checklist-10-1 every-hours: 1, then Confirm. Then leave it: about 4 hours, unattended."
+            Say "Run: /schedule add channel: #checklist-10-1 every-hours: 1, then Confirm. Then leave it: about 5 hours, unattended."
             Wait-For 'the first run, within the hour' { Test-Gone $channel $sent[-1] } 75
             $usual = [DateTime]::UtcNow
             Stop-Bot
             $sent = New-Sent $channel 2
-            Write-Host '  stopped for 3 hours'
-            Start-Sleep -Seconds (3 * 3600)
+            # Half an hour past a usual time, so that keeping the times and counting an hour from the return differ.
+            Write-Host '  stopped for three and a half hours'
+            Start-Sleep -Seconds (3.5 * 3600)
             Start-Bot
             Wait-For 'the one late run' { Test-Gone $channel $sent[-1] } 10
             $sent = New-Sent $channel 2
-            if (60 - ([DateTime]::UtcNow - $usual).TotalMinutes % 60 -gt 7) {
-                Start-Sleep -Seconds 300
-                Assert (@(Get-Left $channel $sent).Count -eq 2) 'it ran again straight after the late run'
-            }
+            Start-Sleep -Seconds 300
+            Assert (@(Get-Left $channel $sent).Count -eq 2) 'it ran again straight after the late run'
             Wait-For 'the next usual run' { Test-Gone $channel $sent[-1] } 75
+            $off = ([DateTime]::UtcNow - $usual).TotalMinutes % 60
+            Assert ([Math]::Min($off, 60 - $off) -le 5) 'the next run was not at the usual time'
             Say 'Remove that schedule with /schedule remove.'
         }
     }
@@ -635,9 +644,20 @@ $steps = [ordered]@{
         }
     }
     '15.1' = @{ Needs = 'user'; Run = {
+            Get-LogChannel | Out-Null
+            Remove-Timeout
             Say 'On the dashboard set a timeout after 3 warnings. Void earlier warnings of the second account with /history.'
+            $since = Get-Snowflake
+            $member = "<@$SecondUserId>"
             Say 'Then /warn it 3 times.'
-            Wait-For 'the timeout from the third warning' { Test-TimedOut }
+            Wait-For 'the timeout from the third warning' { @(Get-LogIds $since 'A member was timed out', $member).Count }
+            $out = [long]@(Get-LogIds $since 'A member was timed out', $member)[-1]
+            $warned = @(Get-LogIds $since 'A member was warned', $member | Where-Object { [long]$_ -lt $out }).Count
+            if ($warned -lt 3) { throw [TimeoutException]"NOT SHOWN: timed out after $warned new warnings. Void the earlier ones and run -Only 15.1" }
+            Assert ($warned -eq 3) "it took $warned warnings"
+            Assert (Test-TimedOut) 'the log names a timeout, but the account is not timed out'
+            Remove-Timeout
+            Say 'The script ends that timeout. Remove the warning rule on the dashboard once 15.2 no longer needs it.'
         }
     }
     '15.2' = @{ Look = 'A moderator who may not time out gave 3 warnings: they counted, and the log channel asked someone who can.' }
@@ -647,6 +667,8 @@ $steps = [ordered]@{
             $channel = Test-Emptied 'checklist-16-1' '/clear, then Confirm'
             Say 'Then /warn the second account.'
             Wait-For 'both in the log channel' { (Test-Log $since "<#$channel>") -and (Test-Log $since 'warned', "<@$SecondUserId>") }
+            Wait-Settled
+            Remove-Timeout
         }
     }
     '17.1' = @{ Look = "The dashboard lists the member's earlier warnings and actions." }
@@ -735,9 +757,13 @@ $steps = [ordered]@{
     '27.1' = @{ Look = 'On the dashboard a setting changes and applies, and the log, warnings and leaderboard can be read.' }
     '27.2' = @{ Needs = 'user'; Look = 'The clear started on the dashboard was cancelled there.'; Run = {
             $channel = (New-Channel 'checklist-27-2').id
-            New-Sent $channel 300 | Out-Null
-            Say 'On the dashboard start a clear of #checklist-27-2 and cancel it. Then time out the second account there.'
+            $sent = New-Sent $channel $Large
+            Remove-Timeout
+            Say 'On the dashboard start a clear of #checklist-27-2 and cancel it at once. Then time out the second account there.'
             Wait-For 'the timeout' { Test-TimedOut }
+            Remove-Timeout
+            Wait-Settled
+            if (Test-Gone $channel $sent[-1]) { throw [TimeoutException]'NOT SHOWN: the clear ended before it was cancelled. Run -Only 27.2 -Large 5000' }
         }
     }
     '28.1' = @{ Look = 'The permissions page names Manage Messages and #checklist-28-1.'; Run = {
@@ -756,12 +782,15 @@ $steps = [ordered]@{
     }
     '30.1' = @{ Needs = 'user', 'docker'; Run = {
             Get-LogChannel | Out-Null
-            $sentence = Get-Kept 'sentence' { "the heron counted $([guid]::NewGuid().ToString('N').Substring(0, 8)) lanterns" }
+            $sentence = $state.sentence ?? "the heron counted $([guid]::NewGuid().ToString('N').Substring(0, 8)) lanterns"
+            $name = (Invoke-Discord GET '/users/@me' -Must).Body.username
             $channel = (New-Channel 'checklist-30-1').id
             $since = Get-Snowflake
-            Say "With the second account write in $(Get-Link $channel) exactly: $sentence"
-            Say 'Then /warn that account.'
-            Wait-For 'the sentence' { @(Get-People $channel).Count }
+            Say "With the second account write in $(Get-Link $channel): a mention of the bot $name (the account, not its role), then exactly: $sentence"
+            Say 'Without the mention Discord hides the text from the bot. Then /warn that account.'
+            Wait-For 'the sentence' { @(Get-People $channel | Where-Object { $_.content.Contains($sentence) }).Count }
+            $state.sentence = $sentence
+            Save-State
             Wait-For 'the warning in the log' { Test-Log $since 'warned', "<@$SecondUserId>" }
             $copy = Join-Path $work 'backup.sqlite'
             Remove-Item $copy -ErrorAction Ignore
@@ -770,6 +799,7 @@ $steps = [ordered]@{
             Invoke-Compose run --rm --entrypoint rm bot /data/backup.sqlite
             node tools/find-secrets.ts --text $sentence $copy | Write-Host
             Assert ($LASTEXITCODE -eq 0) 'the sentence is in the backup, or the search failed'
+            Remove-Timeout
         }
     }
     '31.1' = @{ Look = 'After removing the bot and inviting it again, settings, warnings and XP are still there.' }
@@ -891,7 +921,8 @@ if ($Cleanup) {
 }
 if (-not $GuildId) { throw 'Give the test server: -GuildId <id>' }
 if ($state.guild -and $state.guild -ne $GuildId) { throw "release/.run belongs to another server. Remove $stateFile to start over." }
-$state.guild = $GuildId; $state.second = $SecondUserId; $state.old = $OldChannelId; $state.bulk = $BulkChannelId
+$state.guild = $GuildId; $state.second = $SecondUserId; $state.old = $OldChannelId
+if ($PSBoundParameters.ContainsKey('BulkChannelId')) { $state.bulk = $BulkChannelId }
 Save-State
 #endregion
 
@@ -900,7 +931,6 @@ if (-not $NoDocker) {
     foreach ($program in 'docker', 'node', 'npm', 'git') {
         if (-not (Get-Command $program -ErrorAction Ignore)) { throw "$program is not installed, or not on PATH" }
     }
-    $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
     $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64' ? 'arm64' : 'amd64'
     $extra = Join-Path $work 'metrics.yaml'
     "services:`n  bot:`n    environment:`n      METRICS_PORT: '9100'`n    ports:`n      - '127.0.0.1:9100:9100'" | Set-Content $extra
@@ -942,6 +972,9 @@ foreach ($row in Get-Rows) {
         $left.Add("$id judge it, then -Seen $id  ($($step.Look))")
         continue
     }
+    # A run that fails leaves nothing for -Seen to pass.
+    $state.done.Remove($id)
+    Save-State
     try {
         & $step.Run
         $state.done[$id] = $true
