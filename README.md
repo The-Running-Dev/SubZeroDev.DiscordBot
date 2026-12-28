@@ -188,7 +188,8 @@ docker compose up -d --build
 ```
 
 **Going back:** a newer version may change the database, and an older one refuses a database that a newer one changed. To go
-back, put the older source back, restore the copy made before the upgrade (below), and build again.
+back, put the older source back and restore the copy made before the upgrade (below), ending with `docker compose up -d --build`.
+Without `--build` the newer version starts again and changes the restored database once more.
 
 ## Backing up
 
@@ -205,7 +206,8 @@ Before an upgrade changes the database, the bot saves a copy of it as `bot.v….
 one for 30 days.
 
 To go back to a backup, put it in the place of `bot.sqlite`. What was saved after the backup is then no longer used. The
-database it replaces is kept in the folder `replaced` until the next time you do this.
+database it replaces is kept in the folder `replaced` until the next time you do this. **If you are also going back to an older
+version,** put its source back first, and make the last line `docker compose up -d --build`.
 
 ```sh
 docker compose stop
@@ -223,8 +225,9 @@ copy needs the version of the bot from before the upgrade, so put that source ba
 **What a restore brings back:** everything as it was when the copy was made, and nothing newer. So settings changed since are
 lost, XP, warnings and history since are gone, and **data that someone removed since (with `/my-data delete`, or by removing
 the bot) is there again**: remove it again. A clear that was running when the copy was made goes on at the next start and
-deletes, and schedules in the copy run again. Stop such clears with `/clears`, or do not restore a copy made during one. A
-restore never brings back messages that were deleted in Discord.
+deletes, and schedules in the copy run again. Stop such clears with `/clears`, or do not restore a copy made during one.
+**A ban that had an end date in the copy is lifted at that date, at once if it has passed, even if the ban was since made longer
+or permanent:** ban those members again after the restore. A restore never brings back messages that were deleted in Discord.
 
 ## Working on it
 
