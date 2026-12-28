@@ -1,5 +1,5 @@
 import { clearSection } from './clear.js';
-import { moderationSection } from './moderation.js';
+import { idIn, moderationSection } from './moderation.js';
 import { scheduleSection } from './schedules.js';
 import { selfRoleSection } from './selfroles.js';
 
@@ -224,6 +224,39 @@ function levelsForm(id, saved, channels, roles, note) {
   return made;
 }
 
+/** Adds to or takes from the XP of one member. The server judges who may, as it does for the command. */
+function xpForm(id, roles) {
+  const member = element('input', [], { type: 'text', name: 'xpMember', inputmode: 'numeric', maxlength: '32' });
+  const change = element('input', [], { type: 'text', name: 'xpChange', maxlength: '11' });
+  const reason = element('input', [], { type: 'text', name: 'xpReason', maxlength: '400' });
+  const button = element('button', 'Change XP', { type: 'button' });
+  const said = element('p', '', { role: 'status' });
+  const say = (text) => said.replaceChildren(text);
+  const named = (ids) => ids.map((one) => roles.find((role) => role.id === one)?.name ?? one).join(', ');
+  button.addEventListener('click', async () => {
+    say('');
+    const who = idIn(member.value);
+    if (who === undefined) return say('Give the ID of the member.');
+    if (!/^\s*[+-]?\d+\s*$/.test(change.value)) return say('Give a whole number of XP; one below 0 takes some away.');
+    button.disabled = true;
+    try {
+      const { status, body } = await ask(`api/servers/${id}/members/${who}/xp`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ change: Number(change.value), reason: reason.value }),
+      });
+      if (status !== 200) return say(body.message);
+      const { before, after, level, rewardsGiven, rewardsKept } = body;
+      say([`Now ${after.toLocaleString('en-US')} XP and level ${level}. Before: ${before.toLocaleString('en-US')} XP.`,
+        rewardsGiven.length > 0 ? ` Given: ${named(rewardsGiven)}.` : '',
+        rewardsKept.length > 0 ? ` Kept, although it is for a higher level: ${named(rewardsKept)}.` : ''].join(''));
+    } catch {
+      say('The dashboard cannot be reached. It may or may not have been done.');
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return [element('h3', 'Correct XP'), labelled('Member', member), labelled('XP to add', change), labelled('Reason', reason), button, said];
+}
+
 /** The leaderboard names members by their ID, which is all the bot keeps of them. */
 function leaderList(id, { items, next }) {
   const entry = (one) => element('li', `Member ${one.userId}: level ${one.level}, ${one.xp.toLocaleString('en-US')} XP`);
@@ -326,6 +359,7 @@ function server({ id, name, channels, roles, may }, settings, log, schedules, se
     schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),
     selfRoles === null ? null : selfRoleSection({ element, ask, labelled, marks }, id, channels, roles, selfRoles),
     ...(leaders === null ? [] : leaderList(id, leaders)),
+    ...(leaders === null || settings === null ? [] : xpForm(id, roles)),
     ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),
     element('ul', grouped(channels).map((channel) => element('li', `${marks[channel.kind]} ${channel.name}`))),
