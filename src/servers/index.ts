@@ -1,5 +1,6 @@
 import type { Identity } from '../identity/index.ts';
 import type { Journal } from '../journal/index.ts';
+import type { Roles } from '../roles/index.ts';
 import type { Levels } from '../levels/index.ts';
 import type { Moderation } from '../moderation/index.ts';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -37,7 +38,7 @@ export interface Servers {
 /** Waiting times in milliseconds, as in the module `clearing`. */
 export interface ServersPace { saving: number; firstRetry: number; longestRetry: number }
 export interface ServersParts {
-  store: Store; clearing: Pick<Clearing, 'cancelAll' | 'eraseMember' | 'settling'>; schedules: Pick<Schedules, 'holdAll' | 'eraseMember'>; discord: Pick<DiscordClient, 'leave' | 'guild'>; access: ReportParts['access']; settings: ReportParts['settings']; roles: ReportParts['roles']; log: Log; blocked: readonly GuildId[]; pace: ServersPace;
+  store: Store; clearing: Pick<Clearing, 'cancelAll' | 'eraseMember' | 'settling'>; schedules: Pick<Schedules, 'holdAll' | 'eraseMember' | 'settling'>; discord: Pick<DiscordClient, 'leave' | 'guild'>; access: ReportParts['access']; settings: ReportParts['settings']; roles: ReportParts['roles'] & Pick<Roles, 'settling'>; log: Log; blocked: readonly GuildId[]; pace: ServersPace;
   /** Ends all waiting. What was not saved by then is found at the next start. */
   signal: AbortSignal;
   journal: Pick<Journal, 'add' | 'eraseMember'>;
@@ -101,7 +102,7 @@ export function createServers({ store, clearing, schedules, journal, moderation,
   /** Waits until nothing is under way that would save something about the person after it was deleted. */
   async function quiet(user: UserId): Promise<void> {
     for (;;) {
-      const busy = [moderation, levels, clearing].flatMap((module) => module.settling(user) ?? []);
+      const busy = [moderation, levels, clearing, schedules, roles].flatMap((module) => module.settling(user) ?? []);
       if (busy.length === 0) return;
       await Promise.all(busy);
     }

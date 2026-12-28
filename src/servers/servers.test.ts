@@ -36,7 +36,7 @@ function servers(t: TestContext, { blocked = [], leave = () => ok(undefined) }: 
   const made = createServers({
     store, blocked, signal: stopping.signal, pace: { saving: 5, firstRetry: 5, longestRetry: 10 },
     clearing: { cancelAll: (_tx, guild, why) => void cancelled.push(`${guild} ${why}`), eraseMember: () => undefined, settling: () => null },
-    schedules: { holdAll: () => undefined, eraseMember: () => undefined },
+    schedules: { holdAll: () => undefined, eraseMember: () => undefined, settling: () => null },
     discord: { leave: async (guild) => { left.push(guild); state.tries += 1; return leave(state.tries); }, guild: () => null },
     // Only the permission report uses these, and it is tested with the whole bot.
     access: null as never, settings: null as never, roles: null as never,

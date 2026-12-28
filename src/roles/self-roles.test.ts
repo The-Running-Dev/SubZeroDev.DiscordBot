@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { type TestContext, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { Snowflake } from '../core/index.ts';
@@ -557,4 +559,33 @@ test('S21.1 one pick is refused without Manage Messages, and once it is taken aw
   const refused = await create({ style: 'reactions', options, text: 'Pick', onePick: true });
   assert.equal(refused.status, 400, refused.text);
   assert.match(refused.text, /Manage Messages/);
+});
+
+test('a choice that fails leaves no trace of a member who deleted their data meanwhile', async (t) => {
+  const bot = await running(t);
+  const { discord } = bot;
+  const view = await bot.made();
+  let release = () => {};
+  const gate = new Promise<{ status: number; body: unknown }>((done) => {
+    release = () => done({ status: 403, body: { code: 50013, message: 'refused' } });
+  });
+  let held = 0;
+  discord.intercept = (request) => {
+    if (request.method !== 'PUT' || !request.path.includes('/roles/')) return null;
+    held++;
+    return gate;
+  };
+  const chosen = discord.choose(discord.member, view.messageId as Snowflake, `selfrole:${red}`);
+  await until('the role to be asked for', () => held > 0);
+  const { token, reply } = await bot.ask(discord.member, 'my-data delete');
+  const deleted = discord.press(discord.member, reply.buttons.find((one) => one.id === 'mydata:delete')!.id, token);
+  await new Promise((done) => setTimeout(done, 300));
+  release();
+  await until('the choice to be answered', () => bot.text(chosen));
+  await until('the deletion', () => discord.replies.get(deleted)?.some((one) => /is deleted/.test(one.text)));
+  const db = new DatabaseSync(join(bot.folder.path, 'bot.sqlite'));
+  const entries = db.prepare("SELECT kind, details FROM log_entry WHERE kind = 'problem'").all();
+  db.close();
+  assert.equal(entries.length, 1);
+  assert.doesNotMatch(String(entries[0]!.details), new RegExp(discord.member));
 });

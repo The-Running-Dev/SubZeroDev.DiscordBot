@@ -304,6 +304,40 @@ export function createClearing(parts: ClearingParts): Clearing {
 
   const underway = inFlight();
 
+  async function previewed(actor: Actor, request: ClearRequest, withCount: boolean): Promise<Result<ClearPreview, AccessError | ClearingError>> {
+    if (switchedOff(actor.guildId)) return off;
+    const field = problemIn(request.filter);
+    if (field !== null) return fail({ module: 'clearing', code: 'invalidFilter', field });
+    if (request.method === 'recreate' && (request.filter.keepPinned || !isWipe(request.filter))) return fail({ module: 'clearing', code: 'recreateWithFilter' });
+    const ids = channelsOf(discord.guild(actor.guildId)?.channels, request.targets);
+    if (ids.length > mostChannels) return tooMany(mostChannels);
+    const full = saving((tx) => fullServer(tx, actor.guildId));
+    if (!full.ok) return full;
+    if (full.value) return tooMany(mostUnfinished);
+    const channels: Clearable[] = [];
+    const excluded: ClearPreview['excluded'] = [];
+    const checked = await Promise.all(ids.map(async (id) => ({ id, found: await clearable(actor, id, request.method, isWipe(request.filter)) })));
+    for (const { id, found } of checked) {
+      if (found.ok) channels.push(found.value);
+      // One channel that was named itself gets its own answer.
+      else if (isAboutAll(found.error) || (ids.length === 1 && ids[0] === request.targets[0])) return found;
+      else excluded.push({ id, name: found.error.code === 'actorMissing' ? '' : (discord.guild(actor.guildId)?.channels.get(id)?.name ?? ''), reason: found.error });
+    }
+    if (channels.length === 0) return fail({ module: 'clearing', code: 'nothingToClear' });
+    const seen = withCount ? await readAll(actor, channels, request.method, request.filter) : null;
+    const listed = channels.map((c) => ({ ...c, ...(seen?.get(c.id) ?? { count: null, manyOldMessages: false }), selfRoleMessages: countSelfRoles(actor.guildId, c.id) }));
+    const warnings = await warningsFor(actor.guildId, request.method, listed);
+    if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
+    const now = discord.serverTime();
+    for (const [id, made] of previews) if (made.preview.expiresAt <= now) previews.delete(id);
+    const preview: ClearPreview = {
+      id: newEntityId(now), expiresAt: (now + previewLifetime) as Millis, method: request.method, filter: request.filter, excluded, warnings,
+      channels: listed,
+    };
+    previews.set(preview.id, { preview, guildId: actor.guildId, userId: actor.userId });
+    return ok(preview);
+  }
+
   async function confirmed(actor: Actor, previewId: EntityId, confirmation: Confirmation, progress?: ProgressPlace): Promise<Result<ClearView, AccessError | ClearingError>> {
     // Nothing may wait before these lines: they fix the moment of confirming and use the preview up.
     const now = discord.serverTime();
@@ -358,38 +392,10 @@ export function createClearing(parts: ClearingParts): Clearing {
   }
 
   return {
-    async preview(actor, request, withCount) {
-      if (switchedOff(actor.guildId)) return off;
-      const field = problemIn(request.filter);
-      if (field !== null) return fail({ module: 'clearing', code: 'invalidFilter', field });
-      if (request.method === 'recreate' && (request.filter.keepPinned || !isWipe(request.filter))) return fail({ module: 'clearing', code: 'recreateWithFilter' });
-      const ids = channelsOf(discord.guild(actor.guildId)?.channels, request.targets);
-      if (ids.length > mostChannels) return tooMany(mostChannels);
-      const full = saving((tx) => fullServer(tx, actor.guildId));
-      if (!full.ok) return full;
-      if (full.value) return tooMany(mostUnfinished);
-      const channels: Clearable[] = [];
-      const excluded: ClearPreview['excluded'] = [];
-      const checked = await Promise.all(ids.map(async (id) => ({ id, found: await clearable(actor, id, request.method, isWipe(request.filter)) })));
-      for (const { id, found } of checked) {
-        if (found.ok) channels.push(found.value);
-        // One channel that was named itself gets its own answer.
-        else if (isAboutAll(found.error) || (ids.length === 1 && ids[0] === request.targets[0])) return found;
-        else excluded.push({ id, name: found.error.code === 'actorMissing' ? '' : (discord.guild(actor.guildId)?.channels.get(id)?.name ?? ''), reason: found.error });
-      }
-      if (channels.length === 0) return fail({ module: 'clearing', code: 'nothingToClear' });
-      const seen = withCount ? await readAll(actor, channels, request.method, request.filter) : null;
-      const listed = channels.map((c) => ({ ...c, ...(seen?.get(c.id) ?? { count: null, manyOldMessages: false }), selfRoleMessages: countSelfRoles(actor.guildId, c.id) }));
-      const warnings = await warningsFor(actor.guildId, request.method, listed);
-      if (!store.writable()) return fail({ module: 'clearing', code: 'notWritable' });
-      const now = discord.serverTime();
-      for (const [id, made] of previews) if (made.preview.expiresAt <= now) previews.delete(id);
-      const preview: ClearPreview = {
-        id: newEntityId(now), expiresAt: (now + previewLifetime) as Millis, method: request.method, filter: request.filter, excluded, warnings,
-        channels: listed,
-      };
-      previews.set(preview.id, { preview, guildId: actor.guildId, userId: actor.userId });
-      return ok(preview);
+    preview(actor, request, withCount) {
+      // A deletion of their data waits for this, and then drops what it made.
+      const author = request.filter.authorId;
+      return underway.during([actor.userId, author === 'erased' ? undefined : author], () => previewed(actor, request, withCount));
     },
 
     start(actor, previewId, confirmation, progress) {
@@ -400,6 +406,10 @@ export function createClearing(parts: ClearingParts): Clearing {
 
     eraseMember(tx, user, guild) {
       tx.clears.eraseMember(user, guild);
+      // One that names them alone, confirmed later, would save the ID again.
+      for (const [id, made] of previews) {
+        if (made.preview.filter.authorId === user && (guild === null || made.guildId === guild)) previews.delete(id);
+      }
     },
     settling: (user) => underway.settling(user),
 

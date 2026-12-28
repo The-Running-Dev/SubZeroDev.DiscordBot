@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { type TestContext, test } from 'node:test';
 import type { Snowflake } from '../core/index.ts';
-import { begin, until } from '../testing/bot.ts';
+import { begin, program, until } from '../testing/bot.ts';
 import { browser, type Running } from '../testing/browser.ts';
 import type { GivenOptions } from '../testing/discord.ts';
 import { openPage } from '../testing/page.ts';
@@ -232,4 +232,128 @@ test('S26.5 a warning being given while the data is deleted leaves no record', a
   await deleted();
   assert.deepEqual(warnings(bot), []);
   assert.deepEqual(holding(bot, member), []);
+});
+
+const soon = () => new Promise((done) => setTimeout(done, 300));
+
+test('a clear previewed before the deletion cannot be confirmed after it', async (t) => {
+  const bot = await running(t);
+  const { discord, forget, ask } = bot;
+  const { member, moderator } = discord;
+  discord.say(member);
+  await until('XP', () => xpOf(bot, member) !== undefined);
+  discord.post(3, { by: { id: member } });
+  const preview = await ask(moderator, 'clear', { user: member });
+  await (await forget(member))();
+  const late = discord.press(moderator, preview.confirm, preview.token);
+  await until('the refusal', () => discord.replies.get(late)?.some((reply) => reply.text.includes('already used')));
+  assert.deepEqual(query(bot, 'SELECT id FROM clear'), []);
+  assert.deepEqual(holding(bot, member), []);
+});
+
+test('a schedule being saved leaves no trace of its maker who deletes their data', async (t) => {
+  const bot = await running(t);
+  const { discord, forget, ask, text } = bot;
+  const { moderator } = discord;
+  discord.say(moderator);
+  await until('XP', () => xpOf(bot, moderator) !== undefined);
+  const asked = await ask(moderator, 'schedule add', { 'every-hours': 1 });
+  const slow = heldBack(bot, (method, path) => method === 'GET' && path === `/guilds/${discord.guildId}/members/${moderator}`);
+  const pressed = discord.press(moderator, asked.confirm, asked.token);
+  await until('the saving to be under way', () => slow.held() > 0);
+  const deleted = await forget(moderator);
+  await soon();
+  slow.release();
+  await deleted();
+  await until('the schedule', () => /^Saved\./.test(text(pressed) ?? text(asked.token) ?? ''));
+  assert.deepEqual(holding(bot, moderator), []);
+});
+
+test('a ban settled after a restart does not name a moderator who deleted their data', async (t) => {
+  const bot = await running(t);
+  const { discord, folder, forget } = bot;
+  const { member, moderator } = discord;
+  discord.say(moderator);
+  await until('XP', () => xpOf(bot, moderator) !== undefined);
+  await bot.stop();
+  const run = await program(discord, folder);
+  let sent: string | false = false;
+  discord.intercept = (request) => {
+    if (request.method !== 'PUT' || !request.path.includes('/bans/')) return null;
+    sent = request.path;
+    return new Promise(() => {});
+  };
+  discord.command(moderator, 'ban', { member, duration: '1h' });
+  await until('the ban', () => sent, 20_000);
+  await run.kill();
+  // After the restart, Discord cannot say yet whether the ban is there.
+  discord.intercept = (request) => (request.method === 'GET' && request.path.includes('/bans/') ? { status: 500, body: {} } : null);
+  await bot.start();
+  await soon();
+  await (await forget(moderator))();
+  assert.deepEqual(holding(bot, moderator), [], 'right after the deletion');
+  discord.intercept = () => null;
+  await until('the record to be settled', () => query(bot, 'SELECT state FROM moderation_action')[0]?.state !== 'requested', 20_000);
+  await soon();
+  assert.deepEqual(holding(bot, moderator), []);
+});
+
+test('an automatic role that fails leaves no trace of a member who deleted their data', async (t) => {
+  const bot = await running(t);
+  const { discord, forget } = bot;
+  const [regular, botRole, newcomer] = ['801', '810', '901'] as Snowflake[] as [Snowflake, Snowflake, Snowflake];
+  const addRole = (id: Snowflake, name: string, position: number) => {
+    discord.extraRoles.push({ id, name, position, managed: false });
+    discord.dispatch('GUILD_ROLE_CREATE', { guild_id: discord.guildId, role: discord.role(id, name, position) });
+  };
+  discord.rolePermissions.set(botRole, 1n << 28n);
+  addRole(regular, 'Regular', 1);
+  addRole(botRole, 'Bot', 10);
+  discord.memberRoles.set(discord.botId, [discord.moderatorRole, botRole]);
+  discord.updateMember(discord.botId);
+  const person = await signedIn(bot, owner);
+  const at = `/api/servers/${discord.guildId}/settings`;
+  const revision = ((await person.open(at)).json() as { autoRoles: { revision: number } }).autoRoles.revision;
+  const saved = await person.open(`${at}/autoRoles`, { method: 'PUT', headers: { ...headers, 'content-type': 'application/json' }, body: { enabled: true, config: { roleIds: [regular] }, revision } });
+  assert.equal(saved.status, 200, saved.text);
+
+  let release = () => {};
+  const gate = new Promise<{ status: number; body: unknown }>((done) => {
+    release = () => done({ status: 403, body: { code: 50013, message: 'refused' } });
+  });
+  let held = 0;
+  discord.intercept = (request) => {
+    if (request.method !== 'PUT' || !request.path.includes('/roles/')) return null;
+    held++;
+    return gate;
+  };
+  discord.join(newcomer);
+  await until('the role to be asked for', () => held > 0);
+  discord.say(newcomer);
+  await until('XP', () => xpOf(bot, newcomer) !== undefined);
+  const deleted = await forget(newcomer);
+  await soon();
+  release();
+  await deleted();
+  await until('the log entry', () => query(bot, "SELECT 1 FROM log_entry WHERE kind = 'problem'").length > 0);
+  assert.deepEqual(holding(bot, newcomer), []);
+});
+
+test('a preview being made while the person it names deletes their data cannot be confirmed', async (t) => {
+  const bot = await running(t);
+  const { discord, forget } = bot;
+  const { member, moderator } = discord;
+  discord.say(member);
+  await until('XP', () => xpOf(bot, member) !== undefined);
+  const slow = heldBack(bot, (method, path) => method === 'GET' && path.endsWith(`/members/${moderator}`));
+  const asked = discord.command(moderator, 'clear', { user: member });
+  await until('the preview to be under way', () => slow.held() > 0);
+  const deleted = await forget(member);
+  await soon();
+  slow.release();
+  await deleted();
+  const question = await until('the question', () => discord.replies.get(asked)?.find((reply) => reply.buttons.length > 0));
+  const late = discord.press(moderator, question.buttons[0]!.id, asked);
+  await until('the refusal', () => discord.replies.get(late)?.some((reply) => reply.text.includes('already used')));
+  assert.deepEqual(query(bot, 'SELECT id FROM clear'), []);
 });

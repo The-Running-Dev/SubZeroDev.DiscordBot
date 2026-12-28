@@ -352,7 +352,13 @@ export function createModeration({ access, discord, settings, journal, store, lo
     // Asked again at the next tick.
     if (!asked.ok && ['unavailable', 'tooBusy', 'refusalsPaused'].includes(asked.error.code)) return;
     const placed = asked.ok && asked.value?.reason?.includes(`(ref ${row.id.slice(-refLength)})`);
-    const done = settle(row, placed ? 'applied' : 'uncertain', (tx) => {
+    // Read again: a deletion of the moderator's data may have taken their ID from it while Discord was asked.
+    const current = recorded(guild, row.id);
+    if (!current) {
+      unknownBans.delete(row.id);
+      return;
+    }
+    const done = settle(current, placed ? 'applied' : 'uncertain', (tx) => {
       // No ban: it never happened, or has been lifted since. Either way there is nothing to lift.
       if (asked.ok && asked.value === null && tx.moderation.pendingUnban(guild, member)?.actionId === row.id) tx.moderation.deletePendingUnban(guild, member);
     });
