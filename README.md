@@ -3,7 +3,7 @@
 A free, open-source Discord bot. Its main job is emptying a channel, however old the messages are.
 It also does moderation, welcome and goodbye messages, roles and levels, and has a web dashboard.
 
-**Status: being built. There is no release yet.**
+**Status: being built.** The repository's releases page shows what has been published.
 
 It runs as one container with one database file, on your own machine or server. It never asks Discord for access to
 message text.
@@ -31,6 +31,18 @@ want to keep.
    `http://localhost:8080/auth/callback`. The dashboard's sign-in needs it.
 7. Open the web address, sign in with Discord, and press **Invite the bot to a server**.
 8. In the server, move the bot's role above the roles it should give out or moderate.
+
+### From a published release
+
+A release saves you the source: download `compose.yaml` and `env.example` from the newest one's page into an empty folder
+(if the releases page lists none, nothing is published yet), save the second as `.env`, and do steps 2 to 8 above, with `docker compose up -d` in
+step 5. The image is `ghcr.io/the-running-dev/subzerodev-discordbot`, for amd64 and arm64.
+
+The newest version is used unless `.env` names one, such as `BOT_IMAGE=ghcr.io/the-running-dev/subzerodev-discordbot:1.0.0`.
+To upgrade, make a backup and run `docker compose pull`, then `docker compose up -d`. Where this page says to put an older
+source back and to end with `--build`, set `BOT_IMAGE` to the older version instead, and leave `--build` out.
+
+### Using it
 
 Then use `/clear` in a text or announcement channel, or in the chat of a voice channel, or name another one with `channel`. It
 deletes the threads too, if you have Manage Threads. The confirmation says roughly how many messages there are. To delete only
