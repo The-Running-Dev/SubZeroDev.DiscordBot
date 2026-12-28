@@ -51,7 +51,7 @@ function readMoment(text) {
 function what({ lastN, authorId, authorKind, before, after, keepPinned }, one) {
   const inForum = one === 'post';
   const which = lastN === undefined ? `Every ${one}` : `The newest ${counted(lastN, one)}`;
-  const whose = authorId !== undefined ? `the person ${authorId}` : authorKind === 'bots' ? 'bots, apps and webhooks' : authorKind === 'people' ? 'people' : '';
+  const whose = authorId === 'erased' ? 'someone who has deleted their data' : authorId !== undefined ? `the person ${authorId}` : authorKind === 'bots' ? 'bots, apps and webhooks' : authorKind === 'people' ? 'people' : '';
   const from = whose === '' ? '' : ` ${inForum ? 'started by' : 'from'} ${whose}`;
   const when = [...(after === undefined ? [] : [`after ${inUtc(after)}`]), ...(before === undefined ? [] : [`before ${inUtc(before)}`])];
   const sent = !inForum ? ' sent' : from === '' ? ' started' : '';

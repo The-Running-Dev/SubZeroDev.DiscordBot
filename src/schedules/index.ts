@@ -1,6 +1,6 @@
 import type { Access, AccessError } from '../access/index.ts';
 import { type ChannelReplaced, type ClearFilter, type Clearing, mostChannels, type CountSelfRoles } from '../clearing/index.ts';
-import { type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Result, type UserId } from '../core/index.ts';
+import { type Actor, type ChannelId, type EntityId, fail, type GuildId, inFlight, type Log, type Millis, newEntityId, ok, type Result, type UserId } from '../core/index.ts';
 import { type ChannelView, channelsOf, type DiscordClient } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
@@ -44,6 +44,8 @@ export interface Schedules {
   holdAll(tx: Tx, guild: GuildId, why: 'featureOff' | 'botRemoved'): void;
   liftFeatureHold(tx: Tx, guild: GuildId, now: Millis): void;
   eraseMember(tx: Tx, user: UserId, guild: GuildId | null): void;
+  /** Null when nothing is under way that would save something about them. */
+  settling(user: UserId): Promise<unknown> | null;
   channelReplaced: ChannelReplaced;
 }
 
@@ -172,6 +174,8 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
     });
   }
 
+  const underway = inFlight();
+
   return {
     async preview(actor, input, changing) {
       const may = await acceptable(actor, input, changing);
@@ -215,7 +219,7 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
       return changed.ok ? changed.value : changed;
     },
 
-    async create(actor, input) {
+    create: (actor, input) => underway.during([actor.userId], async () => {
       // Asked again, because rights and channels change between a preview and its confirmation.
       const may = await acceptable(actor, input);
       if (!may.ok) return may;
@@ -237,7 +241,8 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
         return ok(viewOf(tx, row));
       });
       return made.ok ? made.value : made;
-    },
+    }),
+
 
     async setPaused(actor, id, paused) {
       const found = saving((tx) => tx.schedules.get(actor.guildId, id));
@@ -314,6 +319,7 @@ export function createSchedules({ access, discord, settings, journal, clearing, 
     eraseMember(tx, user, guild) {
       tx.schedules.forgetCreator(user, guild);
     },
+    settling: (user) => underway.settling(user),
 
     channelReplaced(tx, guild, from, to) {
       tx.schedules.replaceChannel(guild, from, to);

@@ -1,5 +1,5 @@
 import { type Access, type AccessError, cannotGive } from '../access/index.ts';
-import type { GuildId, Log } from '../core/index.ts';
+import { type GuildId, inFlight, type Log, type UserId } from '../core/index.ts';
 import { type DiscordClient, type DiscordError, type DiscordEvents, fitMessage, type GuildView, type MemberView, type OutgoingMessage } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
@@ -14,6 +14,8 @@ export interface Roles extends SelfRoles {
   /** The goodbye. */
   onMemberLeft(left: DiscordEvents['memberLeft']): Promise<void>;
   onScreeningPassed(guild: GuildId, member: MemberView): Promise<void>;
+  /** Null when nothing is under way that would put them in a server's log. */
+  settling(user: UserId): Promise<unknown> | null;
 }
 
 type Greeting = 'welcome' | 'goodbye';
@@ -66,7 +68,11 @@ export function createRoles({ access, discord, settings, journal, store, log }: 
     if (!posted.ok) problem(guild.id, feature, { channel: config.channelId, cause: cannotPost(posted.error) });
   }
 
-  async function give(guild: GuildView, member: MemberView): Promise<void> {
+  const underway = inFlight();
+
+  const give = (guild: GuildView, member: MemberView): Promise<void> => underway.during([member.userId], () => giveAll(guild, member));
+
+  async function giveAll(guild: GuildView, member: MemberView): Promise<void> {
     const { enabled, config } = settings.read(guild.id, 'autoRoles');
     if (!enabled) return;
     for (const role of config.roleIds) {
@@ -84,11 +90,16 @@ export function createRoles({ access, discord, settings, journal, store, log }: 
     }
   }
 
-  return {
-    ...createSelfRoles({
+  const selfRoles = createSelfRoles({
       access, discord, settings, store, log,
       failed: (guild, member, role, error) => problem(guild, 'selfRoles', { member, role: discord.guild(guild)?.roles.get(role)?.name ?? null, cause: cannotGive(error) }),
-    }),
+  });
+
+  return {
+    ...selfRoles,
+    onChoice: (guild, user, message, options) => underway.during([user], () => selfRoles.onChoice(guild, user, message, options)),
+    onReaction: (e) => underway.during([e.userId], () => selfRoles.onReaction(e)),
+    settling: (user) => underway.settling(user),
     async onMemberJoined(guildId, member) {
       const guild = discord.guild(guildId);
       if (!guild) return;

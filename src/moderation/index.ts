@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Access, AccessError, Capability } from '../access/index.ts';
-import { type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type UserId } from '../core/index.ts';
+import { inFlight, type Actor, type ChannelId, type EntityId, fail, type GuildId, type Log, type Millis, newEntityId, ok, type Page, type PageRequest, type Result, type UserId } from '../core/index.ts';
 import type { DiscordClient, DiscordError, DiscordRequests } from '../discord/index.ts';
-import type { Journal } from '../journal/index.ts';
+import type { Journal, LogDetails } from '../journal/index.ts';
 import { longestBanMs, longestTimeoutMs, type Punishment, type Settings, shortestBanMs, type WarningRule } from '../settings/index.ts';
 import { type ActionKind, type ActionRow, type ActionState, isNotWritable, type PendingUnban, type Store, type StoredAction, type Tx } from '../store/index.ts';
 
@@ -63,6 +63,10 @@ export interface Moderation {
    * Discord can be asked about a ban, so those wait for `tick`.
    */
   reconcile(): Promise<void>;
+  /** Deletes a person's records and takes their ID off the ones they acted on. Pending unbans stay. */
+  eraseMember(tx: Tx, user: UserId, guild: GuildId | null): void;
+  /** What is under way that would save something about this person; null for nothing. */
+  settling(user: UserId): Promise<unknown> | null;
 }
 
 export interface ModerationParts {
@@ -125,6 +129,11 @@ export function createModeration({ access, discord, settings, journal, store, lo
       return false;
     }
   }
+
+  const underway = inFlight();
+  /** A deletion of anyone's data waits for what is under way about them. */
+  const tracked = <A extends [Actor, ...unknown[]], T>(work: (...given: A) => Promise<T>, member: (given: A) => UserId | undefined) =>
+    (...given: A): Promise<T> => underway.during([given[0].userId, member(given)], () => work(...given));
 
   const last = new Map<string, Promise<unknown>>();
   /** One thing at a time for each member: what a ban finds must still be so when it acts on it. */
@@ -334,11 +343,22 @@ export function createModeration({ access, discord, settings, journal, store, lo
 
   async function lookAt(row: ActionRow): Promise<void> {
     const { guildId: guild, memberId: member } = row;
+    // Deleted with the member's data since the program started: nothing more is said of it.
+    if (!recorded(guild, row.id)) {
+      unknownBans.delete(row.id);
+      return;
+    }
     const asked = await discord.requests(guild, 'events', 'moderation').getBan(member);
     // Asked again at the next tick.
     if (!asked.ok && ['unavailable', 'tooBusy', 'refusalsPaused'].includes(asked.error.code)) return;
     const placed = asked.ok && asked.value?.reason?.includes(`(ref ${row.id.slice(-refLength)})`);
-    const done = settle(row, placed ? 'applied' : 'uncertain', (tx) => {
+    // Read again: a deletion of the moderator's data may have taken their ID from it while Discord was asked.
+    const current = recorded(guild, row.id);
+    if (!current) {
+      unknownBans.delete(row.id);
+      return;
+    }
+    const done = settle(current, placed ? 'applied' : 'uncertain', (tx) => {
       // No ban: it never happened, or has been lifted since. Either way there is nothing to lift.
       if (asked.ok && asked.value === null && tx.moderation.pendingUnban(guild, member)?.actionId === row.id) tx.moderation.deletePendingUnban(guild, member);
     });
@@ -352,12 +372,15 @@ export function createModeration({ access, discord, settings, journal, store, lo
     if (!current || current.nextAttemptAt > now) return;
     const requests = discord.requests(guild, 'events', 'moderation');
     const drop = (tx: Tx): void => tx.moderation.deletePendingUnban(guild, member);
+    // A ban whose record went with the member's data still ends on time, and nothing new names them.
+    const named = current.actionId !== null;
+    const about: LogDetails = named ? { member } : {};
     const later = (cause: DiscordError, also?: (tx: Tx) => void, summary = summaries.unban.failed): void => {
       save((tx) => {
         also?.(tx);
         tx.moderation.putPendingUnban({ ...current, attempts: current.attempts + 1, nextAttemptAt: (now + retryMs) as Millis });
         if (current.attempts % failuresPerLog !== 0) return;
-        journal.add(tx, guild, { kind: 'moderation', summary, details: { member, cause: cause.code, next: 'Tried again every hour' } });
+        journal.add(tx, guild, { kind: 'moderation', summary, details: { ...about, cause: cause.code, next: 'Tried again every hour' } });
       });
     };
 
@@ -370,8 +393,20 @@ export function createModeration({ access, discord, settings, journal, store, lo
     if (!asked.value.reason?.includes(`(ref ${current.banRef})`)) {
       save((tx) => {
         drop(tx);
-        journal.add(tx, guild, { kind: 'moderation', summary: 'A ban that someone else placed was left in place', details: { member } });
+        journal.add(tx, guild, { kind: 'moderation', summary: 'A ban that someone else placed was left in place', details: about });
       });
+      return;
+    }
+    if (!named) {
+      const lifted = await requests.unban(member, 'The ban has ended');
+      if (lifted.ok || lifted.error.code === 'notFound') {
+        save((tx) => {
+          drop(tx);
+          journal.add(tx, guild, { kind: 'moderation', summary: summaries.unban.applied, details: {} });
+        });
+      } else {
+        later(lifted.error, undefined, lifted.error.code === 'unavailable' && lifted.error.mayHaveHappened ? summaries.unban.uncertain : summaries.unban.failed);
+      }
       return;
     }
     const row: ActionRow = {
@@ -392,22 +427,22 @@ export function createModeration({ access, discord, settings, journal, store, lo
     }
   }
 
-  return {
+  const service: Omit<Moderation, 'eraseMember' | 'settling'> = {
     ban,
 
     async tick(now, halt) {
       for (const row of unknownBans.values()) {
         if (halt?.aborted) return;
         if (!discord.guild(row.guildId)) continue;
-        await alone(row.guildId, row.memberId, async () => {
+        await underway.during([row.memberId], () => alone(row.guildId, row.memberId, async () => {
           if (unknownBans.has(row.id)) await lookAt(row);
-        });
+        }));
       }
       for (const pending of store.read((tx) => tx.moderation.pendingUnbans(now))) {
         if (halt?.aborted) return;
         // A server the bot is not in can lift nothing; its bans wait.
         if (!discord.guild(pending.guildId)) continue;
-        await alone(pending.guildId, pending.memberId, () => lift(pending, now));
+        await underway.during([pending.memberId], () => alone(pending.guildId, pending.memberId, () => lift(pending, now)));
       }
     },
 
@@ -594,5 +629,24 @@ export function createModeration({ access, discord, settings, journal, store, lo
         else settle(row, 'uncertain');
       }
     },
+  };
+
+  const named = (given: [Actor, UserId, ...unknown[]]): UserId => given[1];
+  const onRecord = (given: [Actor, EntityId]): UserId | undefined => recorded(given[0].guildId, given[1])?.memberId;
+  return {
+    ...service,
+    ban: tracked(service.ban, named),
+    warn: tracked(service.warn, named),
+    timeout: tracked(service.timeout, named),
+    removeTimeout: tracked(service.removeTimeout, named),
+    kick: tracked(service.kick, named),
+    voidWarning: tracked(service.voidWarning, onRecord),
+    applyDue: tracked(service.applyDue, onRecord),
+    dismissDue: tracked(service.dismissDue, onRecord),
+    setSlowMode: tracked(service.setSlowMode, () => undefined),
+    eraseMember(tx, user, guild) {
+      tx.moderation.eraseMember(user, guild);
+    },
+    settling: (user) => underway.settling(user),
   };
 }

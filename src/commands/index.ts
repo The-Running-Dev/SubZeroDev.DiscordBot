@@ -3,6 +3,7 @@ import { type Clearing, type ClearingError, type ClearPreview, type ClearView, t
 import type { Actor, ChannelId, EntityId, Log, Millis, RoleId, UserId } from '../core/index.ts';
 import { type CommandDefinition, type DiscordClient, fitMessage, type InteractionView, isPassing, type OutgoingMessage } from '../discord/index.ts';
 import type { Settings, SettingsError } from '../settings/index.ts';
+import { type MyDataNeeds, myDataCommands, myDataDefinition } from './my-data.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 import type { Roles } from '../roles/index.ts';
 import type { Schedules } from '../schedules/index.ts';
@@ -47,6 +48,7 @@ export const definitions: CommandDefinition[] = [
       { name: 'reason', kind: 'text', description: `Why, for the log. At most ${longestXpReason} characters.` },
     ],
   },
+  myDataDefinition,
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
 
@@ -247,9 +249,9 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; levels: Pick<Levels, 'rank' | 'leaderboard' | 'adjustXp'>; settings: Settings; publicUrl: string; log: Log; about: About }
+export interface CommandsNeed { servers: MyDataNeeds['servers']; discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; levels: Pick<Levels, 'rank' | 'leaderboard' | 'adjustXp'>; settings: Settings; publicUrl: string; log: Log; about: About }
 
-export function registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings, publicUrl, log, about }: CommandsNeed): void {
+export function registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings, servers, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
 
   const namesIn = (views: ClearView[]): Names => new Map(views.flatMap((view) => view.targets.flatMap((t) => [t.channelId, ...(t.replacementId ? [t.replacementId] : [])].map((id) => [id, t.name] as const))));
@@ -445,6 +447,8 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
 
   const moderate = moderationCommands({ discord, access, moderation, show, moderating: (guild) => settings.read(guild, 'moderation').enabled, unchecked, tryAgain, permissionList: list });
 
+  const myData = myDataCommands({ servers, publicUrl, show });
+
   const refusedLevels = (error: AccessError | LevelsError): string => {
     if (error.code === 'featureOff') return 'Levels are turned off in this server. Someone with **Manage Server** can turn them on with `/feature`.';
     if (error.code === 'cannotCheck') return `${unchecked(error.until)} ${tryAgain(error.until)}`;
@@ -515,7 +519,7 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
     const older = after('clears:after:');
     try {
       if (what.kind === 'choice' && (choice === 'selfrole' || choice.startsWith('selfrole:'))) return await choose(interaction, what);
-      if (await schedule(interaction, actor) || await moderate(interaction, actor)) return;
+      if (await schedule(interaction, actor) || await moderate(interaction, actor) || await myData(interaction, actor)) return;
       if (previewId !== undefined) await begin(interaction, actor, previewId as EntityId, Number(expected), 'confirmed');
       else if (clearId !== null) await cancel(interaction, actor, clearId);
       else if (older !== null) await clears(interaction, actor, older);

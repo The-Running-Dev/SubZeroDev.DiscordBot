@@ -1,10 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { EntityId, GuildId, Millis } from '../core/index.ts';
+import type { EntityId, GuildId, Millis, UserId } from '../core/index.ts';
 
 /** A log entry. `details` is JSON, which only the journal reads. It is waiting to be posted while `nextAttemptAt` is not null. */
 export interface LogRow { id: EntityId; guildId: GuildId; kind: string; summary: string; details: string; createdAt: Millis; postedAt: Millis | null; attempts: number; nextAttemptAt: Millis | null }
 
 export interface LogQueries {
+  /** Takes a person's ID out of the details, so that no later post or view names them. */
+  eraseMember(user: UserId, guild: GuildId | null): void;
   insert(row: LogRow): void;
   /** Newest first, those older than `before` when one is given. */
   list(guild: GuildId, before: EntityId | null, limit: number): LogRow[];
@@ -37,7 +39,13 @@ export function logQueries(db: DatabaseSync): LogQueries {
     postedAt: row.posted_at === null ? null : Number(row.posted_at) as Millis, attempts: Number(row.attempts),
     nextAttemptAt: row.next_attempt_at === null ? null : Number(row.next_attempt_at) as Millis,
   });
+  const erase = ['member', 'actor', 'author'].map((key) => db.prepare(
+    `UPDATE log_entry SET details = json_replace(details, '$.${key}', NULL) WHERE json_extract(details, '$.${key}') = ?1 AND (?2 IS NULL OR guild_id = ?2)`,
+  ));
   return {
+    eraseMember(user, guild) {
+      for (const statement of erase) statement.run(user, guild);
+    },
     insert(row) {
       insert.run(row.id, row.guildId, row.kind, row.summary, row.details, row.createdAt, row.postedAt, row.attempts, row.nextAttemptAt);
     },

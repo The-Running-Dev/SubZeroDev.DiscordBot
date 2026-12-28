@@ -35,11 +35,13 @@ function servers(t: TestContext, { blocked = [], leave = () => ok(undefined) }: 
   const left: string[] = [];
   const made = createServers({
     store, blocked, signal: stopping.signal, pace: { saving: 5, firstRetry: 5, longestRetry: 10 },
-    clearing: { cancelAll: (_tx, guild, why) => void cancelled.push(`${guild} ${why}`) },
-    schedules: { holdAll: () => undefined },
+    clearing: { cancelAll: (_tx, guild, why) => void cancelled.push(`${guild} ${why}`), eraseMember: () => undefined, settling: () => null },
+    schedules: { holdAll: () => undefined, eraseMember: () => undefined, settling: () => null },
     discord: { leave: async (guild) => { left.push(guild); state.tries += 1; return leave(state.tries); }, guild: () => null },
     // Only the permission report uses these, and it is tested with the whole bot.
     access: null as never, settings: null as never, roles: null as never,
+    // Only the deletion of a member's data uses these, and it is tested with the whole bot.
+    journal: null as never, moderation: null as never, levels: null as never, identity: null as never,
     log: (_level, event, fields) => void logged.push([event, fields?.guildId, fields?.reason].filter(Boolean).join(' ')),
   });
   return { servers: made, state, cancelled, logged, left, stopping, present: () => real.transaction((tx) => tx.guilds.present()).sort() };

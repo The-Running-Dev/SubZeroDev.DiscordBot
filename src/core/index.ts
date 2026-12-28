@@ -52,3 +52,5 @@ export function timeOf(id: Snowflake): Millis {
 export function newEntityId(now: Millis): EntityId {
   return (now.toString(36).padStart(9, '0') + randomBytes(10).toString('hex')) as EntityId;
 }
+
+export { inFlight } from './in-flight.ts';

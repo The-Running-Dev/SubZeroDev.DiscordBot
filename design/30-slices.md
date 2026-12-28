@@ -390,7 +390,7 @@ Acceptance:
 Out of scope: changing permissions from the dashboard
 
 ## S26 — Members delete their own data
-Status: todo
+Status: done
 Delivers: Anyone can delete everything the bot holds about them, in one server by command or everywhere from the dashboard.
 Touches: store, journal, clearing, schedules, moderation, levels, identity, servers, commands, web
 Depends on: S14, S18, S24

@@ -467,6 +467,11 @@ Context: The design gives no limits for the change or the reason.
 Chosen: A whole number other than 0, at most 1,000,000,000 either way, and a reason of at most 400 characters, which may be left empty.
 Rejected: **No limit** — a total that large is no longer counted exactly, and the reason is shown in one log message.
 
+### 2026-12-28 — Which servers are told of a deletion
+Context: A person may ask to delete their data for every server, and the request says nothing about where they were.
+Chosen: Only the logs of servers that held something about them say that a member deleted their data.
+Rejected: **Every server the bot has** — most never held anything about the person, and the entry would be noise there.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

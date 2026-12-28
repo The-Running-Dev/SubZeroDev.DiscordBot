@@ -162,7 +162,7 @@ test('every command the bot answers is registered with Discord', async (t) => {
   const { discord } = await begin(t);
   const registered = discord.requests.find((r) => r.method === 'PUT')?.body as { name: string }[];
   assert.deepEqual(registered.map((command) => command.name).sort(), [
-    'about', 'ban', 'clear', 'clears', 'feature', 'history', 'kick', 'leaderboard', 'rank', 'schedule', 'settings', 'slowmode', 'timeout', 'untimeout', 'warn', 'xp',
+    'about', 'ban', 'clear', 'clears', 'feature', 'history', 'kick', 'leaderboard', 'my-data', 'rank', 'schedule', 'settings', 'slowmode', 'timeout', 'untimeout', 'warn', 'xp',
   ]);
 });
 

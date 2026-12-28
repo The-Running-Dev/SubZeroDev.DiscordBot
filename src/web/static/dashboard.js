@@ -3,6 +3,7 @@ import { idIn, moderationSection } from './moderation.js';
 import { scheduleSection } from './schedules.js';
 import { selfRoleSection } from './selfroles.js';
 import { permissionSection } from './permissions.js';
+import { myDataPage } from './my-data.js';
 
 const main = document.querySelector('main');
 
@@ -38,6 +39,7 @@ function servers({ servers: list, inviteLink }) {
       ? element('p', 'You and the bot share no server yet.')
       : element('ul', list.map(({ id, name }) => element('li', element('a', name, { href: `#/servers/${id}` })))),
     inviteLink === null ? null : element('p', element('a', 'Invite the bot to a server', { class: 'button', href: inviteLink })),
+    element('p', element('a', 'What the bot holds about you', { href: '#/my-data' })),
   ];
 }
 
@@ -372,11 +374,13 @@ function server({ id, name, channels, roles, may }, settings, log, schedules, se
 
 async function show() {
   const [, id] = /^#\/servers\/(\d+)$/.exec(location.hash) ?? [];
+  const mine = location.hash === '#/my-data';
   let content;
   try {
-    const { status, body } = await ask(id === undefined ? 'api/me' : `api/servers/${id}`);
+    const { status, body } = await ask(mine ? 'api/me/data' : id === undefined ? 'api/me' : `api/servers/${id}`);
     if (status === 401) content = [element('h1', 'Dashboard'), element('p', 'Sign in to see the servers you share with the bot.'), element('p', signIn())];
     else if (status !== 200) content = [element('p', body.message), element('p', element('a', 'All servers', { href: '#' }))];
+    else if (mine) content = myDataPage({ element }, header, body.servers, show);
     else if (id === undefined) content = servers(body);
     else {
       // Each is shown only to who may have it; a refusal leaves that part out.

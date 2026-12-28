@@ -68,7 +68,7 @@ export function describe({ lastN, authorId, authorKind, before, after, keepPinne
   const by = inForum ? ' started by' : ' from';
   const moment = (at: Millis): string => `<t:${Math.trunc(at / 1000)}:f>`;
   const what = lastN === undefined ? `every ${one}` : lastN === 1 ? `the newest ${one}` : `the newest ${lastN.toLocaleString('en-US')} ${one}s`;
-  const from = authorId !== undefined ? `${by} <@${authorId}>` : authorKind === 'bots' ? `${by} bots, apps and webhooks` : authorKind === 'people' ? `${by} people` : '';
+  const from = authorId === 'erased' ? `${by} someone who has deleted their data` : authorId !== undefined ? `${by} <@${authorId}>` : authorKind === 'bots' ? `${by} bots, apps and webhooks` : authorKind === 'people' ? `${by} people` : '';
   const when = [...(after === undefined ? [] : [`after ${moment(after)}`]), ...(before === undefined ? [] : [`before ${moment(before)}`])];
   const sent = !inForum ? ' sent' : from === '' ? ' started' : '';
   const pinned = !keepPinned ? ', pinned ones included' : lastN === undefined ? ', except pinned ones' : ', not counting pinned ones, which stay';
