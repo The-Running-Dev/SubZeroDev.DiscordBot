@@ -12,6 +12,8 @@ export interface LevelQueries {
   /** Adds the XP of voice time and answers the member's XP afterwards. */
   creditVoice(guild: GuildId, user: UserId, amount: number): number;
   /** What a member has earned here, 0 for nothing. */
+  /** Adds the change to what the member has, stopping at zero, and answers the new total. */
+  correct(guild: GuildId, user: UserId, change: number): number;
   xp(guild: GuildId, user: UserId): number;
   /** Null for someone who has no XP here. */
   standing(guild: GuildId, user: UserId): XpRow | null;
@@ -35,6 +37,8 @@ export function levelQueries(db: DatabaseSync): LevelQueries {
     WHERE last_message_credit_at IS NULL OR excluded.last_message_credit_at - last_message_credit_at >= max(?, 1) RETURNING xp`);
   const voice = db.prepare(`INSERT INTO member_xp (guild_id, user_id, xp) VALUES (?, ?, ?)
     ON CONFLICT (guild_id, user_id) DO UPDATE SET xp = xp + excluded.xp RETURNING xp`);
+  const correction = db.prepare(`INSERT INTO member_xp (guild_id, user_id, xp) VALUES (?, ?, max(0, ?))
+    ON CONFLICT (guild_id, user_id) DO UPDATE SET xp = max(0, xp + ?) RETURNING xp`);
   const total = db.prepare('SELECT xp FROM member_xp WHERE guild_id = ? AND user_id = ?');
   const ranked = `SELECT user_id, xp, row_number() OVER (ORDER BY ${order}) AS rank FROM member_xp WHERE guild_id = ? AND xp > 0`;
   const one = db.prepare(`SELECT * FROM (${ranked}) WHERE user_id = ?`);
@@ -45,6 +49,7 @@ export function levelQueries(db: DatabaseSync): LevelQueries {
       return row ? (row.xp as number) : null;
     },
     creditVoice: (guild, user, amount) => voice.get(guild, user, amount)!.xp as number,
+    correct: (guild, user, change) => correction.get(guild, user, change, change)!.xp as number,
     xp: (guild, user) => (total.get(guild, user)?.xp as number | undefined) ?? 0,
     standing(guild, user) {
       const row = one.get(guild, user);

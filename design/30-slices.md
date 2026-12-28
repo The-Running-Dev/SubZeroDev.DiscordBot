@@ -360,7 +360,7 @@ Acceptance:
 Out of scope: XP for the time the bot was offline
 
 ## S24 — Correct a member's XP
-Status: todo
+Status: done
 Delivers: Admins can add or take away a member's XP, with a reason, and it is logged.
 Touches: access, levels, journal, commands, web
 Depends on: S23

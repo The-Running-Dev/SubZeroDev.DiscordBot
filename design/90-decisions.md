@@ -462,6 +462,11 @@ Context: Voice time counts only where two people who are not bots are together.
 Chosen: The `discord` module leaves bots out of `voicePresence`.
 Rejected: **A flag on each event** — nothing else needs to know where a bot is.
 
+### 2026-12-28 — What an XP correction accepts
+Context: The design gives no limits for the change or the reason.
+Chosen: A whole number other than 0, at most 1,000,000,000 either way, and a reason of at most 400 characters, which may be left empty.
+Rejected: **No limit** — a total that large is no longer counted exactly, and the reason is shown in one log message.
+
 ## Open
 - What Discord's developer policy requires for a privacy policy, terms and data deletion. Settle before launch.
 - Which SubZeroDev.com subdomain the dashboard uses.

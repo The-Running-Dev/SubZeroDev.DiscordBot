@@ -12,6 +12,7 @@ import { createScheduleRoutes, type SchedulingDoor } from './schedules.ts';
 import { createSelfRoleRoutes, type SelfRoleDoor } from './self-roles.ts';
 import { type Feature, features, type Settings, type SettingsError } from '../settings/index.ts';
 import { createGate } from './gate.ts';
+import { createXpRoute } from './xp.ts';
 
 export interface WebNeeds {
   identity: Identity;
@@ -22,7 +23,7 @@ export interface WebNeeds {
   schedules: SchedulingDoor;
   moderation: ModeratingDoor;
   roles: SelfRoleDoor;
-  levels: Pick<Levels, 'leaderboard'>;
+  levels: Pick<Levels, 'adjustXp' | 'leaderboard'>;
   discord: Pick<DiscordClient, 'applicationId' | 'guild' | 'status'>;
   log: Log;
   publicUrl: string;
@@ -233,6 +234,7 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     refuse(call, 400, 'invalid', 'That is not a part of the leaderboard.');
   }
 
+  const corrected = createXpRoute<Call>({ levels, json, refuse, notFound, body, inServer });
   const clears = createClearRoutes<Call>({ clearing, access, json, refuse, notFound, body, inServer });
   const scheduled = createScheduleRoutes<Call>({ schedules, access, json, refuse, notFound, body, inServer });
 
@@ -285,6 +287,8 @@ export function createWeb({ identity, access, settings, journal, clearing, sched
     }
     const [, membersOf, member = '', act] = /^\/api\/servers\/([^/]+)\/members\/([^/]+)\/(warn|timeout|untimeout|kick|ban)$/.exec(path) ?? [];
     if (membersOf !== undefined && method === 'POST') return moderated.member(call, membersOf, member, act as 'warn' | 'timeout' | 'untimeout' | 'kick' | 'ban');
+    const [, xpIn, earner = ''] = /^\/api\/servers\/([^/]+)\/members\/([^/]+)\/xp$/.exec(path) ?? [];
+    if (xpIn !== undefined && method === 'POST') return corrected(call, xpIn, earner);
     const [, historyOf] = /^\/api\/servers\/([^/]+)\/history$/.exec(path) ?? [];
     if (historyOf !== undefined && read) return moderated.history(call, historyOf);
     const [, voidOf, warning = ''] = /^\/api\/servers\/([^/]+)\/warnings\/([0-9a-z]+)\/void$/.exec(path) ?? [];

@@ -6,7 +6,7 @@ import type { Settings, SettingsError } from '../settings/index.ts';
 import { describe, filterOptions, invalidText, readFilter } from './filter.ts';
 import type { Roles } from '../roles/index.ts';
 import type { Schedules } from '../schedules/index.ts';
-import type { Levels, LevelsError } from '../levels/index.ts';
+import { type Levels, type LevelsError, longestXpReason } from '../levels/index.ts';
 import type { Moderation } from '../moderation/index.ts';
 import { moderationCommands, moderationDefinitions } from './moderation.ts';
 import { faster, methodOption, methodOptions, permissionsFor, readMethod, recreatePreview, recreateText, severalRecreated, selfRoleLines } from './recreate.ts';
@@ -38,7 +38,14 @@ export const definitions: CommandDefinition[] = [
     options: [{ name: 'member', kind: 'person', description: 'Whose. Yours when left out.' }],
   },
   { name: 'leaderboard', description: 'Show who has the most XP in this server.', neededPermissions: null, public: true },
-  { name: 'settings', description: 'Open the settings of this server on the dashboard.', neededPermissions: manageServer },
+  {
+    name: 'xp', description: 'Add to or take from the XP of a member.', neededPermissions: manageServer,
+    options: [
+      { name: 'member', kind: 'person', description: 'Whose.' },
+      { name: 'change', kind: 'number', description: 'How much XP to add. A number below 0 takes some away.' },
+      { name: 'reason', kind: 'text', description: `Why, for the log. At most ${longestXpReason} characters.` },
+    ],
+  },
   { name: 'about', description: 'Show the version of this bot, its licence and where its source is.', neededPermissions: null },
 ];
 
@@ -239,7 +246,7 @@ const unchecked = (until?: Millis): string => (until === undefined
 const tryAgain = (until?: Millis): string => (until === undefined ? 'Try again shortly.' : `Try again <t:${Math.ceil(until / 1000)}:R>.`);
 
 export interface About { version: string; sourceUrl: string }
-export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; levels: Pick<Levels, 'rank' | 'leaderboard'>; settings: Settings; publicUrl: string; log: Log; about: About }
+export interface CommandsNeed { discord: DiscordClient; access: Access; clearing: Clearing; schedules: Schedules; moderation: Moderation; roles: Pick<Roles, 'onChoice'>; levels: Pick<Levels, 'rank' | 'leaderboard' | 'adjustXp'>; settings: Settings; publicUrl: string; log: Log; about: About }
 
 export function registerCommands({ discord, access, clearing, schedules, moderation, roles, levels, settings, publicUrl, log, about }: CommandsNeed): void {
   const textOf = (view: ClearView, actor: Actor): string => clearText(view, (cap, channel) => access.botLacks(actor.guildId, cap, channel));
@@ -453,6 +460,38 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
     await show(interaction, `<@${user}> is level ${view.level}, number ${view.rank.toLocaleString('en-US')} on the leaderboard, with ${view.xp.toLocaleString('en-US')} XP.\n${missing.toLocaleString('en-US')} XP to level ${view.level + 1}.`);
   }
 
+  function refusedCorrection(error: AccessError | LevelsError): string {
+    switch (error.code) {
+      case 'actorMissing': return error.capability === 'grantRoles'
+        ? 'This would give a reward role, so you need **Manage Roles**. Nothing was changed.'
+        : 'You need **Manage Server**. Nothing was changed.';
+      case 'botMissing': return 'This would give a reward role, and I do not have **Manage Roles**. Nothing was changed.';
+      case 'notInServer': return 'You are not in this server. Nothing was changed.';
+      case 'actorOutranked': return 'The member, or a reward role this would give, ranks equal to or above your highest role. Nothing was changed.';
+      case 'botOutranked': return 'A reward role this would give ranks equal to or above mine. Move my role higher first. Nothing was changed.';
+      case 'protectedMember': return 'Only the server owner can correct their own XP, and I earn none. Nothing was changed.';
+      case 'roleNotGrantable': return 'A reward role this would give is gone or is managed by an integration. Nothing was changed.';
+      case 'featureOff': return 'Levels are turned off in this server. Someone with **Manage Server** can turn them on with `/feature`.';
+      case 'cannotCheck': return `${unchecked(error.until)} Nothing was changed. ${tryAgain(error.until)}`;
+      case 'invalid': return `The ${error.field} ${error.problem}. Nothing was changed.`;
+      case 'notWritable': return 'I cannot save anything right now, so nothing was changed. Try again shortly.';
+    }
+  }
+
+  async function correctXp(interaction: InteractionView, actor: Actor, given: ReadonlyMap<string, string | number | boolean>): Promise<void> {
+    const user = given.get('member') as UserId | undefined;
+    const change = given.get('change') as number | undefined;
+    if (user === undefined || change === undefined) return show(interaction, 'Give the member and the change. Nothing was changed.');
+    const corrected = await levels.adjustXp(actor, user, change, String(given.get('reason') ?? '').trim());
+    if (!corrected.ok) return show(interaction, refusedCorrection(corrected.error));
+    const { before, after, level, rewardsGiven, rewardsKept } = corrected.value;
+    const roles = (ids: RoleId[]): string => ids.map((id) => `<@&${id}>`).join(', ');
+    const lines = [`<@${user}> now has ${after.toLocaleString('en-US')} XP and is level ${level}. Before: ${before.toLocaleString('en-US')} XP.`];
+    if (rewardsGiven.length > 0) lines.push(`Given: ${roles(rewardsGiven)}.`);
+    if (rewardsKept.length > 0) lines.push(`Kept, although it is for a higher level: ${roles(rewardsKept)}.`);
+    await show(interaction, lines.join('\n'));
+  }
+
   async function leaderboard(interaction: InteractionView, actor: Actor): Promise<void> {
     const found = await levels.leaderboard(actor, { limit: leadersShown });
     if (!found.ok) return show(interaction, refusedLevels(found.error));
@@ -484,6 +523,7 @@ export function registerCommands({ discord, access, clearing, schedules, moderat
       else if (command?.name === 'feature') await feature(interaction, actor, command.options);
       else if (command?.name === 'rank') await rank(interaction, actor, command.options);
       else if (command?.name === 'leaderboard') await leaderboard(interaction, actor);
+      else if (command?.name === 'xp') await correctXp(interaction, actor, command.options);
       else if (command?.name === 'settings') await show(interaction, `The settings of this server are on the dashboard: <${publicUrl}/#/servers/${actor.guildId}>`);
       else if (command?.name === 'about') await show(interaction, `Version ${about.version}, free software under the AGPL-3.0 licence.\nSource: <${about.sourceUrl}>`);
       else if (choice === 'clear:cancel') await show(interaction, 'Cancelled. Nothing was deleted.');

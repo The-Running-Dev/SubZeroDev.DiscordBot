@@ -7,6 +7,14 @@ import { isNotWritable, type Store, type XpRow } from '../store/index.ts';
 
 /** `xpIntoLevel` of the `xpForNextLevel` that the next level costs have been earned. */
 export interface RankView { userId: UserId; xp: number; level: number; rank: number; xpIntoLevel: number; xpForNextLevel: number }
+/** What an admin's correction of a member's XP did. */
+export interface XpCorrection {
+  before: number; after: number; level: number; rewardsGiven: RoleId[];
+  /** Roles the member keeps although their level is now above the one reached. */
+  rewardsKept: RoleId[];
+}
+export const longestXpChange = 1_000_000_000;
+export const longestXpReason = 400;
 export type LevelsError = { module: 'levels' } & (
   | { code: 'featureOff' } | { code: 'invalid'; field: string; problem: string } | { code: 'notWritable' });
 
@@ -25,6 +33,11 @@ export interface Levels {
   /** Null for a member who has earned nothing. */
   rank(actor: Actor, user: UserId): Promise<Result<RankView | null, AccessError | LevelsError>>;
   leaderboard(actor: Actor, page: PageRequest): Promise<Result<Page<RankView>, AccessError | LevelsError>>;
+  /**
+   * Adds `change`, which may be negative, to a member's XP, which stops at zero. Gives the reward roles newly reached, which
+   * the person asking must be able to give. The log entry is saved with the change or neither is.
+   */
+  adjustXp(actor: Actor, user: UserId, change: number, reason: string): Promise<Result<XpCorrection, AccessError | LevelsError>>;
 }
 
 /** What it costs to get from a level to the next one. */
@@ -52,7 +65,7 @@ function crossed(rewards: LevelReward[], before: number, after: number): LevelRe
 }
 
 export function createLevels({ access, discord, settings, journal, store, log }: {
-  access: Pick<Access, 'botCanGrant' | 'check'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log;
+  access: Pick<Access, 'botCanGrant' | 'check' | 'checkGrantable' | 'checkRank'>; discord: Pick<DiscordClient, 'fetchMember' | 'guild' | 'requests' | 'serverTime'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log;
 }): Levels {
   /** Who is in which voice channel, by server, as Discord last told it. */
   const present = new Map<GuildId, Map<UserId, ChannelId>>();
@@ -78,8 +91,9 @@ export function createLevels({ access, discord, settings, journal, store, log }:
     }
   }
 
-  /** Gives the roles of these rewards. None is ever taken away, and one that fails is not tried again. */
-  async function give(guildId: GuildId, userId: UserId, rewards: LevelReward[]): Promise<void> {
+  /** Gives the roles of these rewards and answers those given. None is ever taken away, and one that fails is not tried again. */
+  async function give(guildId: GuildId, userId: UserId, rewards: LevelReward[]): Promise<RoleId[]> {
+    const gave: RoleId[] = [];
     for (const roleId of new Set(rewards.map((reward) => reward.roleId))) {
       // Asked first of what the bot remembers, because Discord counts what it refuses.
       const may = access.botCanGrant(guildId, roleId);
@@ -88,8 +102,10 @@ export function createLevels({ access, discord, settings, journal, store, log }:
         continue;
       }
       const given = await discord.requests(guildId, 'events', 'levels').addRole(userId, roleId, 'Reward for reaching a level');
-      if (!given.ok) failed(guildId, userId, roleId, given.error);
+      if (given.ok) gave.push(roleId);
+      else failed(guildId, userId, roleId, given.error);
     }
+    return gave;
   }
 
   /** Credits one minute to everyone in this server who has company, and answers who reached a reward with it. */
@@ -167,6 +183,62 @@ export function createLevels({ access, discord, settings, journal, store, log }:
       if (!may.ok) return may;
       const found = store.read((tx) => tx.levels.standing(actor.guildId, user));
       return ok(found ? view(found) : null);
+    },
+    async adjustXp(actor, user, change, given) {
+      const { guildId } = actor;
+      const invalid = (field: string, problem: string) => fail({ module: 'levels', code: 'invalid', field, problem } as const);
+      const allowed = await access.check(actor, 'manageSettings');
+      if (!allowed.ok) return allowed;
+      if (!settings.read(guildId, 'levels').enabled) return fail({ module: 'levels', code: 'featureOff' });
+      if (!Number.isInteger(change) || change === 0 || Math.abs(change) > longestXpChange) {
+        return invalid('change', `must be a whole number of XP other than 0, at most ${longestXpChange.toLocaleString('en-US')} either way`);
+      }
+      const reason = given.toWellFormed();
+      if ([...reason].length > longestXpReason) return invalid('reason', `can have at most ${longestXpReason} characters`);
+      const found = await discord.fetchMember(guildId, user);
+      if (!found.ok) return found.error.code === 'notFound' ? invalid('member', 'is not in this server') : fail({ module: 'access', code: 'cannotCheck' });
+      if (found.value.isBot) return invalid('member', 'is a bot, and bots earn no XP');
+      if (user !== actor.userId) {
+        const ranked = await access.checkRank(actor, user, 'actor');
+        if (!ranked.ok) return ranked;
+      }
+      /** The roles the person asking has been found able to give. */
+      const judged = new Set<RoleId>();
+      for (;;) {
+        const { enabled, config } = settings.read(guildId, 'levels');
+        if (!enabled) return fail({ module: 'levels', code: 'featureOff' });
+        let saved: { before: number; after: number; reached: LevelReward[] } | RoleId[];
+        try {
+          // Judged and saved in one step, so XP earned while Discord was asked is neither lost nor passes a reward unjudged.
+          saved = store.transaction((tx) => {
+            const before = tx.levels.xp(guildId, user);
+            const reached = crossed(config.rewards, before, Math.max(0, before + change));
+            const unjudged = reached.map((reward) => reward.roleId).filter((role) => !judged.has(role));
+            if (unjudged.length > 0) return unjudged;
+            tx.guilds.ensure(guildId, discord.serverTime());
+            const after = tx.levels.correct(guildId, user, change);
+            journal.add(tx, guildId, { kind: 'levels', summary: 'XP was corrected', details: { actor: actor.userId, member: user, change, reason: reason || null } });
+            return { before, after, reached };
+          });
+        } catch (problem) {
+          notSaved(guildId, problem);
+          return fail({ module: 'levels', code: 'notWritable' });
+        }
+        if (Array.isArray(saved)) {
+          const may = await access.checkGrantable(actor, saved);
+          if (!may.ok) return may;
+          for (const role of saved) judged.add(role);
+          continue;
+        }
+        const { before, after, reached } = saved;
+        const level = levelForXp(after);
+        // Who has not agreed to the server's rules gets the roles on doing so.
+        const rewardsGiven = found.value.pendingScreening ? [] : await give(guildId, user, reached);
+        const earned = new Set(config.rewards.filter((reward) => reward.level <= level).map((reward) => reward.roleId));
+        const rewardsKept = change > 0 ? [] : [...new Set(config.rewards.map((reward) => reward.roleId))]
+          .filter((role) => !earned.has(role) && found.value.roleIds.includes(role));
+        return ok({ before, after, level, rewardsGiven, rewardsKept });
+      }
     },
     async leaderboard(actor, { after, limit = 50 }) {
       const may = await mayView(actor);

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { type TestContext, test } from 'node:test';
 import type { ChannelId, GuildId, Millis, RoleId, Snowflake, UserId } from '../core/index.ts';
 import { openStore } from '../store/index.ts';
@@ -35,7 +37,7 @@ async function running(t: TestContext, { on = true } = {}) {
     const answer = await reader.open(`${at}/settings/levels`, { method: 'PUT', headers, body: { enabled, config: { ...saved.config, ...config }, revision: saved.revision } });
     assert.equal(answer.status, 200, answer.text);
   };
-  const said = async (user: Snowflake, command: string, options: Record<string, string> = {}) => {
+  const said = async (user: Snowflake, command: string, options: Record<string, string | number> = {}) => {
     const token = discord.command(user, command, options);
     await until(`an answer to /${command}`, () => bot.text(token));
     const reply = discord.replies.get(token)?.[0];
@@ -477,4 +479,181 @@ test('S23.1 who is in voice is forgotten when the server cannot be seen', () => 
   const picture = new Picture();
   picture.apply(server([{ id: '1' }]));
   assert.deepEqual(picture.apply(server([{ id: '2' }])), [left('1'), { guildId: '100', userId: '2', channelId: '11' }]);
+});
+
+const headers = { origin: 'http://localhost:8080', 'content-type': 'application/json' };
+const [botRole, reward] = ['810', '801'] as Snowflake[] as [Snowflake, Snowflake];
+
+/** The bot able to give a role that is the reward of level 1, which the moderator ranks below and may not give. */
+async function rewarding(t: TestContext) {
+  const bot = await running(t);
+  const { discord, change, said } = bot;
+  discord.rolePermissions.set(botRole, 1n << 28n);
+  for (const [id, name, position] of [[reward, 'Regular', 5], [botRole, 'Bot', 10]] as const) {
+    discord.extraRoles.push({ id, name, position, managed: false });
+    discord.dispatch('GUILD_ROLE_CREATE', { guild_id: discord.guildId, role: discord.role(id, name, position) });
+  }
+  discord.memberRoles.set(discord.botId, [discord.moderatorRole, botRole]);
+  discord.updateMember(discord.botId);
+  /** Gives the moderator's role these permissions on top, at the bottom of the roles. */
+  const also = (bits: bigint) => {
+    discord.rolePermissions.set(discord.moderatorRole, (discord.rolePermissions.get(discord.moderatorRole) ?? 0n) | bits);
+    discord.dispatch('GUILD_ROLE_UPDATE', { guild_id: discord.guildId, role: discord.role(discord.moderatorRole, 'Moderator', 1) });
+  };
+  await change({ rewards: [{ level: 1, roleId: reward }] });
+  const correct = async (user: Snowflake, member: Snowflake, by: number, reason?: string) => (await said(user, 'xp', { member, change: by, ...(reason ? { reason } : {}) })).text;
+  return { ...bot, also, correct };
+}
+
+const corrections = (bot: { folder: { path: string } }) => {
+  const db = new DatabaseSync(join(bot.folder.path, 'bot.sqlite'));
+  try {
+    return db.prepare("SELECT details FROM log_entry WHERE kind = 'levels' AND summary = 'XP was corrected' ORDER BY id").all().map((row) => JSON.parse(String(row.details)) as unknown);
+  } finally {
+    db.close();
+  }
+};
+
+test('S24.1 S24.4 XP is added and taken away, never below zero, each logged, and a role once given stays', async (t) => {
+  const bot = await rewarding(t);
+  const { discord, correct, xp } = bot;
+  assert.match(await correct(owner, ann, 100, 'ran the quiz'), /now has 100 XP and is level 1\. Before: 0 XP\./);
+  assert.ok(discord.memberRoles.get(ann)?.includes(reward));
+  assert.match(await correct(owner, ann, 500), /now has 600 XP/);
+  assert.equal((await xp())[ann], 600);
+  const taken = await correct(owner, ann, -1000, 'a mistake');
+  assert.match(taken, /now has 0 XP and is level 0\. Before: 600 XP\./);
+  assert.match(taken, new RegExp(`Kept, although it is for a higher level: <@&${reward}>`));
+  assert.equal((await xp())[ann], undefined);
+  assert.ok(discord.memberRoles.get(ann)?.includes(reward));
+  assert.deepEqual(corrections(bot), [
+    { actor: owner, member: ann, change: 100, reason: 'ran the quiz' },
+    { actor: owner, member: ann, change: 500, reason: null },
+    { actor: owner, member: ann, change: -1000, reason: 'a mistake' },
+  ]);
+});
+
+test('S24.3 S24.6 a correction is refused to who may not make it, and changes nothing', async (t) => {
+  const bot = await rewarding(t);
+  const { discord, also, correct, xp } = bot;
+  const mod = discord.moderator;
+  const nothing = async () => {
+    assert.deepEqual(corrections(bot), []);
+    assert.equal((await xp())[ann], undefined);
+    assert.ok(!discord.memberRoles.get(ann)?.includes(reward));
+  };
+  assert.match(await correct(mod, ann, 50), /You need \*\*Manage Server\*\*/);
+  also(1n << 5n);
+  assert.match(await correct(mod, ann, 100), /you need \*\*Manage Roles\*\*/);
+  also(1n << 28n);
+  assert.match(await correct(mod, ann, 100), /your highest role/);
+  discord.memberRoles.set(bea, [discord.moderatorRole]);
+  assert.match(await correct(mod, bea, 5), /your highest role/);
+  assert.match(await correct(mod, owner, 5), /Only the server owner can correct their own XP/);
+  assert.match(await correct(owner, discord.botId, 5), /I earn none/);
+  assert.match(await correct(owner, '555' as Snowflake, 5), /is not in this server/);
+  discord.intercept = (r) => (r.path === `/guilds/${discord.guildId}/members/601` ? { status: 200, body: { user: { id: '601', username: 'handle', bot: true }, roles: [] } } : null);
+  assert.match(await correct(owner, '601' as Snowflake, 5), /is a bot/);
+  discord.intercept = () => null;
+  assert.match(await correct(owner, ann, 0), /other than 0/);
+  await nothing();
+  // Below the reward's level no role is at stake, and their own XP is theirs to correct.
+  assert.match(await correct(mod, mod, 50), /now has 50 XP/);
+  assert.match(await correct(owner, owner, 5), /now has 5 XP/);
+});
+
+test('S24.7 the dashboard corrects XP with the same refusals', async (t) => {
+  const bot = await rewarding(t);
+  const { discord, person, also, xp } = bot;
+  const post = (who: typeof person, member: string, body: unknown, from = headers) => who.open(`/api/servers/${discord.guildId}/members/${member}/xp`, { method: 'POST', headers: from, body });
+  also((1n << 5n) | (1n << 28n));
+  const lower = browser(bot);
+  await lower.signIn(discord.moderator);
+  const outranked = await post(lower, ann, { change: 100, reason: '' });
+  assert.equal(outranked.status, 403, outranked.text);
+  assert.equal((await post(person, '555', { change: 5 })).status, 400);
+  assert.equal((await post(person, ann, { change: '5' })).status, 400);
+  assert.equal((await post(person, ann, { change: 1.5 })).status, 400);
+  assert.equal((await post(person, ann, { change: 5, reason: 'x'.repeat(401) })).status, 400);
+  assert.equal((await post(person, ann, { change: 5, more: 1 })).status, 400);
+  assert.equal((await post(person, ann, { change: 5 }, { ...headers, origin: 'http://elsewhere.test' })).status, 403);
+  assert.equal((await xp())[ann], undefined);
+
+  const page = await openPage(t, person, `#/servers/${discord.guildId}`);
+  await until('the form', () => page.all((one) => one.attributes.get('name') === 'xpChange').length === 1);
+  const fill = async (change: string) => {
+    page.named('xpMember').value = `<@${ann}>`;
+    page.named('xpChange').value = change;
+    page.named('xpReason').value = 'from the page';
+    await page.button('Change XP').click();
+  };
+  const shown = (wanted: RegExp) => page.all((one) => one.tag === 'p' && wanted.test(one.text)).length > 0;
+  await fill('lots');
+  await until('the refusal of a word', () => shown(/Give a whole number/));
+  await fill('150');
+  await until('what was done', () => shown(/Now 150 XP and level 1\. Before: 0 XP\. Given: Regular\./));
+  await fill('-150');
+  await until('what was kept', () => shown(/Kept, although it is for a higher level: Regular\./));
+  assert.deepEqual(corrections(bot), [
+    { actor: owner, member: ann, change: 150, reason: 'from the page' },
+    { actor: owner, member: ann, change: -150, reason: 'from the page' },
+  ]);
+});
+
+/** The levels module alone, with a journal and a judge of roles of the test's choosing. */
+function corrector(t: TestContext, add: () => void, { rewards = [] as { level: number; roleId: RoleId }[], judging = (_: RoleId[]) => {} } = {}) {
+  const folder = dataFolder(t);
+  const opened = openStore(folder.path);
+  assert.ok(opened.ok);
+  const store = opened.value;
+  folder.closeFirst(() => store.close());
+  const levels = createLevels({
+    access: {
+      check: async () => ({ ok: true }), checkRank: async () => ({ ok: true }), botCanGrant: () => ({ ok: true }),
+      checkGrantable: async (_: unknown, roles: RoleId[]) => {
+        judging(roles);
+        return { ok: true };
+      },
+    } as never,
+    discord: {
+      fetchMember: async () => ({ ok: true, value: { isBot: false, pendingScreening: false, roleIds: [] } }),
+      requests: () => ({ addRole: async () => ({ ok: true }) }), serverTime: () => 0,
+    } as never,
+    settings: { read: () => ({ enabled: true, config: { ...defaults, rewards }, revision: 1 }) } as never,
+    journal: { add } as never,
+    store,
+    log: () => {},
+  });
+  const actor = { guildId, userId: owner as string as UserId, via: 'command' } as const;
+  return {
+    store, adjust: (change: number) => levels.adjustXp(actor, ann as string as UserId, change, ''),
+    xp: () => store.read((tx) => tx.levels.xp(guildId, ann as string as UserId)),
+  };
+}
+
+test('S24.2 a correction whose log entry cannot be saved leaves the XP as it was', async (t) => {
+  const bare = corrector(t, () => { throw new Error('no room for the entry'); });
+  bare.store.transaction((tx) => { tx.guilds.ensure(guildId, 0 as Millis); tx.levels.correct(guildId, ann as string as UserId, 100); });
+  await assert.rejects(bare.adjust(500), /no room for the entry/);
+  assert.equal(bare.xp(), 100);
+});
+
+test('S24.5 XP earned while Discord is asked is kept, and a reward it brings into reach is judged too', async (t) => {
+  const asked: RoleId[][] = [];
+  const bare = corrector(t, () => {}, {
+    rewards: [{ level: 1, roleId: '801' as RoleId }, { level: 2, roleId: '802' as RoleId }],
+    // A member who earns while the actor is judged: enough that the same correction now reaches a second reward.
+    judging: (roles) => {
+      asked.push(roles);
+      if (asked.length === 1) bare.store.transaction((tx) => {
+        tx.guilds.ensure(guildId, 0 as Millis);
+        tx.levels.creditVoice(guildId, ann as string as UserId, 200);
+      });
+    },
+  });
+  const corrected = await bare.adjust(100);
+  assert.ok(corrected.ok);
+  assert.deepEqual(asked, [['801'], ['802']]);
+  assert.deepEqual([corrected.value.before, corrected.value.after, corrected.value.rewardsGiven], [200, 300, ['802']]);
+  assert.equal(bare.xp(), 300);
 });

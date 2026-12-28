@@ -6,7 +6,7 @@ const kinds = { warn: 'Warning', timeout: 'Timeout', untimeout: 'Timeout ended',
 const states = { applied: 'done', failed: 'failed', uncertain: 'may not have happened', requested: 'being done', due: 'waiting', withdrawn: 'withdrawn' };
 const erased = 'someone whose data was erased';
 // An ID, or a mention of one, and nothing else: digits in a name are not an ID.
-const idIn = (text) => /^\s*(?:<@!?)?(\d+)>?\s*$/.exec(text)?.[1];
+export const idIn = (text) => /^\s*(?:<@!?)?(\d+)>?\s*$/.exec(text)?.[1];
 
 function lasting(ms) {
   const [size, unit] = [...units].reverse().find(([one]) => ms % Number(one) === 0) ?? ['1000', 'seconds'];
