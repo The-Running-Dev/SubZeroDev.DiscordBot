@@ -600,6 +600,28 @@ test('S24.7 the dashboard corrects XP with the same refusals', async (t) => {
   ]);
 });
 
+test('S24.6 a correction is refused while levels are off, or beyond the limits', async (t) => {
+  const bot = await rewarding(t);
+  const { correct, said, xp } = bot;
+  assert.match(await correct(owner, ann, 1_000_000_001), /at most 1,000,000,000 either way/);
+  assert.match(await correct(owner, ann, -1_000_000_001), /at most 1,000,000,000 either way/);
+  await said(owner, 'feature', { feature: 'levels', state: 'off' });
+  assert.match(await correct(owner, ann, 5), /turned off/);
+  await said(owner, 'feature', { feature: 'levels', state: 'on' });
+  assert.equal((await xp())[ann], undefined);
+  assert.deepEqual(corrections(bot), []);
+});
+
+test('S24.3 a member who has not agreed to the rules gets the XP now and no role yet; a broken reason is made whole', async (t) => {
+  const bot = await rewarding(t);
+  const { discord, correct } = bot;
+  discord.intercept = (r) => (r.path === `/guilds/${discord.guildId}/members/602` ? { status: 200, body: { user: { id: '602', username: 'new' }, roles: [], pending: true } } : null);
+  assert.match(await correct(owner, '602' as Snowflake, 150, 'half \ud800'), /now has 150 XP/);
+  discord.intercept = () => null;
+  assert.equal(discord.requests.filter((r) => r.method === 'PUT' && r.path.endsWith(`/members/602/roles/${reward}`)).length, 0);
+  assert.deepEqual(corrections(bot), [{ actor: owner, member: '602', change: 150, reason: 'half \ufffd' }]);
+});
+
 /** The levels module alone, with a journal and a judge of roles of the test's choosing. */
 function corrector(t: TestContext, add: () => void, { rewards = [] as { level: number; roleId: RoleId }[], judging = (_: RoleId[]) => {} } = {}) {
   const folder = dataFolder(t);

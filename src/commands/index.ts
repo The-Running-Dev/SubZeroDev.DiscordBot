@@ -38,6 +38,7 @@ export const definitions: CommandDefinition[] = [
     options: [{ name: 'member', kind: 'person', description: 'Whose. Yours when left out.' }],
   },
   { name: 'leaderboard', description: 'Show who has the most XP in this server.', neededPermissions: null, public: true },
+  { name: 'settings', description: 'Open the settings of this server on the dashboard.', neededPermissions: manageServer },
   {
     name: 'xp', description: 'Add to or take from the XP of a member.', neededPermissions: manageServer,
     options: [

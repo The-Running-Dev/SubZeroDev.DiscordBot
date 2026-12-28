@@ -196,7 +196,7 @@ export function createLevels({ access, discord, settings, journal, store, log }:
       const reason = given.toWellFormed();
       if ([...reason].length > longestXpReason) return invalid('reason', `can have at most ${longestXpReason} characters`);
       const found = await discord.fetchMember(guildId, user);
-      if (!found.ok) return found.error.code === 'notFound' ? invalid('member', 'is not in this server') : fail({ module: 'access', code: 'cannotCheck' });
+      if (!found.ok) return found.error.code === 'notFound' ? invalid('member', 'is not in this server') : fail({ module: 'access', code: 'cannotCheck', ...(found.error.code === 'refusalsPaused' ? { until: found.error.until } : {}) });
       if (found.value.isBot) return invalid('member', 'is a bot, and bots earn no XP');
       if (user !== actor.userId) {
         const ranked = await access.checkRank(actor, user, 'actor');

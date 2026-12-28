@@ -158,6 +158,14 @@ test('S3.9 /about gives the version, the licence and the source address, also to
   assert.equal(registered.find((c) => c.name === 'about')?.default_member_permissions, null);
 });
 
+test('every command the bot answers is registered with Discord', async (t) => {
+  const { discord } = await begin(t);
+  const registered = discord.requests.find((r) => r.method === 'PUT')?.body as { name: string }[];
+  assert.deepEqual(registered.map((command) => command.name).sort(), [
+    'about', 'ban', 'clear', 'clears', 'feature', 'history', 'kick', 'leaderboard', 'rank', 'schedule', 'settings', 'slowmode', 'timeout', 'untimeout', 'warn', 'xp',
+  ]);
+});
+
 /** Runs the program itself, with only these settings. It is told to stop once it has logged `stopAt`. */
 function program(args: string[], env: Record<string, string>, stopAt?: string): Promise<{ code: number | null; lines: Record<string, unknown>[] }> {
   const child = spawn(process.execPath, ['src/app/main.ts', ...args], { env: { SystemRoot: process.env.SystemRoot ?? '', ...env }, stdio: ['ignore', 'pipe', 'inherit'] });
