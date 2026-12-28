@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { AccessError, Capability } from '../access/index.ts';
-import { type Actor, type ChannelId, compareSnowflakes, type EntityId, type GuildId, type MessageId, type Result, timeOf } from '../core/index.ts';
+import { type Actor, type ChannelId, compareSnowflakes, type EntityId, type GuildId, type MessageId, type Millis, type Result, timeOf } from '../core/index.ts';
 import { type DiscordError, type DiscordRequests, isPassing, type MessageView, type ThreadSet, type ThreadView } from '../discord/index.ts';
 import { type ClearRow, isNotWritable, type StoredFailure, type StoredFilter, type TargetRow, type Tx } from '../store/index.ts';
 import { bulkAge, isLast, matches, matchesPost, pageSize, startedAsMeant, startOf } from './filter.ts';
@@ -44,7 +44,11 @@ export interface Engine {
   /** For a clear whose end was saved elsewhere: leaves everything as it is, and asks nothing more of Discord. */
   drop(id: EntityId): void;
   run(signal: AbortSignal): Promise<void>;
+  health(now: Millis): ClearingHealth;
 }
+
+/** Running and waiting count channels, not whole clears. Messages are those deleted since the program started. */
+export interface ClearingHealth { running: number; waiting: number; messagesDeleted: number; longestWithoutProgressMs: number }
 
 /** Channels of one server that are being cleared at the same time. */
 const mostWorking = 3;
@@ -94,6 +98,10 @@ export function createEngine(parts: ClearingParts): Engine {
   const jobs = new Map<EntityId, Job>();
   const places = createPlaces(mostWorking);
   let launch: ((id: EntityId, job: Job) => void) | null = null;
+  /** The channels being worked on, and when each last got further. */
+  const atWork = new Map<TargetRow, Millis>();
+  let waitingForPlace = 0;
+  let messagesDeleted = 0;
 
   /** While the database cannot be written, waits and tries again. Answers null when `signal` aborts first. */
   async function save<T>(work: (tx: Tx) => T, signal: AbortSignal): Promise<{ value: T } | null> {
@@ -151,6 +159,7 @@ export function createEngine(parts: ClearingParts): Engine {
         continue;
       }
       target.deleted += 1;
+      messagesDeleted += 1;
       if (!(await saved())) return { kind: 'stopped' };
     }
     return next;
@@ -171,6 +180,7 @@ export function createEngine(parts: ClearingParts): Engine {
       const done = await requests.bulkDelete(place, young, reason, halt);
       if (done.ok) {
         target.deleted += young.length;
+        messagesDeleted += young.length;
         singly = wanted.filter((id) => timeOf(id) <= youngest);
         if (!(await saved())) return { kind: 'stopped' };
       } else {
@@ -557,7 +567,10 @@ export function createEngine(parts: ClearingParts): Engine {
       target.countIsMinimum = !recreating;
       log('info', 'clear.resumed', { clearId: clear.id, channelId: target.channelId, deleted: target.deleted });
     }
+    waitingForPlace += 1;
     const hasPlace = await places.take(clear.guildId, resumed, resumed ? halt : AbortSignal.any([halt, late]));
+    waitingForPlace -= 1;
+    if (hasPlace) atWork.set(target, discord.serverTime());
     try {
       // A channel that was being replaced may have a new one already, which must not stay behind after a cancel.
       let ending = resumed && recreating ? null : halt.aborted ? 'stopped' as const : resumed ? null : await begin(work, late);
@@ -577,6 +590,7 @@ export function createEngine(parts: ClearingParts): Engine {
       target.countIsMinimum = !recreating;
       return (await closeThread(work, false, signal)) && (await end(work, targets, { state: 'failed', failure: null }, signal));
     } finally {
+      atWork.delete(target);
       if (hasPlace) places.leave(clear.guildId);
     }
   }
@@ -613,6 +627,7 @@ export function createEngine(parts: ClearingParts): Engine {
       async saved(until = halt) {
         const done = await save((tx) => tx.clears.saveTarget(target), until);
         if (done) reporter.update();
+        if (done && atWork.has(target)) atWork.set(target, discord.serverTime());
         return done !== null;
       },
     }, targets, late.signal, signal)));
@@ -622,6 +637,10 @@ export function createEngine(parts: ClearingParts): Engine {
   }
 
   return {
+    health: (now) => ({
+      running: atWork.size, waiting: waitingForPlace, messagesDeleted,
+      longestWithoutProgressMs: Math.max(0, ...[...atWork.values()].map((last) => now - last)),
+    }),
     add(id, place) {
       const job: Job = { place, cancel: new AbortController(), dropped: new AbortController(), ended: Promise.withResolvers() };
       jobs.set(id, job);

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { DefaultRestOptions, DiscordAPIError, HTTPError, RateLimitError, REST, type RESTOptions, type RequestData, type RouteLike } from '@discordjs/rest';
 import { fail, type Log, type Millis, ok, type Result } from '../core/index.ts';
-import { createTurns, type Turn } from './lanes.ts';
+import { createTurns, type Lane, type Turn } from './lanes.ts';
 import { type Origin, Refusals } from './refusals.ts';
 import type { DiscordError } from './views.ts';
 
@@ -54,6 +54,7 @@ const grace = 5000;
 export interface Requests {
   rest: REST;
   send: Send;
+  health(): RequestHealth;
   /** From now on nothing waits for its turn and nothing is sent again, and after a few seconds no answer is waited for. */
   stop(): void;
 }
@@ -68,9 +69,14 @@ export interface RestParts {
   makeRequest?: RESTOptions['makeRequest'];
 }
 
+/** What the requests have run into since startup, and what waits now. */
+export interface RequestHealth { rateLimitWaits: number; refusals: number; waiting: Record<Lane, number> }
+
 export function createRest({ token, api, log, limits, onBadToken = () => {}, onTime = () => {}, serverTime = Date.now, makeRequest = DefaultRestOptions.makeRequest }: RestParts): Requests {
   const { second, refusals: refusalWindow } = { ...usualLimits, ...limits };
   let refused = false;
+  let rateLimitWaits = 0;
+  let refusedRequests = 0;
   const takeTurn = createTurns(second);
   const refusals = new Refusals(refusalWindow);
   /** A request can wait inside the library behind another. This tells whose it is once it really goes out. */
@@ -91,7 +97,9 @@ export function createRest({ token, api, log, limits, onBadToken = () => {}, onT
       const answer = await answering;
       const time = Date.parse(answer.headers.get('date') ?? '');
       if (!Number.isNaN(time)) onTime(time);
-      if (isRefusal(answer.status, answer.headers.get('x-ratelimit-scope')) && refusals.count(origin, performance.now())) {
+      const isRefused = isRefusal(answer.status, answer.headers.get('x-ratelimit-scope'));
+      if (isRefused) refusedRequests += 1;
+      if (isRefused && refusals.count(origin, performance.now())) {
         log('warn', 'discord.refusalsPaused', { guildId: origin.guild, minutes: refusalWindow / 60_000 });
       }
       return answer;
@@ -156,6 +164,7 @@ export function createRest({ token, api, log, limits, onBadToken = () => {}, onT
         if (problem instanceof RateLimitError) {
           // Discord did nothing with this request, so it can always be sent again and counts as no attempt.
           const waitMs = Math.max(problem.timeToReset, problem.retryAfter, problem.sublimitTimeout);
+          rateLimitWaits += 1;
           log('info', 'discord.rateLimited', { method, waitMs, global: problem.global });
           if ((await pause(waitMs, halt)) && !once) continue;
           return fail({ module: 'discord', code: 'unavailable', mayHaveHappened });
@@ -174,6 +183,7 @@ export function createRest({ token, api, log, limits, onBadToken = () => {}, onT
   };
   return {
     rest, send,
+    health: () => ({ rateLimitWaits, refusals: refusedRequests, waiting: takeTurn.waiting() }),
     stop() {
       if (stopped.signal.aborted) return;
       stopped.abort();

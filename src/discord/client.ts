@@ -119,12 +119,15 @@ export interface DiscordEvents {
 type Handlers = { [K in keyof DiscordEvents]: ((event: DiscordEvents[K]) => Promise<void>)[] };
 
 export type ConnectionStatus = 'connecting' | 'ready' | 'reconnecting' | 'refused';
+/** All since startup, except `waiting`. */
+export interface DiscordHealth { reconnects: number; freshStarts: number; rateLimitWaits: number; refusals: number; waiting: Record<Lane, number> }
 
 export interface DiscordClient {
   connect(): Answer<void>;
   /** At once, nothing waits for its turn any more and nothing is sent again. */
   disconnect(): Promise<void>;
   status(): ConnectionStatus;
+  health(): DiscordHealth;
   /** Discord's clock, as shown by the latest interaction, or before the first one by Discord's first answer. */
   serverTime(): Millis;
   guild(id: GuildId): GuildView | null;
@@ -237,7 +240,7 @@ const nothing = (result: Result<unknown, DiscordError>): Result<void, DiscordErr
 export function createDiscord({ token, api, log, limits }: { token: string; api?: string; log: Log; limits?: Partial<Limits> }): DiscordClient {
   let clock = { discord: Date.now(), local: performance.now(), known: false };
   const serverTime = (): Millis => Math.trunc(clock.discord + (performance.now() - clock.local)) as Millis;
-  const { rest, send, stop } = createRest({ token, api, log, limits, serverTime,
+  const { rest, send, stop, health: requestHealth } = createRest({ token, api, log, limits, serverTime,
     onBadToken: () => refuse({ module: 'discord', code: 'badToken' }),
     // This computer's clock may be wrong, and data is deleted by date.
     onTime(time) {
@@ -385,12 +388,19 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
     const reason = refusalFor(code);
     if (reason) refuse(reason);
   });
-  const connected = (event: string) => (): void => {
+  let everConnected = false;
+  let reconnects = 0;
+  let freshStarts = 0;
+  /** `fresh`: a new session was started, which Discord limits per day; otherwise the old one went on. */
+  const connected = (event: string, fresh: boolean) => (): void => {
     log('info', event);
+    if (everConnected) reconnects += 1;
+    everConnected = true;
+    if (fresh) freshStarts += 1;
     if (status !== 'refused') status = 'ready';
   };
-  gateway.on(WebSocketShardEvents.Ready, connected('discord.ready'));
-  gateway.on(WebSocketShardEvents.Resumed, connected('discord.resumed'));
+  gateway.on(WebSocketShardEvents.Ready, connected('discord.ready', true));
+  gateway.on(WebSocketShardEvents.Resumed, connected('discord.resumed', false));
   gateway.on(WebSocketShardEvents.Error, (problem) => {
     // After a refusal the library repeats in its own words what `refused` already said.
     if (status !== 'refused') log('error', 'discord.connectionError', { problem: problem.message });
@@ -532,6 +542,7 @@ export function createDiscord({ token, api, log, limits }: { token: string; api?
       await gateway.destroy();
     },
     status: () => status,
+    health: () => ({ reconnects, freshStarts, ...requestHealth() }),
     serverTime,
     guild: (id) => picture.guild(id),
     applicationId: () => (applicationId === '0' ? null : applicationId),
