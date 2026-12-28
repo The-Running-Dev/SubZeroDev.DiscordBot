@@ -3,7 +3,7 @@ import type { DiscordError } from '../discord/index.ts';
 import type { StoreError } from '../store/index.ts';
 import type { SettingProblem } from './settings.ts';
 
-export type StartError = StoreError | DiscordError | { module: 'app'; code: 'portNotFree' };
+export type StartError = StoreError | DiscordError | { module: 'app'; code: 'portNotFree' | 'metricsPortNotFree' };
 
 /** What is wrong and what to do about it, for whoever runs the bot. `setting` is null when no setting or switch is to blame. */
 export type Explanation = Omit<SettingProblem, 'setting'> & { setting: string | null };
@@ -25,6 +25,8 @@ export function explain(error: StartError, copy: string | null): Explanation {
       return { setting: 'DATA_DIR', problem: 'the bot cannot write in this folder', fix: 'Check that the disk has room and that the user the bot runs as may write there.' };
     case 'portNotFree':
       return { setting: 'PORT', problem: 'the bot cannot use this port', fix: 'Stop the program that uses it, or choose another port.' };
+    case 'metricsPortNotFree':
+      return { setting: 'METRICS_PORT', problem: 'the bot cannot use this port', fix: 'Stop the program that uses it, or choose another port.' };
     case 'newerSchema':
       return {
         setting: null, problem: `the database is version ${error.found}, and this version of the bot knows only up to ${error.supported}`,

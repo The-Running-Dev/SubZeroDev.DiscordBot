@@ -11,7 +11,7 @@ const wrongIn = (changes: Record<string, string | undefined>): string[] => readS
 test('S3.3 the three needed settings are enough, and the rest have defaults', () => {
   assert.deepEqual(readSettings(good), {
     settings: {
-      token: 'secret-bot-token', clientSecret: 'secret-client-secret', publicUrl: 'https://bot.example.com', dataDirectory: '/data', port: 8080,
+      token: 'secret-bot-token', clientSecret: 'secret-client-secret', publicUrl: 'https://bot.example.com', dataDirectory: '/data', port: 8080, metricsPort: null,
       sourceUrl: `https://github.com/The-Running-Dev/SubZeroDev.DiscordBot${version === '0.0.0' ? '' : `/tree/v${version}`}`, blockedGuildIds: [],
     },
     problems: [],
@@ -64,4 +64,12 @@ test('S3.3 the data folder is looked at without making it', (t) => {
   assert.equal(dataDirectoryProblem(join(path, 'new')), null);
   assert.equal(existsSync(join(path, 'new')), false);
   assert.equal(dataDirectoryProblem(file)?.setting, 'DATA_DIR');
+});
+
+test('S27.3 METRICS_PORT is off unless set, and must be a port of its own', () => {
+  const read = (value: string | undefined) => readSettings({ ...good, METRICS_PORT: value }).settings?.metricsPort;
+  assert.equal(read(undefined), null);
+  assert.equal(read(' '), null);
+  assert.equal(read('9100'), 9100);
+  for (const value of ['0', '65536', '91a', '8080']) assert.deepEqual(wrongIn({ METRICS_PORT: value }), ['METRICS_PORT'], value);
 });

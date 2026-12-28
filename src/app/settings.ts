@@ -9,6 +9,8 @@ export interface Settings {
   publicUrl: string;
   dataDirectory: string;
   port: number;
+  /** Where the figures are served. Null when they are not. */
+  metricsPort: number | null;
   /** Where the source of this running version is. */
   sourceUrl: string;
   /** Servers that the bot leaves. */
@@ -72,6 +74,10 @@ export function readSettings(env: Environment): { settings: Settings; problems: 
   const port = text('PORT') || '8080';
   if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) wrong('PORT', 'it is not a port number', 'Give a number from 1 to 65535, or leave it out for 8080.');
 
+  const metrics = text('METRICS_PORT');
+  if (metrics !== '' && (!/^\d{1,5}$/.test(metrics) || Number(metrics) < 1 || Number(metrics) > 65535)) wrong('METRICS_PORT', 'it is not a port number', 'Give a number from 1 to 65535, or leave it out to serve no figures.');
+  else if (metrics !== '' && Number(metrics) === Number(port)) wrong('METRICS_PORT', 'it is the same port as PORT', 'Give the figures a port of their own, or leave it out to serve none.');
+
   const sourceUrl = text('SOURCE_URL') || usualSource;
   if (webAddress(sourceUrl) === null) wrong('SOURCE_URL', 'it is not a web address', 'Give the address where the source of the version you run can be read, or leave it out if you changed nothing.');
 
@@ -79,7 +85,7 @@ export function readSettings(env: Environment): { settings: Settings; problems: 
   if (blocked.some((id) => parseSnowflake(id) === null)) wrong('BLOCKED_GUILD_IDS', 'something in it is not a server ID', 'Give server IDs with commas between them, or leave it out. To see a server\'s ID, switch on Developer Mode in Discord and right-click the server.');
 
   if (problems.length > 0 || url === null) return { settings: null, problems };
-  return { settings: { token, clientSecret, publicUrl: url.href.replace(/\/+$/, ''), dataDirectory: dataDirectoryOf(env), port: Number(port), sourceUrl, blockedGuildIds: blocked as GuildId[] }, problems: [] };
+  return { settings: { token, clientSecret, publicUrl: url.href.replace(/\/+$/, ''), dataDirectory: dataDirectoryOf(env), port: Number(port), metricsPort: metrics === '' ? null : Number(metrics), sourceUrl, blockedGuildIds: blocked as GuildId[] }, problems: [] };
 }
 
 /** Looks at the data folder without making or changing anything. One that does not exist yet is fine: the bot makes it. */

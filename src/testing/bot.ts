@@ -23,7 +23,7 @@ export async function until<T>(what: string, look: () => T | undefined | false |
 
 /** Settings that work; `port` 0 takes any free one. */
 export const goodSettings = (discord: FakeDiscord, dataDirectory: string): Settings => ({
-  token: discord.token, clientSecret: 'secret-client-secret', publicUrl: 'http://localhost:8080', dataDirectory, port: 0, sourceUrl: 'https://example.com/source', blockedGuildIds: [],
+  token: discord.token, clientSecret: 'secret-client-secret', publicUrl: 'http://localhost:8080', dataDirectory, port: 0, metricsPort: null, sourceUrl: 'https://example.com/source', blockedGuildIds: [],
 });
 
 /** The bot as a program of its own, so that it can be killed. Resolves once it has registered its commands. */
@@ -90,5 +90,7 @@ export async function begin(t: TestContext, pace: Partial<Pace> = {}, limits: Pa
   };
   /** Where the dashboard and the health address answer. */
   const address = () => `http://127.0.0.1:${bot?.port}`;
-  return { discord, folder, address, logged, text, ask, report, clear, confirmed, stop, start };
+  /** Where the figures answer, when a port was set for them. */
+  const figures = () => (bot === null || bot.metricsPort === null ? null : `http://127.0.0.1:${bot.metricsPort}/metrics`);
+  return { discord, folder, address, figures, logged, text, ask, report, clear, confirmed, stop, start };
 }

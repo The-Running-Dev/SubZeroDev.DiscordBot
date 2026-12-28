@@ -7,11 +7,12 @@ import { channelsOf, type DiscordClient } from '../discord/index.ts';
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
 import { type ClearRow, type ClearStatus, isNotWritable, type Store, type StoredFailure, type StoredFilter, type TargetRow, type TargetState, type Tx } from '../store/index.ts';
-import { createEngine } from './engine.ts';
+import { type ClearingHealth, createEngine } from './engine.ts';
 import { clearEntry } from './progress.ts';
 import { countPosts, countRoughly, hasManyOld, isWipe, pageSize, problemIn, type RoughCount } from './filter.ts';
 
 export { isWipe, type RoughCount } from './filter.ts';
+export type { ClearingHealth } from './engine.ts';
 
 /** The most channels in one clear. */
 export const mostChannels = 100;
@@ -86,6 +87,7 @@ export interface ClearView {
 export interface ProgressPlace { channelId: ChannelId; report(view: ClearView): Promise<boolean> }
 
 export interface Clearing {
+  health(now: Millis): ClearingHealth;
   preview(actor: Actor, request: ClearRequest, withCount: boolean): Promise<Result<ClearPreview, AccessError | ClearingError>>;
   /** Messages posted after the moment of this call are never deleted. */
   start(actor: Actor, previewId: EntityId, confirmation: Confirmation, progress?: ProgressPlace): Promise<Result<ClearView, AccessError | ClearingError>>;
@@ -524,5 +526,6 @@ export function createClearing(parts: ClearingParts): Clearing {
     },
 
     run: (signal) => engine.run(signal),
+    health: (now) => engine.health(now),
   };
 }

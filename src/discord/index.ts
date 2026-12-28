@@ -1,5 +1,6 @@
 export { type CommandDefinition, type CommandOption, type ConnectionStatus, createDiscord, type DiscordClient, type DiscordEvents, type DiscordRequests, type InteractionView, type ThreadSet } from './client.ts';
-export type { Lane } from './lanes.ts';
+export { type Lane, lanes } from './lanes.ts';
+export type { DiscordHealth } from './client.ts';
 export { fitMessage } from './message.ts';
 export type { Purpose } from './refusals.ts';
 export type { Limits } from './rest.ts';

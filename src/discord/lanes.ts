@@ -26,7 +26,7 @@ interface Waiter { resolve(answer: Turn | NoTurn): void; signal: AbortSignal; ga
 type Line = Map<GuildId | null, Waiter[]>;
 
 /** `second` is how long a sent request counts, in milliseconds. */
-export function createTurns(second: number): TakeTurn {
+export function createTurns(second: number): TakeTurn & { waiting(): Record<Lane, number> } {
   const slots = new Set<Slot>();
   const waiting: Record<Lane, Line> = { interactive: new Map(), events: new Map(), background: new Map() };
   let timer: NodeJS.Timeout | null = null;
@@ -76,7 +76,8 @@ export function createTurns(second: number): TakeTurn {
     if (sent.length > 0) timer = setTimeout(handOut, Math.max(1, Math.min(...sent) + second - now));
   }
 
-  return (guild, lane, signal) => new Promise((resolve) => {
+  const count = (lane: Lane): number => [...waiting[lane].values()].reduce((sum, waiters) => sum + waiters.length, 0);
+  const take: TakeTurn = (guild, lane, signal) => new Promise((resolve) => {
     const line = waiting[lane];
     const waiters = line.get(guild) ?? [];
     if (lane === 'events' && waiters.length >= mostEventsWaiting) {
@@ -99,4 +100,5 @@ export function createTurns(second: number): TakeTurn {
     handOut();
     if (signal.aborted && line.get(guild)?.includes(waiter)) waiter.gaveUp();
   });
+  return Object.assign(take, { waiting: () => ({ interactive: count('interactive'), events: count('events'), background: count('background') }) });
 }

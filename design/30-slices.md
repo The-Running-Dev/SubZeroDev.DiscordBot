@@ -405,7 +405,7 @@ Acceptance:
 Out of scope: deleting posts in Discord, exporting data
 
 ## S27 — Health figures for the operator
-Status: todo
+Status: done
 Delivers: Whoever runs a copy can watch how it is doing, without exposing anything about the servers in it.
 Touches: discord, clearing, schedules, app, the Compose file
 Depends on: S14

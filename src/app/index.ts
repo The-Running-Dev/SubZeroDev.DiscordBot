@@ -14,12 +14,12 @@ import { createRoles } from '../roles/index.ts';
 import { newestCopy, openStore, type Store, type StoreError } from '../store/index.ts';
 import { createWeb } from '../web/index.ts';
 import { explain, type StartError } from './explain.ts';
-import { type Health, type HealthServer, serveHealth } from './health.ts';
+import { type Health, type HealthServer, serveHealth, serveMetrics } from './health.ts';
 import { type Settings, version } from './settings.ts';
 
 /** Only tests change where Discord is and wait less. */
 export interface Special { api?: string; pace?: Partial<Pace>; limits?: Partial<Limits>; now?: () => Millis; postingEvery?: number; tickEvery?: number }
-export interface Bot { port: number; stop(): Promise<void> }
+export interface Bot { port: number; metricsPort: number | null; stop(): Promise<void> }
 
 /** With these the program stays up, so that its health address keeps naming the problem and nothing starts it over and over. */
 const staysUp = new Set<StoreError['code']>(['newerSchema', 'damaged', 'upgradeFailed']);
@@ -54,7 +54,7 @@ export async function startBot(settings: Settings, log: Log, special: Special = 
   if (!staysUp.has(opened.error.code)) return opened;
   log('error', 'database.notOpened', { reason: opened.error.code, ...explain(opened.error, newestCopy(settings.dataDirectory)) });
   const served = await serveHealth(settings.port, () => ({ healthy: false, version, connection: 'notStarted', database: 'notOpen', wrong: null }));
-  return served.ok ? ok({ port: served.value.port, stop: () => served.value.close() }) : served;
+  return served.ok ? ok({ port: served.value.port, metricsPort: null, stop: () => served.value.close() }) : served;
 }
 
 async function runBot(settings: Settings, log: Log, { api, pace: changed, limits, now = () => Date.now() as Millis, postingEvery: posting = postingEvery, tickEvery: ticking = tickEvery }: Special, store: Store): Promise<Result<Bot, StartError>> {
@@ -93,11 +93,25 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
   const servers = createServers({ store, clearing, schedules, journal, moderation, levels, identity, discord, access, settings: featureSettings, roles, log, blocked: settings.blockedGuildIds, pace, signal: stopping.signal });
   const web = createWeb({ identity, servers, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, levels, discord, log, publicUrl, sourceUrl, version });
-  const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
+  const database = databaseHealth(store);
+  const served = await serveHealth(settings.port, healthOf(discord, database, () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
     store.close();
     return served;
+  }
+  const metrics = settings.metricsPort === null ? null : await serveMetrics(settings.metricsPort, () => ({
+    discord: discord.health(),
+    clearing: clearing.health(discord.serverTime()),
+    schedules: schedules.health(discord.serverTime()),
+    databaseWritable: database() === 'writable',
+    servers: store.read((tx) => tx.guilds.present().length),
+  }));
+  if (metrics && !metrics.ok) {
+    await served.value.close();
+    await discord.disconnect();
+    store.close();
+    return metrics;
   }
 
   /** Only while connected: otherwise the bot may have been invited back without knowing it. */
@@ -198,7 +212,9 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     // Well within a minute, so that each minute of voice time is seen.
     setInterval(countVoice, Math.min(ticking, 5_000))];
   const engine = clearing.run(stopping.signal);
-  const bot = stoppable(served.value, async () => {
+  const bot = stoppable(served.value, metrics?.value.port ?? null, async () => {
+    // It reads the database, so it goes first.
+    await metrics?.value.close();
     for (const timer of cleaning) clearInterval(timer);
     const disconnected = discord.disconnect();
     stopping.abort();
@@ -217,8 +233,9 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   return ok(bot);
 }
 
-const stoppable = (health: HealthServer, stop: () => Promise<void>): Bot => ({
+const stoppable = (health: HealthServer, metricsPort: number | null, stop: () => Promise<void>): Bot => ({
   port: health.port,
+  metricsPort,
   async stop() {
     await stop();
     await health.close();
