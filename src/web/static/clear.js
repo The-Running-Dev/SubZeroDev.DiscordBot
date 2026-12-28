@@ -170,7 +170,8 @@ export function clearSection({ element, ask, grouped, labelled, marks }, server,
     const counts = preview.channels.map((channel) => {
       const unit = channel.kind === 'forum' ? 'post' : 'message';
       const about = channel.count === null ? 'not counted' : `${channel.count.atLeast ? 'at least' : 'about'} ${counted(channel.count.items, unit)}`;
-      return `${named(channel.id, channel.name, channel.kind)}: ${about}${channel.threadsKept ? ', its threads stay' : ''}`;
+      const held = channel.selfRoleMessages > 0 ? `, holds ${counted(channel.selfRoleMessages, 'message')} where members choose roles` : '';
+      return `${named(channel.id, channel.name, channel.kind)}: ${about}${channel.threadsKept ? ', its threads stay' : ''}${held}`;
     });
     const yes = element('button', 'Yes, clear', { type: 'button', 'data-answer': 'yes' });
     const no = element('button', 'No, keep everything', { type: 'button', 'data-answer': 'no' });

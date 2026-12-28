@@ -27,6 +27,14 @@ const warningTexts: Record<ClearWarning, (one: boolean) => string> = {
   recreateIsFaster: () => faster,
 };
 
+/** Says how many of the bot's messages for choosing roles a clear may take with it. */
+export function selfRoleLines(channels: { selfRoleMessages: number }[]): string[] {
+  const held = channels.reduce((all, c) => all + c.selfRoleMessages, 0);
+  if (held === 0) return [];
+  const where = channels.length === 1 ? 'This channel holds' : 'These channels hold';
+  return [`${where} ${held} ${held === 1 ? 'message' : 'messages'} where members choose roles. Any that is deleted has to be set up again on the dashboard.`];
+}
+
 export function recreatePreview({ channels, warnings }: ClearPreview, total: string): string[] {
   const one = channels.length === 1;
   return [
@@ -34,6 +42,7 @@ export function recreatePreview({ channels, warnings }: ClearPreview, total: str
     total,
     `Method: recreate. ${one ? 'A' : 'For each, a'} new channel with the same name, place, settings and permissions is made. Then the old one is deleted, with everything in it.`,
     ...warnings.map((warning) => `- ${warningTexts[warning](one)}`),
+    ...selfRoleLines(channels),
     'Also deleted is what is posted before the old channel is gone. **What is deleted cannot be brought back.**',
   ];
 }

@@ -56,7 +56,7 @@ test('a clear begun by the first version, which left threads alone, still does a
   });
   store.close();
   const old = new DatabaseSync(join(folder.path, 'bot.sqlite'));
-  old.exec('DROP TABLE log_entry; DROP TABLE feature_setting; DROP TABLE dashboard_session; ALTER TABLE clear_target DROP COLUMN thread_reopened; DROP INDEX clear_by_schedule; ALTER TABLE clear DROP COLUMN schedule_id; DROP TABLE schedule_known; DROP TABLE schedule_target; DROP TABLE schedule; DROP TABLE pending_unban; DROP TABLE moderation_action; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
+  old.exec('DROP TABLE log_entry; DROP TABLE feature_setting; DROP TABLE dashboard_session; ALTER TABLE clear_target DROP COLUMN thread_reopened; DROP INDEX clear_by_schedule; ALTER TABLE clear DROP COLUMN schedule_id; DROP TABLE schedule_known; DROP TABLE schedule_target; DROP TABLE schedule; DROP TABLE pending_unban; DROP TABLE moderation_action; DROP TABLE self_role_option; DROP TABLE self_role_message; UPDATE clear_target SET phase = NULL, thread_id = NULL; PRAGMA user_version = 1;');
   old.close();
   store = open(folder.path);
   folder.closeFirst(() => store.close());

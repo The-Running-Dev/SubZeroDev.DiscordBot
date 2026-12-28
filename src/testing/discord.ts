@@ -15,7 +15,9 @@ interface Answer { status: number; body?: unknown; headers?: Record<string, stri
 interface Event { op: 0; s: number; t: string; d: unknown }
 interface Reply { text: string; file: { name: string; text: string } | null; buttons: { id: string; label: string }[]; private: boolean }
 interface FakeAuthor { id: Snowflake; bot?: true; webhook?: true }
-interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor }
+interface FakeMessage { id: Snowflake; type: number; content: string; pinned: boolean; author: FakeAuthor; components?: FakeRow[] }
+/** A row of buttons, or the one list it can hold instead, as the bot sent it. */
+export interface FakeRow { components: { type: number; custom_id: string; label?: string; emoji?: { name: string; id?: string }; max_values?: number; options?: { value: string; label: string; emoji?: { name: string; id?: string } }[] }[] }
 interface FakeOverwrite { id: Snowflake; type: 0 | 1; allow: string; deny: string }
 /** `type` is Discord's number: 0 text, 2 voice, 4 category, 5 announcement, 13 stage, 15 forum. */
 export interface FakeChannel { id: Snowflake; name: string; type: number; parentId: Snowflake | null; position: number;
@@ -329,9 +331,14 @@ export class FakeDiscord {
   }
   press(user: Snowflake, button: string, on: string): string {
     // An update edits the message the button is on, so both interactions share its replies.
-    const token = this.#interact(user, { type: 3, data: { custom_id: button, component_type: 2 } });
+    const token = this.#interact(user, { type: 3, data: { custom_id: button, component_type: 2 }, message: { id: '1' } });
     this.replies.set(token, this.replies.get(on) ?? []);
     return token;
+  }
+
+  /** Presses a button of a message everyone sees, or with `values` picks those in its list. */
+  choose(user: Snowflake, message: Snowflake, id: string, values?: string[]): string {
+    return this.#interact(user, { type: 3, data: { custom_id: id, component_type: values ? 3 : 2, ...(values ? { values } : {}) }, message: { id: message } });
   }
 
   deletes(): Seen[] {
@@ -501,11 +508,12 @@ export class FakeDiscord {
     if (this.channelType === 2 && what === 'messages' && !this.#botMay(bits.connect)) return this.#refuse(403, 50001);
     if (kind === 'channels' && last === 'bulk-delete') return this.#bulkDelete((body as { messages: Snowflake[] }).messages, place);
     if (kind === 'channels' && what === 'messages' && (method === 'POST' || method === 'PATCH')) {
-      const { content } = body as { content: string };
-      if (method === 'POST') return { status: 200, body: { id: this.post(1, { content, by: { id: this.botId, bot: true }, to: place })[0] } };
-      const found = place.messages.find((m) => m.id === last);
+      const { content, components } = body as { content: string; components?: FakeRow[] };
+      const id = method === 'POST' ? this.post(1, { content, by: { id: this.botId, bot: true }, to: place })[0] : last;
+      const found = place.messages.find((m) => m.id === id);
       if (!found) return this.#refuse(404, 10008);
       found.content = content;
+      if (components) found.components = components;
       return { status: 200, body: { id: found.id } };
     }
     if (kind === 'channels' && method === 'GET') {
@@ -561,6 +569,7 @@ export class FakeDiscord {
     const highest = Math.max(0, ...(this.memberRoles.get(this.botId) ?? []).map((mine) => all.find((one) => one.id === mine)?.position ?? 0));
     if (!this.#botMay(1n << 28n) || found.managed || found.position >= highest) return this.#refuse(403, 50013);
     if (method === 'PUT' && !roles.includes(role)) this.memberRoles.set(user, [...roles, role]);
+    if (method === 'DELETE') this.memberRoles.set(user, roles.filter((one) => one !== role));
     return { status: 204 };
   }
 

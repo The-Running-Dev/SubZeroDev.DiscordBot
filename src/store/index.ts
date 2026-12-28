@@ -6,6 +6,7 @@ import { copyBeforeUpgrade, databaseFile, isDamaged, lockFolder, removeOldCopies
 import { type LogQueries, logQueries } from './log.ts';
 import { type ModerationQueries, moderationQueries } from './moderation.ts';
 import { type ScheduleQueries, scheduleQueries } from './schedules.ts';
+import { type SelfRoleQueries, selfRoleQueries } from './self-roles.ts';
 import { upgrades } from './schema.ts';
 import { type SessionQueries, sessionQueries } from './sessions.ts';
 import { type SettingQueries, settingQueries } from './settings.ts';
@@ -16,6 +17,7 @@ export { type BackupError, backUp, newestCopy } from './copies.ts';
 export type { LogRow } from './log.ts';
 export type { ActionKind, ActionRow, ActionState, PendingUnban, StoredAction } from './moderation.ts';
 export type { ScheduleRow, StoredRepeat } from './schedules.ts';
+export type { SelfRoleRow } from './self-roles.ts';
 export type { SessionRow } from './sessions.ts';
 export type { SettingRow } from './settings.ts';
 
@@ -42,6 +44,7 @@ export interface Tx {
   log: LogQueries;
   schedules: ScheduleQueries;
   moderation: ModerationQueries;
+  selfRoles: SelfRoleQueries;
 }
 
 export interface Store {
@@ -133,6 +136,7 @@ export function openStore(dataDirectory: string, released: readonly string[] = u
     log: logQueries(database),
     schedules: scheduleQueries(database),
     moderation: moderationQueries(database),
+    selfRoles: selfRoleQueries(database),
   };
   const transaction = <T>(work: () => T, begin = 'BEGIN IMMEDIATE'): T => {
     database.exec(begin);

@@ -4,8 +4,11 @@ import { type DiscordClient, type DiscordError, type DiscordEvents, fitMessage, 
 import type { Journal } from '../journal/index.ts';
 import type { Settings } from '../settings/index.ts';
 import { isNotWritable, type Store } from '../store/index.ts';
+import { createSelfRoles, type SelfRoles } from './self-roles.ts';
 
-export interface Roles {
+export { longestLabel, longestSelfRoleText, mostSelfRoleMessages, mostSelfRoleOptions, type RolesError, type SelfRoleInput, type SelfRoles, type SelfRoleView } from './self-roles.ts';
+
+export interface Roles extends SelfRoles {
   /** The welcome, and the roles unless the server's rules are still to be agreed to. */
   onMemberJoined(guild: GuildId, member: MemberView): Promise<void>;
   /** The goodbye. */
@@ -14,12 +17,13 @@ export interface Roles {
 }
 
 type Greeting = 'welcome' | 'goodbye';
-type Feature = Greeting | 'autoRoles';
+type Feature = Greeting | 'autoRoles' | 'selfRoles';
 type Details = Parameters<Journal['add']>[2]['details'];
 
 const anHour = 3_600_000;
 const summaries: Record<Feature, string> = {
   welcome: 'A welcome could not be posted', goodbye: 'A goodbye could not be posted', autoRoles: 'An automatic role could not be given',
+  selfRoles: 'A role a member chose could not be changed',
 };
 
 /** Filled in at once, so that nothing in a name is taken for a placeholder. */
@@ -43,7 +47,7 @@ function cannotGive(error: AccessError | DiscordError): string {
 }
 
 export function createRoles({ access, discord, settings, journal, store, log }: {
-  access: Pick<Access, 'botCanGrant'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log;
+  access: Pick<Access, 'botCanGrant' | 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'requests' | 'serverTime' | 'fetchMember'>; settings: Pick<Settings, 'read'>; journal: Pick<Journal, 'add'>; store: Store; log: Log;
 }): Roles {
   /** When a problem of each feature was last put in each server's log. */
   const noted = new Map<string, number>();
@@ -89,6 +93,10 @@ export function createRoles({ access, discord, settings, journal, store, log }: 
   }
 
   return {
+    ...createSelfRoles({
+      access, discord, settings, store, log,
+      failed: (guild, member, role, error) => problem(guild, 'selfRoles', { member, role: discord.guild(guild)?.roles.get(role)?.name ?? null, cause: cannotGive(error) }),
+    }),
     async onMemberJoined(guildId, member) {
       const guild = discord.guild(guildId);
       if (!guild) return;

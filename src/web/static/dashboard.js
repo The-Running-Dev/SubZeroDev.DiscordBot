@@ -1,6 +1,7 @@
 import { clearSection } from './clear.js';
 import { moderationSection } from './moderation.js';
 import { scheduleSection } from './schedules.js';
+import { selfRoleSection } from './selfroles.js';
 
 const main = document.querySelector('main');
 
@@ -97,12 +98,13 @@ function generalForm(id, saved, channels, note) {
   return made;
 }
 
-function clearingForm(id, saved, note) {
+/** A feature that is only switched on or off here. */
+function switchForm(id, feature, label, saved, note) {
   const on = element('input', [], { type: 'checkbox' });
   on.checked = saved.enabled;
-  const made = form(id, 'clearing', saved, [element('p', labelled('Clearing is on', on))],
+  const made = form(id, feature, saved, [element('p', labelled(label, on))],
     () => ({ enabled: on.checked, config: {} }),
-    (next, message) => made.replaceWith(clearingForm(id, next, message)));
+    (next, message) => made.replaceWith(switchForm(id, feature, label, next, message)));
   if (note !== undefined) made.append(element('p', note, { role: 'status' }));
   return made;
 }
@@ -222,18 +224,19 @@ function logList(id, { items, next }, channels) {
   return [element('h2', 'Log'), items.length === 0 ? element('p', 'Nothing has been logged yet.') : list, older];
 }
 
-function server({ id, name, channels, roles, may }, settings, log, schedules) {
+function server({ id, name, channels, roles, may }, settings, log, schedules, selfRoles) {
   return [
     header(name),
     element('p', element('a', 'All servers', { href: '#' })),
     element('p', may.length === 0 ? 'You have no moderation rights in the whole server.' : `In the whole server you may ${may.map((one) => rights[one]).join(', ')}.`),
-    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), clearingForm(id, settings.clearing), moderationForm(id, settings.moderation),
+    ...(settings === null ? [] : [element('h2', 'Settings'), generalForm(id, settings.general, channels), switchForm(id, 'clearing', 'Clearing is on', settings.clearing), moderationForm(id, settings.moderation),
       greetingForm(id, 'welcome', 'Welcome', '{member} mentions the new member, {server} is the server and {count} its members.', settings.welcome, channels),
       greetingForm(id, 'goodbye', 'Goodbye', '{member} is their name, {server} is the server and {count} its members.', settings.goodbye, channels),
-      autoRolesForm(id, settings.autoRoles, roles)]),
+      autoRolesForm(id, settings.autoRoles, roles), switchForm(id, 'selfRoles', 'Self roles are on', settings.selfRoles)]),
     ...clearSection({ element, ask, grouped, labelled, marks }, id, channels),
     ...moderationSection({ element, ask, grouped, labelled, marks }, id, channels, may),
     schedules === null || settings === null ? null : scheduleSection({ element, ask, grouped, labelled, marks }, id, channels, settings.general.config.timeZone, schedules),
+    selfRoles === null ? null : selfRoleSection({ element, ask, labelled, marks }, id, channels, roles, selfRoles),
     ...(log === null ? [] : logList(id, log, channels)),
     element('h2', 'Channels'),
     element('ul', grouped(channels).map((channel) => element('li', `${marks[channel.kind]} ${channel.name}`))),
@@ -252,9 +255,9 @@ async function show() {
     else if (id === undefined) content = servers(body);
     else {
       // Each is shown only to who may have it; a refusal leaves that part out.
-      const [settings, log, schedules] = await Promise.all([ask(`api/servers/${id}/settings`), ask(`api/servers/${id}/log`), ask(`api/servers/${id}/schedules`)]);
+      const [settings, log, schedules, selfRoles] = await Promise.all(['settings', 'log', 'schedules', 'self-roles'].map((part) => ask(`api/servers/${id}/${part}`)));
       const had = (answer) => (answer.status === 200 ? answer.body : null);
-      content = server(body, had(settings), had(log), had(schedules));
+      content = server(body, had(settings), had(log), had(schedules), had(selfRoles));
     }
   } catch {
     content = [element('p', 'The dashboard cannot be reached. Try again in a moment.')];

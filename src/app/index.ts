@@ -64,18 +64,20 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
   const journal = createJournal({ access, discord, settings: featureSettings, store, log });
   // Schedules need clearing, so they are reached through a function that is called only later.
   let schedules: Schedules;
+  const roles = createRoles({ access, discord, settings: featureSettings, journal, store, log });
   const clearing = createClearing({
     discord, access, settings: featureSettings, journal, store, log, pace,
+    countSelfRoles: roles.countIn,
     channelReplaced: (tx, guild, from, to) => {
       featureSettings.channelReplaced(tx, guild, from, to);
       schedules.channelReplaced(tx, guild, from, to);
+      roles.channelReplaced(tx, guild, from, to);
     },
   });
-  schedules = createSchedules({ access, discord, settings: featureSettings, journal, clearing, store, log });
+  schedules = createSchedules({ access, discord, settings: featureSettings, journal, clearing, countSelfRoles: roles.countIn, store, log });
   const moderation = createModeration({ access, discord, settings: featureSettings, journal, store, log });
   // Before anything can be asked of it: what was being asked when the program stopped is not asked again.
   await moderation.reconcile();
-  const roles = createRoles({ access, discord, settings: featureSettings, journal, store, log });
   featureSettings.onSwitched((tx, guild, feature, enabled, now) => {
     if (feature !== 'clearing') return;
     if (enabled) return schedules.liftFeatureHold(tx, guild, now);
@@ -87,7 +89,7 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
 
   const { publicUrl, clientSecret, sourceUrl } = settings;
   const identity = createIdentity({ discord, store, log, publicUrl, clientSecret, now });
-  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, moderation, discord, log, publicUrl, sourceUrl, version });
+  const web = createWeb({ identity, access, settings: featureSettings, journal, clearing, schedules, moderation, roles, discord, log, publicUrl, sourceUrl, version });
   const served = await serveHealth(settings.port, healthOf(discord, databaseHealth(store), () => wrong), web);
   if (!served.ok) {
     await discord.disconnect();
@@ -147,7 +149,8 @@ async function runBot(settings: Settings, log: Log, { api, pace: changed, limits
     }
   }
 
-  registerCommands({ discord, access, clearing, schedules, moderation, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  registerCommands({ discord, access, clearing, schedules, moderation, roles, settings: featureSettings, publicUrl, log, about: { version, sourceUrl: settings.sourceUrl } });
+  discord.on('messageDeleted', async ({ guildId, channelId, messageIds }) => roles.onMessagesDeleted(guildId, channelId, messageIds));
   discord.on('memberJoined', ({ guildId, member }) => roles.onMemberJoined(guildId, member));
   discord.on('memberLeft', (left) => roles.onMemberLeft(left));
   discord.on('memberPassedScreening', ({ guildId, member }) => roles.onScreeningPassed(guildId, member));

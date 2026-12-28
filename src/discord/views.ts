@@ -69,7 +69,9 @@ export const isPassing = ({ code }: DiscordError): boolean => code === 'unavaila
  * At most 25 choices. The file is a text file. `needsFile` is on a choice that nobody can make without having seen the file:
  * where Discord refuses the file, the choice is left out and this text says why.
  */
-export interface OutgoingMessage { text: string; /** The one person the message may notify; without it, nobody. */ mention?: UserId; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean; needsFile?: string }[] }
+export interface OutgoingMessage { text: string; /** The one person the message may notify; without it, nobody. */ mention?: UserId; file?: { name: string; text: string }; choices?: { id: string; label: string; danger?: boolean; needsFile?: string; /** A character, or a server's own as `<:name:id>`. */ emoji?: string }[];
+  /** Offers the choices as a list to pick from instead of as buttons: the values picked are their IDs. */
+  menu?: { id: string; one: boolean } }
 
 /** The targets with each category replaced by what is in it, in the order Discord shows them. */
 export function channelsOf(channels: ReadonlyMap<ChannelId, ChannelView> | undefined, targets: ChannelId[]): ChannelId[] {

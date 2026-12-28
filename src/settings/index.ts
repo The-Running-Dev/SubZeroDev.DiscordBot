@@ -4,7 +4,7 @@ import { type Actor, type ChannelId, fail, type GuildId, type Log, type Millis, 
 import type { DiscordClient } from '../discord/index.ts';
 import { isNotWritable, type SettingRow, type Store, type Tx } from '../store/index.ts';
 
-export type Feature = 'general' | 'clearing' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles';
+export type Feature = 'general' | 'clearing' | 'moderation' | 'welcome' | 'goodbye' | 'autoRoles' | 'selfRoles';
 export interface FeatureConfig {
   general: { logChannelId: ChannelId | null; timeZone: string };
   clearing: Record<string, never>;
@@ -13,6 +13,7 @@ export interface FeatureConfig {
   welcome: { channelId: ChannelId | null; text: string };
   goodbye: { channelId: ChannelId | null; text: string };
   autoRoles: { roleIds: RoleId[] };
+  selfRoles: Record<string, never>;
 }
 export type Punishment = { kind: 'timeout'; durationMs: number } | { kind: 'kick' } | { kind: 'ban'; durationMs: number | null };
 /** What a member gets when their active warnings reach the number; null is no rule. */
@@ -46,7 +47,7 @@ export interface Settings {
   channelReplaced(tx: Tx, guild: GuildId, from: ChannelId, to: ChannelId): void;
 }
 
-export const features: readonly Feature[] = ['general', 'clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles'];
+export const features: readonly Feature[] = ['general', 'clearing', 'moderation', 'welcome', 'goodbye', 'autoRoles', 'selfRoles'];
 /** What applies until the first change. */
 const defaults: AllSettings = {
   general: { enabled: true, config: { logChannelId: null, timeZone: 'UTC' }, revision: 0 },
@@ -55,6 +56,7 @@ const defaults: AllSettings = {
   welcome: { enabled: false, config: { channelId: null, text: 'Welcome to {server}, {member}!' }, revision: 0 },
   goodbye: { enabled: false, config: { channelId: null, text: '{member} has left {server}.' }, revision: 0 },
   autoRoles: { enabled: false, config: { roleIds: [] }, revision: 0 },
+  selfRoles: { enabled: false, config: {}, revision: 0 },
 };
 
 type Fields = Record<string, unknown>;
@@ -127,6 +129,7 @@ const readers: { [F in Feature]: (value: unknown) => Result<FeatureConfig[F], Pr
     const unique = [...new Set(roles)] as RoleId[];
     return unique.length > mostAutoRoles ? wrong('roleIds', `can be at most ${mostAutoRoles} roles`) : ok({ roleIds: unique });
   },
+  selfRoles: (value) => (isFields(value) ? ok({}) : wrong('config', 'is missing')),
 };
 
 export function createSettings({ access, discord, store, log }: { access: Pick<Access, 'check' | 'checkGrantable'>; discord: Pick<DiscordClient, 'guild' | 'serverTime'>; store: Store; log: Log }): Settings {

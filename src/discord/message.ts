@@ -5,6 +5,29 @@ import type { OutgoingMessage } from './views.ts';
 const longestText = 2000;
 const buttonsInRow = 5;
 
+type Choice = NonNullable<OutgoingMessage['choices']>[number];
+
+function emojiOf({ emoji }: Choice): { emoji?: { name: string; id?: string; animated?: boolean } } {
+  if (emoji === undefined) return {};
+  const own = /^<(a?):(\w+):(\d+)>$/.exec(emoji);
+  return { emoji: own ? { name: own[2]!, id: own[3]!, animated: own[1] === 'a' } : { name: emoji } };
+}
+
+function componentsFor({ choices = [], menu }: OutgoingMessage): NonNullable<RESTPatchAPIWebhookWithTokenMessageJSONBody['components']> {
+  if (menu) {
+    return [{ type: ComponentType.ActionRow, components: [{
+      type: ComponentType.StringSelect, custom_id: menu.id, min_values: 0, max_values: menu.one ? 1 : choices.length,
+      options: choices.map((c) => ({ value: c.id, label: c.label, ...emojiOf(c) })),
+    }] }];
+  }
+  return Array.from({ length: Math.ceil(choices.length / buttonsInRow) }, (_, row) => ({
+    type: ComponentType.ActionRow,
+    components: choices.slice(row * buttonsInRow, (row + 1) * buttonsInRow).map((c) => ({
+      type: ComponentType.Button, custom_id: c.id, label: c.label, style: c.danger ? ButtonStyle.Danger : ButtonStyle.Secondary, ...emojiOf(c),
+    })),
+  }));
+}
+
 const fileNote = '\n… The rest is in the attached file.';
 const refusedNote = '\n… The rest is missing, because I may not attach files here.';
 
@@ -32,17 +55,11 @@ export function withoutFile({ text, choices = [] }: OutgoingMessage): OutgoingMe
 
 /** `edits` tells that an earlier message is replaced, whose file would stay otherwise. */
 export function requestFor(m: OutgoingMessage, edits: boolean): { body: RESTPatchAPIWebhookWithTokenMessageJSONBody; files?: { name: string; data: Buffer; contentType: string }[] } {
-  const choices = m.choices ?? [];
   return {
     body: {
       content: m.text,
       allowed_mentions: { parse: [], ...(m.mention === undefined ? {} : { users: [m.mention] }) },
-      components: Array.from({ length: Math.ceil(choices.length / buttonsInRow) }, (_, row) => ({
-        type: ComponentType.ActionRow,
-        components: choices.slice(row * buttonsInRow, (row + 1) * buttonsInRow).map((c) => ({
-          type: ComponentType.Button, custom_id: c.id, label: c.label, style: c.danger ? ButtonStyle.Danger : ButtonStyle.Secondary,
-        })),
-      })),
+      components: componentsFor(m),
       ...(m.file ? { attachments: [{ id: 0, filename: m.file.name }] } : edits ? { attachments: [] } : {}),
     },
     ...(m.file ? { files: [{ name: m.file.name, data: Buffer.from(m.file.text), contentType: 'text/plain; charset=utf-8' }] } : {}),
