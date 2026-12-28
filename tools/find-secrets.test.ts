@@ -36,6 +36,19 @@ test('S29.4: the run fails on a finding and does not print it', (t) => {
   assert.ok(!run.stdout.includes(token) && !run.stdout.includes('hello there'));
 });
 
+test('S29.4: a log that Windows PowerShell wrote, and text that is not English, are read too', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'bot-test-utf16-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const wide = join(folder, 'wide.log');
+  const plain = join(folder, 'plain.log');
+  writeFileSync(wide, Buffer.from(`\ufeff${'.'.repeat(40_000)}${token}\r\n`, 'utf16le'));
+  writeFileSync(plain, 'she said h\u00e9llo w\u00f6rld\n');
+  const run = spawnSync(process.execPath, [tool, '--text', 'h\u00e9llo w\u00f6rld', wide, plain], { encoding: 'utf8' });
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /wide\.log: \d+ bytes, FOUND a Discord bot token/);
+  assert.match(run.stdout, /plain\.log: \d+ bytes, FOUND the message text looked for/);
+});
+
 test('S29.4: the files of an archive are read one by one, and only the known test keys are let through', (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'bot-test-tar-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));

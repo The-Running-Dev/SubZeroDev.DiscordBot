@@ -59,12 +59,30 @@ export function* tarFiles(archive: Buffer): Generator<[string, Buffer]> {
   }
 }
 
+/** Windows PowerShell writes UTF-16 when output is sent to a file: that is read as the text it is. */
+async function* asUtf8(stream: AsyncIterable<Buffer>): AsyncGenerator<Buffer> {
+  let decoder: InstanceType<typeof TextDecoder> | null | undefined;
+  let start = Buffer.alloc(0);
+  for await (const chunk of stream) {
+    let data = chunk;
+    if (decoder === undefined) {
+      start = Buffer.concat([start, chunk]);
+      if (start.length < 2) continue;
+      const mark = start.readUInt16BE(0);
+      decoder = mark === 0xfffe ? new TextDecoder('utf-16le') : mark === 0xfeff ? new TextDecoder('utf-16be') : null;
+      data = start;
+    }
+    yield decoder === null ? data : Buffer.from(decoder.decode(data, { stream: true }));
+  }
+  if (decoder === undefined && start.length > 0) yield start;
+}
+
 /** Reads in pieces, each with the end of the one before, so that nothing is missed where two meet. */
 async function search(stream: AsyncIterable<Buffer>, exact: [string, string][]): Promise<{ kinds: string[]; bytes: number }> {
   const kinds = new Set<string>();
   let tail = '';
   let bytes = 0;
-  for await (const chunk of stream) {
+  for await (const chunk of asUtf8(stream)) {
     bytes += chunk.length;
     const text = tail + chunk.toString('latin1');
     for (const kind of found(text, exact)) kinds.add(kind);
@@ -80,7 +98,8 @@ async function main(): Promise<void> {
   });
   const exact: [string, string][] = [
     ...(values.env === undefined ? [] : secretsIn(readFileSync(values.env, 'utf8'))),
-    ...(values.text ?? []).map((words): [string, string] => ['the message text looked for', words]),
+    // Files are read byte by byte, so what is looked for is turned into the bytes it has there.
+    ...(values.text ?? []).map((words): [string, string] => ['the message text looked for', Buffer.from(words).toString('latin1')]),
   ];
   let findings = 0;
   const look = async (place: string, stream: AsyncIterable<Buffer>) => {

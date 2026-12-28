@@ -331,7 +331,7 @@ Use the version of `package.json` in place of `0.0.0`, and `arm64` on an ARM mac
 
 | Step | Do | Expect | Result |
 | --- | --- | --- | --- |
-| 35.1 | Open `/healthz`; set `METRICS_PORT`, publish it to this machine and open `/metrics` | Both answer |  |
+| 35.1 | First save the log, which recreating the container discards: `docker compose logs bot > bot-1.log`. Open `/healthz`; set `METRICS_PORT`, publish it to this machine and open `/metrics` | Both answer |  |
 | 35.2 | Cut the network for a minute, clear a channel, let a schedule be late | The figures show the reconnect, rate limits, the clear and the late schedule |  |
 
 ### 36
@@ -366,7 +366,7 @@ Search the history, the image and the log of this run. `--env` also looks for yo
 
 | Step | Do | Expect | Result |
 | --- | --- | --- | --- |
-| 39.1 | `docker compose logs bot > bot.log`, then `node tools/find-secrets.ts --env .env --history --image subzerodev-discordbot:0.0.0-amd64 bot.log` | Ends without `FOUND` |  |
+| 39.1 | `docker compose logs bot > bot-2.log`, then `node tools/find-secrets.ts --env .env --text "that sentence" --history --image subzerodev-discordbot:0.0.0-amd64 bot-1.log bot-2.log`, with the sentence of 30.1, and `node tools/find-secrets.ts --env .env --image subzerodev-discordbot:0.0.0-arm64` | Both end without `FOUND` |  |
 
 ## After publishing
 

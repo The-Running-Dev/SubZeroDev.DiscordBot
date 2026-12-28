@@ -25,4 +25,8 @@ test('S29.5: a release is refused until the tag names the version and every step
     'not passed in release/checklist.md: 1.1, 1.2',
   ]);
   assert.deepEqual(problems('v1.0.0', '1.0.0', 'nothing'), ['the checklist has no steps']);
+  // Rows typed by hand: none of these has passed.
+  for (const row of ['| 1.3 | a | b |  | ', '| 1.3 | a | b | fail', '  | 1.3 | a | b | fail |', '|1.3| a | b | |', '| 1.3 | a | pass |', '| 1.3 | a | b | pass on amd64, FAIL on arm64 |']) {
+    assert.deepEqual(problems('v1.0.0', '1.0.0', list.replace('| 1.2 |', `${row}\n| 1.2 |`)), ['not passed in release/checklist.md: 1.3'], row);
+  }
 });

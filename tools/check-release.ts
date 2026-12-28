@@ -6,8 +6,13 @@ import { readFileSync } from 'node:fs';
 
 export function problems(tag: string, version: string, checklist: string): string[] {
   const before = checklist.split('\n## After publishing')[0] ?? '';
-  const steps = [...before.matchAll(/^\| (\d+\.\d+) \|.*\|([^|]*)\|\r?$/gm)];
-  const open = steps.filter(([, , result]) => !/^\s*pass\b/i.test(result ?? '')).map(([, step]) => step);
+  // Every row that starts as a step counts, however its end was typed: one that cannot be read has not passed.
+  const steps = before.split('\n').flatMap((line) => {
+    const step = /^\s*\|\s*(\d+\.\d+)\s*\|/.exec(line)?.[1];
+    return step === undefined ? [] : [{ step, cells: line.trim().split('|').slice(1, -1), closed: line.trim().endsWith('|') }];
+  });
+  const passed = (result: string): boolean => /^\s*pass\b/i.test(result) && !/fail/i.test(result);
+  const open = steps.filter(({ cells, closed }) => !closed || cells.length !== 4 || !passed(cells[3] ?? '')).map(({ step }) => step);
   return [
     ...(tag === `v${version}` ? [] : [`the tag ${tag} does not name the version ${version} of package.json`]),
     ...(steps.length > 0 ? [] : ['the checklist has no steps']),
