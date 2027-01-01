@@ -187,11 +187,12 @@ for (const options of [{ last: 5 }, { user: '500' }, { from: 'people' }, { befor
   });
 }
 
+// A preview of a whole channel reads once more than it counts, looking for old messages.
 for (const { name, posted, options = {}, says, reads } of [
-  { name: '40 messages', posted: 40, says: 'Right now that is 40 messages.', reads: 1 },
+  { name: '40 messages', posted: 40, says: 'Right now that is 40 messages.', reads: 2 },
   { name: '1,500 messages', posted: 1500, says: 'Right now that is at least 1,000 messages.', reads: 11 },
   { name: 'exactly 200 messages', posted: 200, says: 'Right now that is 200 messages.', reads: 4 },
-  { name: 'an empty channel', posted: 0, says: 'Right now there are none.', reads: 1 },
+  { name: 'an empty channel', posted: 0, says: 'Right now there are none.', reads: 2 },
   { name: '`last` 150 of 500', posted: 500, options: { last: 150 }, says: 'Right now that is 150 messages.', reads: 2 },
   { name: 'none by that person among many', posted: 1500, options: { user: '501' }, says: 'I found none among the newest messages, and did not look further back yet.', reads: 10 },
 ] as { name: string; posted: number; options?: GivenOptions; says: string; reads: number }[]) {
@@ -215,7 +216,7 @@ test('S5.6: only messages that match are counted, and a voice channel has no thr
 });
 
 for (const { name, answered, pace, says, least } of [
-  { name: 'after 5 seconds with what was counted', answered: 3, pace: {}, says: 'Right now that is at least 300 messages.', least: 4900 },
+  { name: 'after 5 seconds with what was counted', answered: 4, pace: {}, says: 'Right now that is at least 300 messages.', least: 4900 },
   { name: 'without a count when nothing was read', answered: 0, pace: { counting: 100 }, says: 'I could not count them in time.', least: 90 },
 ]) {
   test(`S5.7: a slow count shows the preview anyway, ${name}`, async (t) => {

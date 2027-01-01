@@ -58,7 +58,10 @@ export function startOf({ before }: StoredFilter, cutoffId: Snowflake): Snowflak
 export const isLast = ({ after }: StoredFilter, id: MessageId): boolean => after !== undefined && timeOf(id) <= after;
 
 /** Answers null once `late` aborts. */
-const lateness = (late: AbortSignal): Promise<null> => new Promise((resolve) => { late.addEventListener('abort', () => resolve(null), { once: true }); });
+const lateness = (late: AbortSignal): Promise<null> => new Promise((resolve) => {
+  if (late.aborted) resolve(null);
+  else late.addEventListener('abort', () => resolve(null), { once: true });
+});
 
 /** Whether there are so many messages Discord deletes only one at a time that the clear takes long. False when it could not be read in time. */
 export async function hasManyOld(read: (before: Snowflake) => ReturnType<DiscordRequests['listMessages']>, now: Millis, late: AbortSignal): Promise<boolean> {
