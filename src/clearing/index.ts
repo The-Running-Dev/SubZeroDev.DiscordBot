@@ -277,9 +277,10 @@ export function createClearing(parts: ClearingParts): Clearing {
         if (late.signal.aborted) return;
         const read = (before: Snowflake) => requests.listMessages(id, before, pageSize);
         const now = discord.serverTime();
+        // Looked at first: counting can use all the time there is, and the count is not needed for this.
+        const manyOldMessages = couldReplace && kind !== 'forum' && await hasManyOld(read, now, late.signal) && (await clearable(actor, id, 'recreate', true)).ok;
         const count = kind === 'forum' ? await countPosts(requests, id, filter, late.signal) : await countRoughly(read, filter, snowflakeAt(now), late.signal);
-        const enough = count !== null && (count.atLeast || count.items >= pageSize);
-        seen.set(id, { count, manyOldMessages: couldReplace && kind !== 'forum' && enough && await hasManyOld(read, now, late.signal) && (await clearable(actor, id, 'recreate', true)).ok });
+        seen.set(id, { count, manyOldMessages });
       }
     };
     try {

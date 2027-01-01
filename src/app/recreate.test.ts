@@ -673,3 +673,18 @@ for (const { old, options, offered, allowed = true } of [
     assert.equal(/`method: recreate`/.test((await ask(discord.moderator, 'clear', options)).reply.text), offered);
   });
 }
+
+test('the faster method is mentioned when counting takes all the time there is', async (t) => {
+  const { discord, ask } = await begin(t, { ...quick, counting: 500 });
+  allowChannels(discord);
+  discord.post(500, { daysOld: 20 });
+  const slow = Promise.withResolvers<null>();
+  let reads = 0;
+  // Two reads of messages are answered, and no more, as when Discord makes the bot wait.
+  discord.intercept = async ({ path }) => (path.startsWith('/channels/200/messages') && ++reads > 2 ? slow.promise : null);
+  const { reply } = await ask(discord.moderator);
+  discord.intercept = () => null;
+  slow.resolve(null);
+  assert.match(reply.text, /at least/);
+  assert.match(reply.text, /`method: recreate`/);
+});

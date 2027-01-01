@@ -178,6 +178,8 @@ test('S12.4 the dashboard and /clear allow and refuse the same people and channe
     [discord.moderator, shut.id, false], [discord.helper, hidden.id, false], [discord.moderator, hidden.id, true],
   ];
   for (const [user, channel, allowed] of cases) {
+    // The bot sends Discord at most 50 requests a second, and a sign-in that meets that limit is not sent again.
+    await wait(1000);
     const command = await ask(user, 'clear', { channel });
     const dashboard = await (await signedIn(bot, user)).preview([channel]);
     assert.equal(command.confirm !== '', allowed, `/clear for ${user} in ${channel}: ${command.reply.text}`);
